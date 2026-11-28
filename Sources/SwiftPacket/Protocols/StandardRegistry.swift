@@ -54,9 +54,12 @@ extension DecoderRegistry {
         registry.register(.pppoe, decoder: PPPoEDecoder())
         registry.register(.ppp, decoder: PPPDecoder())
 
-        // IP-carried protocols.
+        // IP-carried protocols & IPv6 extension headers.
         registry.register(.igmp, decoder: IGMPDecoder())
+        registry.register(.ipv6HopByHop, decoder: IPv6HopByHopDecoder())
+        registry.register(.ipv6Routing, decoder: IPv6RoutingDecoder())
         registry.register(.ipv6Fragment, decoder: IPv6FragmentDecoder())
+        registry.register(.ipv6DestinationOptions, decoder: IPv6DestinationOptionsDecoder())
         registry.register(.ospf, decoder: OSPFDecoder())
 
         // Enterprise / discovery.
@@ -72,10 +75,22 @@ extension DecoderRegistry {
         registry.register(.udpLite, decoder: UDPLiteDecoder())
         registry.register(.vrrp, decoder: VRRPDecoder())
 
-        // UDP applications.
+        // UDP applications & modern/on-demand protocols.
         registry.register(.dhcpv4, decoder: DHCPv4Decoder())
         registry.register(.dhcpv6, decoder: DHCPv6Decoder())
         registry.register(.ntp, decoder: NTPDecoder())
+        registry.register(.quic, decoder: QUICDecoder())
+        registry.register(.wireGuard, decoder: WireGuardDecoder())
+        registry.register(.radius, decoder: RADIUSDecoder())
+        registry.register(.sip, decoder: SIPDecoder())
+        registry.register(.gtpv1, decoder: GTPv1Decoder())
+        registry.register(.bfd, decoder: BFDDecoder())
+        registry.register(.syslog, decoder: SyslogDecoder())
+        registry.register(.netflow, decoder: NetFlowDecoder())
+        registry.register(.sflow, decoder: SFlowDecoder())
+        registry.register(.geneve, decoder: GeneveDecoder())
+        registry.register(.l2tp, decoder: L2TPDecoder())
+        registry.register(.rudp, decoder: RUDPDecoder())
 
         registry.mapLink(.ethernet, to: .ethernet)
         registry.mapLink(.null, to: .loopback)
@@ -86,6 +101,7 @@ extension DecoderRegistry {
         registry.mapLink(.ieee80211, to: .dot11)
         registry.mapLink(.ieee80211Radio, to: .radiotap)
 
+        registry.usesStandardFastPath = true
         return registry
     }()
 }

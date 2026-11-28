@@ -27,6 +27,69 @@ public struct IPv4: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    /// Creates an IPv4 header for packet crafting / serialization.
+    public init(
+        version: UInt8 = 4,
+        headerLength: Int? = nil,
+        dscp: UInt8 = 0,
+        ecn: UInt8 = 0,
+        totalLength: Int = 0,
+        identification: UInt16 = 0,
+        dontFragment: Bool = true,
+        moreFragments: Bool = false,
+        fragmentOffset: UInt16 = 0,
+        ttl: UInt8 = 64,
+        proto: IPProtocol,
+        headerChecksum: UInt16 = 0,
+        sourceAddress: IPv4Address,
+        destinationAddress: IPv4Address,
+        options: Data = Data(),
+        payload: Data = Data()
+    ) {
+        self.version = version
+        self.headerLength = headerLength ?? (20 + options.count)
+        self.dscp = dscp
+        self.ecn = ecn
+        self.totalLength = totalLength
+        self.identification = identification
+        self.dontFragment = dontFragment
+        self.moreFragments = moreFragments
+        self.fragmentOffset = fragmentOffset
+        self.ttl = ttl
+        self.proto = proto
+        self.headerChecksum = headerChecksum
+        self.sourceAddress = sourceAddress
+        self.destinationAddress = destinationAddress
+        self.options = options
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(
+        version: UInt8, headerLength: Int, dscp: UInt8, ecn: UInt8, totalLength: Int,
+        identification: UInt16, dontFragment: Bool, moreFragments: Bool, fragmentOffset: UInt16,
+        ttl: UInt8, proto: IPProtocol, headerChecksum: UInt16, sourceAddress: IPv4Address,
+        destinationAddress: IPv4Address, options: Data, payload: Data, header: Data
+    ) {
+        self.version = version
+        self.headerLength = headerLength
+        self.dscp = dscp
+        self.ecn = ecn
+        self.totalLength = totalLength
+        self.identification = identification
+        self.dontFragment = dontFragment
+        self.moreFragments = moreFragments
+        self.fragmentOffset = fragmentOffset
+        self.ttl = ttl
+        self.proto = proto
+        self.headerChecksum = headerChecksum
+        self.sourceAddress = sourceAddress
+        self.destinationAddress = destinationAddress
+        self.options = options
+        self.payload = payload
+        self.header = header
+    }
 }
 
 /// Decodes an IPv4 header, validating version and IHL and clamping the payload
@@ -110,15 +173,20 @@ extension IPv4 {
 
 func ipNextLayerType(for proto: IPProtocol) -> LayerType {
     switch proto {
+    case .hopByHop: return .ipv6HopByHop
+    case .icmp: return .icmpv4
+    case .igmp: return .igmp
+    case .ipv4: return .ipv4
     case .tcp: return .tcp
     case .udp: return .udp
-    case .icmp: return .icmpv4
-    case .icmpv6: return .icmpv6
-    case .igmp: return .igmp
+    case .ipv6: return .ipv6
+    case .routing: return .ipv6Routing
     case .fragment: return .ipv6Fragment
     case .gre: return .gre
     case .esp: return .esp
     case .ah: return .ah
+    case .icmpv6: return .icmpv6
+    case .destinationOptions: return .ipv6DestinationOptions
     case .etherIP: return .etherIP
     case .sctp: return .sctp
     case .udpLite: return .udpLite

@@ -114,13 +114,16 @@ public struct EAPDecoder: LayerDecoder {
 
         var methodType: UInt8?
         var typeData = Data()
+        let declared = Int(length)
+        let bodyEnd = (declared >= 4 && declared <= data.count) ? declared : data.count
+        var bodyReader = ByteReader(data[(data.startIndex + 4)..<(data.startIndex + bodyEnd)])
         if code == 1 || code == 2 {  // request / response carry a method
-            methodType = try? reader.readUInt8()
-            typeData = reader.readRemaining()
+            methodType = try? bodyReader.readUInt8()
+            typeData = bodyReader.readRemaining()
         }
         let layer = EAP(
             code: code, identifier: identifier, length: length, methodType: methodType,
-            typeData: typeData, bytes: data)
+            typeData: typeData, bytes: data.prefix(bodyEnd))
         return DecodeResult(layer: layer, next: .done)
     }
 }
@@ -191,15 +194,19 @@ public struct OSPFDecoder: LayerDecoder {
         let authType = try reader.readUInt16()
         try reader.skip(8)  // authentication data
 
+        let declared = Int(packetLength)
+        let packetEnd = (declared >= 24 && declared <= data.count) ? declared : data.count
+        var bodyReader = ByteReader(data[(data.startIndex + 24)..<(data.startIndex + packetEnd)])
+
         var hello: OSPFHello?
         if messageType == 1 {
-            hello = Self.parseHello(&reader)
+            hello = Self.parseHello(&bodyReader)
         }
 
         let layer = OSPF(
             version: version, messageType: messageType, packetLength: packetLength,
             routerID: routerID, areaID: areaID, checksum: checksum, authType: authType,
-            hello: hello, bytes: data)
+            hello: hello, bytes: data.prefix(packetEnd))
         return DecodeResult(layer: layer, next: .done)
     }
 

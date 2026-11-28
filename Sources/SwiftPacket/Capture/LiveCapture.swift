@@ -1,6 +1,16 @@
 import Cpcap
 import Foundation
 
+/// Packet direction filter for ``LiveCapture/setDirection(_:)``.
+public enum CaptureDirection: Sendable, Hashable {
+    /// Capture both incoming and outgoing packets (the default).
+    case inOut
+    /// Capture only packets received by the host.
+    case incoming
+    /// Capture only packets transmitted by the host.
+    case outgoing
+}
+
 /// Captures packets live from a network interface.
 ///
 /// Live capture requires access to the BPF devices (`/dev/bpf*`), which
@@ -29,6 +39,27 @@ public final class LiveCapture: PacketSource, Sendable {
         try engine.setFilter(expression)
     }
 
+    /// Restricts capture to incoming, outgoing, or both directions
+    /// (`pcap_setdirection`). Not supported on all platforms or interfaces.
+    /// - Throws: ``PcapError`` if the platform or interface rejects the setting.
+    public func setDirection(_ direction: CaptureDirection) throws {
+        try engine.setDirection(direction)
+    }
+
+    /// Returns the link-layer header types supported by this interface
+    /// (`pcap_list_datalinks`).
+    /// - Throws: ``PcapError`` on failure.
+    public func availableDatalinks() throws -> [LinkType] {
+        try engine.availableDatalinks()
+    }
+
+    /// Switches the link-layer header type used by this capture handle
+    /// (`pcap_set_datalink`), updating ``linkType`` on success.
+    /// - Throws: ``PcapError`` if the interface does not support `linkType`.
+    public func setDatalink(_ linkType: LinkType) throws {
+        try engine.setDatalink(linkType)
+    }
+
     /// The capture's received / dropped counters (`pcap_stats`).
     /// - Throws: ``PcapError`` (drop statistics are unavailable on some
     ///   platforms and always on savefiles).
@@ -46,6 +77,12 @@ public final class LiveCapture: PacketSource, Sendable {
     @discardableResult
     public func send(_ data: Data) throws -> Int {
         try engine.inject(data)
+    }
+
+    /// Stops capture and releases the underlying libpcap handle immediately
+    /// instead of waiting for deinitialization. Idempotent.
+    public func close() {
+        engine.close()
     }
 
     private static func open(interface: String, config: CaptureConfig) throws -> OpaquePointer {
@@ -69,6 +106,14 @@ public final class LiveCapture: PacketSource, Sendable {
             // Best effort: fails on interfaces that can't do RFMON, in which
             // case activation below surfaces the error.
             pcap_set_rfmon(handle, 1)
+        }
+        if let precision = config.timestampPrecision {
+            let value: Int32 =
+                precision == .nanosecond ? PCAP_TSTAMP_PRECISION_NANO : PCAP_TSTAMP_PRECISION_MICRO
+            pcap_set_tstamp_precision(handle, value)
+        }
+        if let tstampType = config.timestampType {
+            pcap_set_tstamp_type(handle, tstampType)
         }
 
         let status = pcap_activate(handle)

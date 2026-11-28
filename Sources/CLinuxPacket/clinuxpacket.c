@@ -72,8 +72,8 @@ int swiftpacket_afpacket_open(const char *interface_name,
     return fd;
 }
 
-int swiftpacket_afpacket_set_fanout(int fd, uint16_t group_id) {
-    int argument = (int)group_id | (PACKET_FANOUT_HASH << 16);
+int swiftpacket_afpacket_set_fanout(int fd, uint16_t group_id, uint16_t mode) {
+    int argument = (int)group_id | ((int)mode << 16);
     if (setsockopt(fd, SOL_PACKET, PACKET_FANOUT, &argument, sizeof(argument)) < 0) {
         return -errno;
     }
@@ -251,6 +251,9 @@ int swiftpacket_ring_next(swiftpacket_ring *ring,
                           uint32_t *capture_length_out,
                           uint32_t *original_length_out,
                           swiftpacket_timestamp *timestamp,
+                          uint16_t *vlan_tpid_out,
+                          uint16_t *vlan_tci_out,
+                          int *has_vlan_out,
                           int timeout_milliseconds) {
     // Advance within the block we already hold.
     if (ring->frames_left > 0 && ring->current_frame != NULL) {
@@ -311,6 +314,23 @@ int swiftpacket_ring_next(swiftpacket_ring *ring,
         timestamp->seconds = (int64_t)frame->tp_sec;
         timestamp->nanoseconds = (int64_t)frame->tp_nsec;
     }
+    int has_vlan = 0;
+    uint16_t vlan_tpid = 0x8100;
+    uint16_t vlan_tci = 0;
+#ifdef TP_STATUS_VLAN_VALID
+    if (frame->tp_status & TP_STATUS_VLAN_VALID) {
+        has_vlan = 1;
+        vlan_tci = (uint16_t)frame->hv1.tp_vlan_tci;
+#ifdef TP_STATUS_VLAN_TPID_VALID
+        if (frame->tp_status & TP_STATUS_VLAN_TPID_VALID) {
+            vlan_tpid = (uint16_t)frame->hv1.tp_vlan_tpid;
+        }
+#endif
+    }
+#endif
+    if (has_vlan_out) *has_vlan_out = has_vlan;
+    if (vlan_tpid_out) *vlan_tpid_out = vlan_tpid;
+    if (vlan_tci_out) *vlan_tci_out = vlan_tci;
     return 1;
 }
 

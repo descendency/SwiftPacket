@@ -10,7 +10,7 @@ import SwiftPacket
 /// block resolves to its specific assignee rather than the parent registrar.
 ///
 /// ```swift
-/// let database = try OUIDatabase.shared
+/// let database = try OUIDatabase.shared.get()
 /// database.vendor(for: someMAC)          // "Apple, Inc."
 /// ```
 public struct OUIDatabase: Sendable {
@@ -18,12 +18,14 @@ public struct OUIDatabase: Sendable {
     private struct Section: Sendable {
         let count: Int
         let bits: Int
-        /// Absolute offset of the 6-byte key array in `data`.
+        /// 0-relative offset of the 6-byte key array in `data`.
         let keysOffset: Int
-        /// Absolute offset of the u32 name-offset array in `data`.
+        /// 0-relative offset of the u32 name-offset array in `data`.
         let offsetsOffset: Int
-        /// Absolute offset of the name blob in `data`.
+        /// 0-relative offset of the name blob in `data`.
         let blobOffset: Int
+        /// Byte length of the name blob.
+        let blobLength: Int
         let mask: UInt64
     }
 
@@ -53,39 +55,47 @@ public struct OUIDatabase: Sendable {
 
     init(data: Data) throws {
         self.data = data
-        var cursor = data.startIndex
+        let base = data.startIndex
+        var offset = 0
         func readU32() throws -> Int {
-            guard cursor + 4 <= data.endIndex else { throw OUIError.malformed }
+            guard offset + 4 <= data.count else { throw OUIError.malformed }
+            let i = base + offset
             let value =
-                UInt32(data[cursor]) | UInt32(data[cursor + 1]) << 8
-                | UInt32(data[cursor + 2]) << 16 | UInt32(data[cursor + 3]) << 24
-            cursor += 4
+                UInt32(data[i]) | UInt32(data[i + 1]) << 8
+                | UInt32(data[i + 2]) << 16 | UInt32(data[i + 3]) << 24
+            offset += 4
             return Int(value)
         }
 
-        guard data.count >= 4, data[cursor] == 0x53, data[cursor + 1] == 0x50,
-            data[cursor + 2] == 0x4F, data[cursor + 3] == 0x31  // "SPO1"
+        guard data.count >= 4, data[base] == 0x53, data[base + 1] == 0x50,
+            data[base + 2] == 0x4F, data[base + 3] == 0x31  // "SPO1"
         else { throw OUIError.malformed }
-        cursor += 4
+        offset += 4
 
         // Sections are stored 24, 28, 36; search order is longest-first.
         var parsed: [Int: Section] = [:]
         for bits in [24, 28, 36] {
             let count = try readU32()
-            let keysOffset = cursor
-            cursor += count * 6
-            let offsetsOffset = cursor
-            cursor += count * 4
+            let (keysBytes, kOverflow) = count.multipliedReportingOverflow(by: 6)
+            let (offsetsBytes, oOverflow) = count.multipliedReportingOverflow(by: 4)
+            guard !kOverflow, !oOverflow else { throw OUIError.malformed }
+            let keysOffset = offset
+            guard keysOffset + keysBytes <= data.count else { throw OUIError.malformed }
+            offset += keysBytes
+            let offsetsOffset = offset
+            guard offsetsOffset + offsetsBytes <= data.count else { throw OUIError.malformed }
+            offset += offsetsBytes
             let blobLength = try readU32()
-            let blobOffset = cursor
-            cursor += blobLength
-            guard cursor <= data.endIndex else { throw OUIError.malformed }
+            let blobOffset = offset
+            guard blobOffset + blobLength <= data.count else { throw OUIError.malformed }
+            offset += blobLength
             parsed[bits] = Section(
                 count: count,
                 bits: bits,
                 keysOffset: keysOffset,
                 offsetsOffset: offsetsOffset,
                 blobOffset: blobOffset,
+                blobLength: blobLength,
                 mask: bits == 48 ? .max : (((1 << bits) - 1) as UInt64) << (48 - bits)
             )
         }
@@ -109,7 +119,7 @@ public struct OUIDatabase: Sendable {
         var low = 0
         var high = section.count - 1
         while low <= high {
-            let mid = (low + high) / 2
+            let mid = low + (high - low) / 2
             let keyStart = base + section.keysOffset + mid * 6
             var candidate: UInt64 = 0
             for index in 0..<6 { candidate = candidate << 8 | UInt64(data[keyStart + index]) }
@@ -131,11 +141,11 @@ public struct OUIDatabase: Sendable {
         let nameOffset =
             Int(data[offsetStart]) | Int(data[offsetStart + 1]) << 8
             | Int(data[offsetStart + 2]) << 16 | Int(data[offsetStart + 3]) << 24
+        guard nameOffset >= 0, nameOffset + 2 <= section.blobLength else { return nil }
         let entryStart = base + section.blobOffset + nameOffset
-        guard entryStart + 2 <= data.endIndex else { return nil }
         let length = Int(data[entryStart]) | Int(data[entryStart + 1]) << 8
+        guard nameOffset + 2 + length <= section.blobLength else { return nil }
         let textStart = entryStart + 2
-        guard textStart + length <= data.endIndex else { return nil }
         return String(decoding: data[textStart..<(textStart + length)], as: UTF8.self)
     }
 }

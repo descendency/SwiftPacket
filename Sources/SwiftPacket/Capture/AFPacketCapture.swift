@@ -6,6 +6,28 @@
     import Foundation
     import Glibc
 
+    /// Load-balancing algorithm for Linux `PACKET_FANOUT` socket groups.
+    ///
+    /// Raw values match `<linux/if_packet.h>` `PACKET_FANOUT_*` constants.
+    public enum AFPacketFanoutMode: UInt16, Sendable, Hashable {
+        /// Flow-affine hash across 5-tuple (`PACKET_FANOUT_HASH`).
+        case hash = 0
+        /// Round-robin per packet (`PACKET_FANOUT_LB`).
+        case loadBalance = 1
+        /// Route by receiving CPU ID (`PACKET_FANOUT_CPU`).
+        case cpu = 2
+        /// Spill over to next socket when full (`PACKET_FANOUT_ROLLOVER`).
+        case rollover = 3
+        /// Random distribution (`PACKET_FANOUT_RND`).
+        case random = 4
+        /// Route by NIC receive queue (`PACKET_FANOUT_QM`).
+        case queueMapping = 5
+        /// Classic BPF-selected socket (`PACKET_FANOUT_CBPF`).
+        case cBPF = 6
+        /// eBPF-selected socket (`PACKET_FANOUT_EBPF`).
+        case eBPF = 7
+    }
+
     /// Captures packets on Linux through a native `AF_PACKET` socket instead
     /// of libpcap.
     ///
@@ -37,14 +59,22 @@
         ///   - config: Snapshot length and promiscuous mode are honored;
         ///     `timeoutMilliseconds` bounds the internal poll interval.
         ///   - fanoutGroup: When set, joins the kernel fanout group with
-        ///     flow-hash load balancing. All members of a group must set the
-        ///     same id.
+        ///     `fanoutMode` load balancing. All members of a group must set the
+        ///     same id and mode.
+        ///   - fanoutMode: The `PACKET_FANOUT_*` distribution algorithm
+        ///     (defaults to `.hash`). Ignored when `fanoutGroup` is `nil`.
         /// - Throws: ``PcapError`` if the socket cannot be opened or configured.
         public init(
-            interface: String, config: CaptureConfig = .default, fanoutGroup: UInt16? = nil
+            interface: String,
+            config: CaptureConfig = .default,
+            fanoutGroup: UInt16? = nil,
+            fanoutMode: AFPacketFanoutMode = .hash
         ) throws {
             self.engine = try AFPacketEngine(
-                interface: interface, config: config, fanoutGroup: fanoutGroup)
+                interface: interface,
+                config: config,
+                fanoutGroup: fanoutGroup,
+                fanoutMode: fanoutMode)
         }
 
         public func packets() -> PacketSequence {
@@ -75,6 +105,11 @@
         /// Whether packets are being delivered through the `TPACKET_V3` ring
         /// (as opposed to the plain-socket fallback).
         public var usesRing: Bool { engine.usesRing }
+
+        /// Stops capture and releases the ring and socket immediately. Idempotent.
+        public func close() {
+            engine.close()
+        }
     }
 
     /// The `AF_PACKET` counterpart of `PcapEngine`, with the same concurrency
@@ -98,7 +133,12 @@
 
         var usesRing: Bool { ring != nil }
 
-        init(interface: String, config: CaptureConfig, fanoutGroup: UInt16?) throws {
+        init(
+            interface: String,
+            config: CaptureConfig,
+            fanoutGroup: UInt16?,
+            fanoutMode: AFPacketFanoutMode
+        ) throws {
             var hardwareType: Int32 = -1
             let fd = interface.withCString {
                 swiftpacket_afpacket_open($0, config.promiscuous ? 1 : 0, &hardwareType)
@@ -112,9 +152,23 @@
                 )
             }
 
+            // IMPORTANT: Set up TPACKET_V3 RX ring BEFORE joining PACKET_FANOUT.
+            // Linux's `packet_set_ring()` returns -EBUSY if `po->fanout` is
+            // already attached, which would silently disable the ring.
+            var ringError: Int32 = 0
+            let frameSize = Self.ringFrameSize(for: config)
+            let createdRing = swiftpacket_ring_setup(
+                fd,
+                UInt32(config.ringBlockSize),
+                UInt32(config.ringBlockCount),
+                frameSize,
+                config.timeoutMilliseconds,
+                &ringError)
+
             if let fanoutGroup {
-                let status = swiftpacket_afpacket_set_fanout(fd, fanoutGroup)
+                let status = swiftpacket_afpacket_set_fanout(fd, fanoutGroup, fanoutMode.rawValue)
                 guard status == 0 else {
+                    if let createdRing { swiftpacket_ring_close(createdRing) }
                     swiftpacket_afpacket_close(fd)
                     throw PcapError(
                         message: "PACKET_FANOUT failed: \(Self.errorText(-status))",
@@ -126,25 +180,36 @@
             self.descriptor = fd
             self.snapshotLength = config.snapshotLength
             self.pollMilliseconds = max(10, config.timeoutMilliseconds)
-            // ARPHRD_ETHER (1) and the ethernet-framed pseudo devices (veth,
-            // bridges, Linux loopback) all deliver Ethernet frames.
-            self.linkType = .ethernet
-
-            // Prefer the TPACKET_V3 ring; fall back to a plain recv socket
-            // (with a snapshot-sized copy buffer) if the ring can't be built.
-            var ringError: Int32 = 0
-            let frameSize = Self.ringFrameSize(for: config)
-            self.ring = swiftpacket_ring_setup(
-                fd,
-                UInt32(config.ringBlockSize),
-                UInt32(config.ringBlockCount),
-                frameSize,
-                config.timeoutMilliseconds,
-                &ringError)
+            self.linkType = Self.linkType(forHardwareType: hardwareType)
+            self.ring = createdRing
             self.buffer =
-                self.ring == nil
+                createdRing == nil
                 ? [UInt8](repeating: 0, count: Int(config.snapshotLength))
                 : []
+        }
+
+        /// Maps Linux `ARPHRD_*` hardware types (`SIOCGIFHWADDR`) to ``LinkType``.
+        private static func linkType(forHardwareType hardwareType: Int32) -> LinkType {
+            switch hardwareType {
+            case 65534: return .raw          // ARPHRD_NONE (TUN devices)
+            case 801: return .ieee80211      // ARPHRD_IEEE80211
+            case 803: return .ieee80211Radio // ARPHRD_IEEE80211_RADIOTAP
+            default: return .ethernet        // ARPHRD_ETHER (1), ARPHRD_LOOPBACK (772), veth, bridges
+            }
+        }
+
+        func close() {
+            requestStop()
+            queue.sync {
+                lock.lock()
+                let alreadyClosed = closed
+                closed = true
+                lock.unlock()
+                if !alreadyClosed {
+                    if let ring { swiftpacket_ring_close(ring) }
+                    swiftpacket_afpacket_close(descriptor)
+                }
+            }
         }
 
         /// A frame slot big enough for a full snapshot plus the TPACKET_V3
@@ -213,8 +278,10 @@
                 defer { pcap_close(dead) }
 
                 var program = bpf_program()
-                let compiled = expression.withCString {
-                    pcap_compile(dead, &program, $0, optimize ? 1 : 0, 0xFFFF_FFFF)
+                let compiled = PcapCompileLock.withLock {
+                    expression.withCString {
+                        pcap_compile(dead, &program, $0, optimize ? 1 : 0, 0xFFFF_FFFF)
+                    }
                 }
                 guard compiled == 0 else {
                     let text = pcap_geterr(dead).map { String(cString: $0) } ?? "compile error"
@@ -266,9 +333,12 @@
                 var captureLength: UInt32 = 0
                 var wireLength: UInt32 = 0
                 var timestamp = swiftpacket_timestamp(seconds: 0, nanoseconds: 0)
+                var vlanTPID: UInt16 = 0x8100
+                var vlanTCI: UInt16 = 0
+                var hasVLAN: Int32 = 0
                 let status = swiftpacket_ring_next(
                     ring, descriptor, &data, &captureLength, &wireLength,
-                    &timestamp, pollMilliseconds)
+                    &timestamp, &vlanTPID, &vlanTCI, &hasVLAN, pollMilliseconds)
 
                 if status == 0 { continue }  // timeout: check stop, wait again
                 guard status > 0, let data else {
@@ -277,9 +347,29 @@
                         code: status)
                 }
                 // Copy out of the mmap before the next ring_next call reclaims
-                // the block.
-                let bytes = Data(bytes: data, count: Int(captureLength))
-                return makePacket(bytes, wireLength: Int(wireLength), timestamp: timestamp)
+                // the block. If the NIC stripped an 802.1Q tag in hardware,
+                // re-insert the 4-byte VLAN tag after the 12-byte MAC addresses
+                // so downstream Ethernet + Dot1Q decoding sees the wire frame.
+                let rawCount = Int(captureLength)
+                var totalWireLength = Int(wireLength)
+                let bytes: Data
+                if hasVLAN != 0 && linkType == .ethernet && rawCount >= 12 {
+                    var reconstructed = Data()
+                    reconstructed.reserveCapacity(rawCount + 4)
+                    reconstructed.append(data, count: 12)
+                    reconstructed.append(contentsOf: [
+                        UInt8(vlanTPID >> 8), UInt8(vlanTPID & 0xFF),
+                        UInt8(vlanTCI >> 8), UInt8(vlanTCI & 0xFF),
+                    ])
+                    if rawCount > 12 {
+                        reconstructed.append(data.advanced(by: 12), count: rawCount - 12)
+                    }
+                    bytes = reconstructed
+                    totalWireLength += 4
+                } else {
+                    bytes = Data(bytes: data, count: rawCount)
+                }
+                return makePacket(bytes, wireLength: totalWireLength, timestamp: timestamp)
             }
         }
 

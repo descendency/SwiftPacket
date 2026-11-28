@@ -23,6 +23,30 @@ public struct IPv6Fragment: Layer {
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
 
+    public init(
+        nextHeader: IPProtocol, fragmentOffset: UInt16, moreFragments: Bool,
+        identification: UInt32, payload: Data = Data()
+    ) {
+        self.nextHeader = nextHeader
+        self.fragmentOffset = fragmentOffset
+        self.moreFragments = moreFragments
+        self.identification = identification
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(
+        nextHeader: IPProtocol, fragmentOffset: UInt16, moreFragments: Bool,
+        identification: UInt32, payload: Data, header: Data
+    ) {
+        self.nextHeader = nextHeader
+        self.fragmentOffset = fragmentOffset
+        self.moreFragments = moreFragments
+        self.identification = identification
+        self.payload = payload
+        self.header = header
+    }
+
     /// Whether this is the first fragment of its datagram.
     public var isFirstFragment: Bool { fragmentOffset == 0 }
 }

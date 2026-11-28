@@ -38,15 +38,21 @@ public protocol LayerDecoder: Sendable {
 public struct DecoderRegistry: Sendable {
     private var decoders: [LayerType: any LayerDecoder]
     private var linkMapping: [LinkType: LayerType]
+    /// Tracks whether this registry is the unmodified standard registry, so
+    /// ``StackDecoder`` can safely bypass dictionary lookup and boxing for hot
+    /// layers without silently ignoring custom overrides.
+    var usesStandardFastPath: Bool
 
     public init() {
         self.decoders = [:]
         self.linkMapping = [:]
+        self.usesStandardFastPath = false
     }
 
     /// Registers `decoder` as the handler for `type`.
     public mutating func register(_ type: LayerType, decoder: any LayerDecoder) {
         decoders[type] = decoder
+        usesStandardFastPath = false
     }
 
     /// Declares that captures with link type `link` begin decoding as `type`.

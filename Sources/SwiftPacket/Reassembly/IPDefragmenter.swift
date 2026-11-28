@@ -55,6 +55,21 @@ public enum CapturedReassemblyResult: Sendable {
 /// An `actor`, so it is safe to share across the concurrent tasks draining a
 /// capture.
 public actor IPDefragmenter {
+    /// Policy controlling which fragment wins when two fragments cover
+    /// overlapping byte offsets.
+    public enum OverlapPolicy: Sendable, Hashable {
+        /// Earlier-arriving fragment wins (RFC 5722 / Windows / default).
+        case firstWins
+        /// Later-arriving fragment overwrites earlier overlapping bytes.
+        case lastWins
+        /// BSD model: fragments starting at a smaller offset win; ties are
+        /// broken in favor of the earlier arrival.
+        case bsd
+        /// Linux model: fragments starting at a smaller offset win; ties at the
+        /// same offset are broken in favor of the later arrival.
+        case linux
+    }
+
     /// Bounds on buffering, guarding against resource exhaustion.
     public struct Configuration: Sendable {
         /// Largest reassembled datagram to allow (default 64 KiB, the IPv4
@@ -66,17 +81,21 @@ public actor IPDefragmenter {
         public var reassemblyTimeout: TimeInterval
         /// Most in-flight datagrams to track at once.
         public var maximumDatagrams: Int
+        /// How overlapping fragment byte ranges are resolved (default `.firstWins`).
+        public var overlapPolicy: OverlapPolicy
 
         public init(
             maximumDatagramBytes: Int = 65_535,
             maximumFragmentsPerDatagram: Int = 1024,
             reassemblyTimeout: TimeInterval = 30,
-            maximumDatagrams: Int = 4096
+            maximumDatagrams: Int = 4096,
+            overlapPolicy: OverlapPolicy = .firstWins
         ) {
             self.maximumDatagramBytes = maximumDatagramBytes
             self.maximumFragmentsPerDatagram = maximumFragmentsPerDatagram
             self.reassemblyTimeout = reassemblyTimeout
             self.maximumDatagrams = maximumDatagrams
+            self.overlapPolicy = overlapPolicy
         }
     }
 
@@ -127,12 +146,17 @@ public actor IPDefragmenter {
 
     /// Processes one packet, reassembling IP fragments.
     ///
-    /// - Parameter registry: used to re-decode a completed datagram; defaults
-    ///   to ``DecoderRegistry/standard``.
-    public func process(_ packet: Packet, using registry: DecoderRegistry = .standard)
-        -> DefragmentationResult
-    {
-        let now = Date()
+    /// - Parameters:
+    ///   - packet: The decoded packet to inspect.
+    ///   - registry: Used to re-decode a completed datagram; defaults to
+    ///     ``DecoderRegistry/standard``.
+    ///   - now: Reference timestamp for fragment-timeout eviction (pass capture
+    ///     timestamps when replaying offline files).
+    public func process(
+        _ packet: Packet,
+        using registry: DecoderRegistry = .standard,
+        now: Date = Date()
+    ) -> DefragmentationResult {
         evictStale(now: now)
         switch core(packet, now: now) {
         case .notFragment:
@@ -150,13 +174,18 @@ public actor IPDefragmenter {
     /// etc.). The reassembled packet is a bare IP datagram, so its
     /// ``CapturedPacket/linkType`` is ``LinkType/raw`` and its timestamp is
     /// carried over from the fragment that completed it.
-    public func process(_ captured: CapturedPacket, using registry: DecoderRegistry = .standard)
-        -> CapturedReassemblyResult
-    {
-        let now = Date()
-        evictStale(now: now)
+    ///
+    /// Timeout eviction defaults to the packet's own capture timestamp so
+    /// offline pcap replays age out fragments deterministically.
+    public func process(
+        _ captured: CapturedPacket,
+        using registry: DecoderRegistry = .standard,
+        now: Date? = nil
+    ) -> CapturedReassemblyResult {
+        let effectiveNow = now ?? captured.info.timestamp
+        evictStale(now: effectiveNow)
         let packet = captured.decoded(using: registry)
-        switch core(packet, now: now) {
+        switch core(packet, now: effectiveNow) {
         case .notFragment:
             return .passThrough(captured)
         case .incomplete:
@@ -205,11 +234,14 @@ public actor IPDefragmenter {
 
     /// Rebuilds a complete IPv4 datagram from the first fragment's header plus
     /// the reassembled payload: patches total length, clears the fragment
-    /// fields, and recomputes the header checksum.
-    private func rebuildIPv4(header: Data, payload: Data, finalProtocol: UInt8) -> Data {
+    /// fields, and recomputes the header checksum. Returns `nil` if the
+    /// resulting total length would exceed IPv4's 65,535-byte header limit.
+    private func rebuildIPv4(header: Data, payload: Data, finalProtocol: UInt8) -> Data? {
         var bytes = [UInt8](header)
+        guard bytes.count >= 20 else { return nil }
         let total = bytes.count + payload.count
-        bytes[2] = UInt8(total >> 8)
+        guard total <= 65_535 else { return nil }
+        bytes[2] = UInt8((total >> 8) & 0xFF)
         bytes[3] = UInt8(total & 0xFF)
         bytes[6] = 0  // clear flags (incl. MF) and the high fragment-offset bits
         bytes[7] = 0  // clear the low fragment-offset bits
@@ -244,10 +276,12 @@ public actor IPDefragmenter {
 
     /// Rebuilds a complete IPv6 datagram: the 40-byte base header with the
     /// fragment extension removed, next-header set to the real transport, and
-    /// payload length patched.
-    private func rebuildIPv6(header: Data, payload: Data, finalProtocol: UInt8) -> Data {
+    /// payload length patched. Returns `nil` if payload exceeds IPv6's 16-bit
+    /// payload-length field (65,535 bytes).
+    private func rebuildIPv6(header: Data, payload: Data, finalProtocol: UInt8) -> Data? {
+        guard header.count >= 40, payload.count <= 65_535 else { return nil }
         var bytes = [UInt8](header.prefix(40))
-        bytes[4] = UInt8(payload.count >> 8)
+        bytes[4] = UInt8((payload.count >> 8) & 0xFF)
         bytes[5] = UInt8(payload.count & 0xFF)
         bytes[6] = finalProtocol  // next header: skip the fragment extension
         return Data(bytes) + payload
@@ -263,11 +297,13 @@ public actor IPDefragmenter {
         now: Date,
         headerTemplate: Data,
         finalProtocol: UInt8,
-        rebuild: (Data, Data, UInt8) -> Data
+        rebuild: (Data, Data, UInt8) -> Data?
     ) -> CoreResult {
         // Reject obviously malformed or oversized fragments outright.
-        guard offsetBytes >= 0, offsetBytes + payload.count <= configuration.maximumDatagramBytes
-        else { return .incomplete }
+        let maxPayload = min(configuration.maximumDatagramBytes, 65_535)
+        guard offsetBytes >= 0, offsetBytes + payload.count <= maxPayload else {
+            return .incomplete
+        }
 
         var datagram =
             datagrams[key]
@@ -288,18 +324,21 @@ public actor IPDefragmenter {
 
         // Enforce caps: drop a datagram that is trying to exhaust us.
         if datagram.pieces.count > configuration.maximumFragmentsPerDatagram
-            || datagram.receivedBytes > configuration.maximumDatagramBytes
+            || datagram.receivedBytes > configuration.maximumDatagramBytes * 2
         {
             datagrams[key] = nil
             return .incomplete
         }
 
-        // Attempt reassembly if we know the total length.
+        // Fast interval check before allocating the reassembly buffer,
+        // preventing O(fragments × totalLength) memory/CPU amplification.
         if let total = datagram.totalLength,
+            Self.coversCompleteRange(datagram.pieces, total: total),
             let assembled = reassemble(datagram.pieces, total: total)
         {
             datagrams[key] = nil
-            let bytes = rebuild(datagram.headerTemplate, assembled, datagram.finalProtocol)
+            guard let bytes = rebuild(datagram.headerTemplate, assembled, datagram.finalProtocol)
+            else { return .incomplete }
             return .complete(bytes, isIPv6: key.isIPv6)
         }
 
@@ -310,22 +349,85 @@ public actor IPDefragmenter {
         return .incomplete
     }
 
+    /// Cheap O(k log k) interval-coverage check: returns `true` iff the union
+    /// of `[piece.offset, piece.offset + piece.data.count)` covers `0..<total`.
+    private static func coversCompleteRange(_ pieces: [Piece], total: Int) -> Bool {
+        if total == 0 { return true }
+        let sorted = pieces
+            .map { (start: $0.offset, end: $0.offset + $0.data.count) }
+            .sorted { $0.start < $1.start }
+        var covered = 0
+        for range in sorted {
+            if range.start > covered { return false }
+            if range.end > covered { covered = range.end }
+            if covered >= total { return true }
+        }
+        return covered >= total
+    }
+
     /// Returns the fully reassembled payload if `pieces` cover `0..<total`
-    /// with no gaps, resolving overlaps first-fragment-wins.
+    /// with no gaps, resolving overlaps according to
+    /// ``Configuration/overlapPolicy``.
     private func reassemble(_ pieces: [Piece], total: Int) -> Data? {
-        guard total >= 0, total <= configuration.maximumDatagramBytes else { return nil }
+        guard total >= 0, total <= min(configuration.maximumDatagramBytes, 65_535) else {
+            return nil
+        }
         var filled = [Bool](repeating: false, count: total)
         var buffer = [UInt8](repeating: 0, count: total)
 
-        // Earlier fragments win overlaps: process in arrival order and only
-        // write bytes not already filled.
-        for piece in pieces {
-            for (index, byte) in piece.data.enumerated() {
-                let position = piece.offset + index
-                guard position < total else { break }
-                if !filled[position] {
+        switch configuration.overlapPolicy {
+        case .firstWins:
+            for piece in pieces {
+                for (index, byte) in piece.data.enumerated() {
+                    let position = piece.offset + index
+                    guard position < total else { break }
+                    if !filled[position] {
+                        filled[position] = true
+                        buffer[position] = byte
+                    }
+                }
+            }
+        case .lastWins:
+            for piece in pieces {
+                for (index, byte) in piece.data.enumerated() {
+                    let position = piece.offset + index
+                    guard position < total else { break }
                     filled[position] = true
                     buffer[position] = byte
+                }
+            }
+        case .bsd:
+            let ordered = pieces.enumerated().sorted { lhs, rhs in
+                if lhs.element.offset != rhs.element.offset {
+                    return lhs.element.offset < rhs.element.offset
+                }
+                return lhs.offset < rhs.offset
+            }
+            for (_, piece) in ordered {
+                for (index, byte) in piece.data.enumerated() {
+                    let position = piece.offset + index
+                    guard position < total else { break }
+                    if !filled[position] {
+                        filled[position] = true
+                        buffer[position] = byte
+                    }
+                }
+            }
+        case .linux:
+            let ordered = pieces.enumerated().sorted { lhs, rhs in
+                if lhs.element.offset != rhs.element.offset {
+                    return lhs.element.offset < rhs.element.offset
+                }
+                return lhs.offset > rhs.offset
+            }
+            for (_, piece) in ordered {
+                for (index, byte) in piece.data.enumerated() {
+                    let position = piece.offset + index
+                    guard position < total else { break }
+                    if !filled[position] {
+                        filled[position] = true
+                        buffer[position] = byte
+                    }
                 }
             }
         }

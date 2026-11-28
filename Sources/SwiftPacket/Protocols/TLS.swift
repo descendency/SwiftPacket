@@ -29,8 +29,46 @@ public struct TLSRecord: Sendable {
     public var isChangeCipherSpec: Bool { contentType == 20 }
 }
 
+/// A parsed TLS alert record (content type 21, RFC 8446 §6).
+public struct TLSAlert: Sendable, Hashable {
+    /// 1 = warning, 2 = fatal.
+    public let level: UInt8
+    /// Alert description code (e.g. 0 = close_notify, 40 = handshake_failure, 42 = bad_certificate).
+    public let descriptionCode: UInt8
+
+    public var isFatal: Bool { level == 2 }
+
+    public var descriptionName: String {
+        switch descriptionCode {
+        case 0: return "close_notify"
+        case 10: return "unexpected_message"
+        case 20: return "bad_record_mac"
+        case 40: return "handshake_failure"
+        case 42: return "bad_certificate"
+        case 43: return "unsupported_certificate"
+        case 44: return "certificate_revoked"
+        case 45: return "certificate_expired"
+        case 46: return "certificate_unknown"
+        case 47: return "illegal_parameter"
+        case 48: return "unknown_ca"
+        case 49: return "access_denied"
+        case 50: return "decode_error"
+        case 51: return "decrypt_error"
+        case 70: return "protocol_version"
+        case 71: return "insufficient_security"
+        case 80: return "internal_error"
+        case 90: return "user_canceled"
+        case 109: return "missing_extension"
+        case 110: return "unsupported_extension"
+        case 112: return "unrecognized_name"
+        case 120: return "no_application_protocol"
+        default: return "alert-\(descriptionCode)"
+        }
+    }
+}
+
 /// A parsed TLS ClientHello, with the fields a network monitor wants: SNI,
-/// ALPN, and the JA3 ingredients.
+/// ALPN, and the JA3/JA4 ingredients.
 public struct TLSClientHello: Sendable {
     public let legacyVersion: UInt16
     public let random: Data
@@ -51,6 +89,8 @@ public struct TLSClientHello: Sendable {
     public let supportedVersions: [UInt16]
     /// Offered signature schemes from extension 13.
     public let signatureAlgorithms: [UInt16]
+    /// Named groups offered in the TLS 1.3 `key_share` extension (51).
+    public let keyShareGroups: [UInt16]
 
     /// The JA3 fingerprint input string
     /// (`version,ciphers,extensions,groups,pointFormats`, GREASE excluded).
@@ -66,8 +106,16 @@ public struct TLSClientHello: Sendable {
     public var ja3: String { md5Hex(ja3String) }
 }
 
-/// A parsed TLS ServerHello.
+/// A parsed TLS ServerHello (or TLS 1.3 HelloRetryRequest).
 public struct TLSServerHello: Sendable {
+    /// RFC 8446 §4.1.3 magic random value identifying a HelloRetryRequest.
+    public static let helloRetryRequestRandom = Data([
+        0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+        0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+        0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+        0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+    ])
+
     public let legacyVersion: UInt16
     public let random: Data
     public let sessionID: Data
@@ -79,6 +127,11 @@ public struct TLSServerHello: Sendable {
     public let alpnProtocol: String?
     /// The negotiated version from extension 43, when present (TLS 1.3).
     public let supportedVersion: UInt16?
+    /// The selected key_share group (extension 51), when present (TLS 1.3).
+    public let keyShareGroup: UInt16?
+
+    /// Whether this ServerHello is actually a TLS 1.3 HelloRetryRequest (RFC 8446 §4.1.3).
+    public var isHelloRetryRequest: Bool { random == Self.helloRetryRequestRandom }
 
     /// The version actually negotiated: the supported_versions extension when
     /// present, the legacy field otherwise.
@@ -112,6 +165,8 @@ public struct TLS: Layer {
     public let certificateDERs: [Data]
     /// The certificates that parsed successfully, in wire order.
     public let certificates: [X509Certificate]
+    /// Plaintext alert records decoded from this flight (content type 21, 2-byte body).
+    public let alerts: [TLSAlert]
     /// Whether a record or handshake message extended past the available bytes.
     public let isTruncated: Bool
 
@@ -128,8 +183,11 @@ public struct TLS: Layer {
 public struct TLSDecoder: LayerDecoder {
     public init() {}
 
+    /// Maximum legal TLS record fragment length (RFC 5246 §6.2.3: 2^14 + 2048).
+    private static let maxRecordLength = 18_432
+
     /// Whether `data` plausibly starts a TLS record: a known content type,
-    /// an SSL3/TLS version, and a nonzero length. Used to route TCP payloads.
+    /// an SSL3/TLS version, and a valid length (`1...18432`). Used to route TCP payloads.
     public static func looksLikeTLSRecord(_ data: Data) -> Bool {
         guard data.count >= 5 else { return false }
         let base = data.startIndex
@@ -137,7 +195,8 @@ public struct TLSDecoder: LayerDecoder {
         let major = data[base + 1]
         let minor = data[base + 2]
         let length = Int(data[base + 3]) << 8 | Int(data[base + 4])
-        return (20...23).contains(contentType) && major == 3 && minor <= 4 && length > 0
+        return (20...23).contains(contentType) && major == 3 && minor <= 4
+            && length > 0 && length <= maxRecordLength
     }
 
     /// Parses TLS content from `data`, which must start at a record boundary.
@@ -151,6 +210,7 @@ public struct TLSDecoder: LayerDecoder {
         var reader = ByteReader(data)
         var records: [TLSRecord] = []
         var handshakeData = Data()
+        var alerts: [TLSAlert] = []
         var truncated = false
 
         // Records: type(1) version(2) length(2) fragment.
@@ -183,6 +243,12 @@ public struct TLSDecoder: LayerDecoder {
             // Handshake messages may span records; coalesce their fragments.
             if contentType == 22 {
                 handshakeData.append(fragment)
+            } else if contentType == 21, fragment.count == 2 {
+                let b = fragment.startIndex
+                let level = fragment[b]
+                if level == 1 || level == 2 {
+                    alerts.append(TLSAlert(level: level, descriptionCode: fragment[b + 1]))
+                }
             }
         }
         if records.isEmpty {
@@ -206,7 +272,10 @@ public struct TLSDecoder: LayerDecoder {
             switch messageType {
             case 1: clientHello = clientHello ?? Self.parseClientHello(body)
             case 2: serverHello = serverHello ?? Self.parseServerHello(body)
-            case 11: certificateDERs = Self.parseCertificateMessage(body)
+            case 11:
+                if certificateDERs.isEmpty {
+                    certificateDERs = Self.parseCertificateMessage(body)
+                }
             default: break
             }
         }
@@ -219,6 +288,7 @@ public struct TLSDecoder: LayerDecoder {
             serverHello: serverHello,
             certificateDERs: certificateDERs,
             certificates: certificateDERs.compactMap { try? X509Certificate(der: $0) },
+            alerts: alerts,
             isTruncated: truncated,
             bytes: data.prefix(consumed)
         )
@@ -266,19 +336,26 @@ public struct TLSDecoder: LayerDecoder {
         var ecPointFormats: [UInt8] = []
         var supportedVersions: [UInt16] = []
         var signatureAlgorithms: [UInt16] = []
+        var keyShareGroups: [UInt16] = []
 
         for (type, content) in parseExtensions(&reader) {
             extensionTypes.append(type)
             var ext = ByteReader(content)
             switch type {
-            case 0:  // server_name: list length, then type(1)=host, length(2), name
-                guard
-                    (try? ext.skip(2)) != nil,
-                    let nameType = try? ext.readUInt8(), nameType == 0,
-                    let nameLength = try? ext.readUInt16(),
-                    let name = try? ext.readBytes(Int(nameLength))
-                else { break }
-                serverName = String(decoding: name, as: UTF8.self)
+            case 0:  // server_name: list length, then entries (type(1), length(2), name)
+                if let listLen = try? ext.readUInt16(),
+                    let listData = try? ext.readBytes(Int(listLen))
+                {
+                    var names = ByteReader(listData)
+                    while let nameType = try? names.readUInt8(),
+                        let nameLength = try? names.readUInt16(),
+                        let name = try? names.readBytes(Int(nameLength))
+                    {
+                        if nameType == 0 && serverName == nil {
+                            serverName = String(decoding: name, as: UTF8.self)
+                        }
+                    }
+                }
             case 10:  // supported_groups
                 supportedGroups = readUInt16List(&ext)
             case 11:  // ec_point_formats: length(1), bytes
@@ -290,16 +367,36 @@ public struct TLSDecoder: LayerDecoder {
             case 13:  // signature_algorithms
                 signatureAlgorithms = readUInt16List(&ext)
             case 16:  // ALPN: list length(2), then length(1)-prefixed names
-                guard (try? ext.skip(2)) != nil else { break }
-                while let length = try? ext.readUInt8(),
-                    let name = try? ext.readBytes(Int(length))
+                if let listLen = try? ext.readUInt16(),
+                    let listData = try? ext.readBytes(Int(listLen))
                 {
-                    alpnProtocols.append(String(decoding: name, as: UTF8.self))
+                    var list = ByteReader(listData)
+                    while let length = try? list.readUInt8(),
+                        let name = try? list.readBytes(Int(length))
+                    {
+                        alpnProtocols.append(String(decoding: name, as: UTF8.self))
+                    }
                 }
             case 43:  // supported_versions (client form): length(1), UInt16s
-                guard (try? ext.skip(1)) != nil else { break }
-                while let version = try? ext.readUInt16() {
-                    supportedVersions.append(version)
+                if let listLen = try? ext.readUInt8(),
+                    let listData = try? ext.readBytes(Int(listLen))
+                {
+                    var list = ByteReader(listData)
+                    while let version = try? list.readUInt16() {
+                        supportedVersions.append(version)
+                    }
+                }
+            case 51:  // key_share (client form): client_shares length(2), then (group(2), key_exchange_len(2), bytes)
+                if let listLen = try? ext.readUInt16(),
+                    let listData = try? ext.readBytes(Int(listLen))
+                {
+                    var list = ByteReader(listData)
+                    while let group = try? list.readUInt16(),
+                        let keyLen = try? list.readUInt16(),
+                        (try? list.skip(Int(keyLen))) != nil
+                    {
+                        keyShareGroups.append(group)
+                    }
                 }
             default:
                 break
@@ -318,7 +415,8 @@ public struct TLSDecoder: LayerDecoder {
             supportedGroups: supportedGroups,
             ecPointFormats: ecPointFormats,
             supportedVersions: supportedVersions,
-            signatureAlgorithms: signatureAlgorithms
+            signatureAlgorithms: signatureAlgorithms,
+            keyShareGroups: keyShareGroups
         )
     }
 
@@ -332,20 +430,27 @@ public struct TLSDecoder: LayerDecoder {
         var extensionTypes: [UInt16] = []
         var alpnProtocol: String?
         var supportedVersion: UInt16?
+        var keyShareGroup: UInt16?
 
         for (type, content) in parseExtensions(&reader) {
             extensionTypes.append(type)
             var ext = ByteReader(content)
             switch type {
             case 16:
-                if (try? ext.skip(2)) != nil,
-                    let length = try? ext.readUInt8(),
-                    let name = try? ext.readBytes(Int(length))
+                if let listLen = try? ext.readUInt16(),
+                    let listData = try? ext.readBytes(Int(listLen))
                 {
-                    alpnProtocol = String(decoding: name, as: UTF8.self)
+                    var list = ByteReader(listData)
+                    if let length = try? list.readUInt8(),
+                        let name = try? list.readBytes(Int(length))
+                    {
+                        alpnProtocol = String(decoding: name, as: UTF8.self)
+                    }
                 }
             case 43:  // supported_versions (server form): a single UInt16
                 supportedVersion = try? ext.readUInt16()
+            case 51:  // key_share (server form): group(2) [+ key_exchange_len(2) + bytes]
+                keyShareGroup = try? ext.readUInt16()
             default:
                 break
             }
@@ -359,7 +464,8 @@ public struct TLSDecoder: LayerDecoder {
             compressionMethod: compressionMethod,
             extensionTypes: extensionTypes,
             alpnProtocol: alpnProtocol,
-            supportedVersion: supportedVersion
+            supportedVersion: supportedVersion,
+            keyShareGroup: keyShareGroup
         )
     }
 
@@ -369,12 +475,13 @@ public struct TLSDecoder: LayerDecoder {
     static func parseCertificateMessage(_ body: Data) -> [Data] {
         var reader = ByteReader(body)
         guard let totalLength = try? reader.readUInt24(),
-            Int(totalLength) <= reader.remaining
+            let listData = try? reader.readBytes(Int(totalLength))
         else { return [] }
+        var list = ByteReader(listData)
         var certificates: [Data] = []
-        while reader.remaining >= 3 {
-            guard let length = try? reader.readUInt24(),
-                let der = try? reader.readBytes(Int(length))
+        while list.remaining >= 3 {
+            guard let length = try? list.readUInt24(),
+                let der = try? list.readBytes(Int(length))
             else { break }
             certificates.append(der)
         }

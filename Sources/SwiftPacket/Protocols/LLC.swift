@@ -18,6 +18,32 @@ public struct LLC: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    public init(
+        dsap: UInt8 = 0xAA, ssap: UInt8 = 0xAA, control: UInt16 = 0x03,
+        oui: UInt32? = 0, snapType: EtherType? = nil, payload: Data = Data()
+    ) {
+        self.dsap = dsap
+        self.ssap = ssap
+        self.control = control
+        self.oui = oui
+        self.snapType = snapType
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(
+        dsap: UInt8, ssap: UInt8, control: UInt16, oui: UInt32?, snapType: EtherType?,
+        payload: Data, header: Data
+    ) {
+        self.dsap = dsap
+        self.ssap = ssap
+        self.control = control
+        self.oui = oui
+        self.snapType = snapType
+        self.payload = payload
+        self.header = header
+    }
 }
 
 /// Decodes an 802.2 LLC header. STP BPDUs (DSAP `0x42`) chain to the ``STP``

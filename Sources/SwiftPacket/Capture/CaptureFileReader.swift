@@ -7,6 +7,11 @@ import Foundation
 /// reads pcapng (which Wireshark writes by default), and reports each packet's
 /// own link type — useful for pcapng captures that mix interfaces.
 ///
+/// Files are memory-mapped (`.mappedIfSafe`) and streamed lazily one packet at
+/// a time via ``packets()``, keeping memory usage O(1) even on multi-gigabyte
+/// captures. A truncated tail yields the packets read so far rather than an
+/// error.
+///
 /// ```swift
 /// let reader = try CaptureFileReader(contentsOf: url)
 /// for try await captured in reader.packets() {
@@ -14,12 +19,9 @@ import Foundation
 ///     print(packet.summary)
 /// }
 /// ```
-///
-/// The whole file is parsed up front, so packets are available immediately and
-/// iteration never blocks. A truncated tail yields the packets read so far
-/// rather than an error.
 public final class CaptureFileReader: PacketSource, Sendable {
-    private let engine: BufferedPacketEngine
+    private let data: Data
+    private let engine: StreamingCaptureEngine
 
     /// The container format detected for this file.
     public let format: CaptureFileFormat
@@ -29,23 +31,40 @@ public final class CaptureFileReader: PacketSource, Sendable {
     /// ``CapturedPacket/linkType``.
     public var linkType: LinkType { engine.linkType }
 
-    /// The packets read from the file, also available as the eager array
-    /// (``packets()`` returns the same packets as an async sequence).
-    public let parsedPackets: [CapturedPacket]
+    /// Materializes every packet in the capture into an array (convenience for
+    /// small captures; prefer iterating ``packets()`` to stream large files in
+    /// constant memory).
+    public var parsedPackets: [CapturedPacket] {
+        (try? CaptureFile.read(data)) ?? []
+    }
 
-    /// Opens and parses the capture file at `url`.
+    /// All Name Resolution Block (NRB) host records present in a pcapng file
+    /// (empty for classic `.pcap`).
+    public var nameRecords: [PcapNGNameRecord] {
+        guard format == .pcapng else { return [] }
+        return (try? CaptureFile.readPcapNGMetadata(data).nameRecords) ?? []
+    }
+
+    /// All Decryption Secrets Blocks (DSB) present in a pcapng file (such as
+    /// embedded TLS key logs; empty for classic `.pcap`).
+    public var decryptionSecrets: [PcapNGDecryptionSecrets] {
+        guard format == .pcapng else { return [] }
+        return (try? CaptureFile.readPcapNGMetadata(data).decryptionSecrets) ?? []
+    }
+
+    /// Opens the capture file at `url` using memory mapping.
     /// - Throws: ``CaptureFileError`` if the format is unrecognized or the
     ///   header is truncated.
     public convenience init(contentsOf url: URL) throws {
-        try self.init(data: Data(contentsOf: url))
+        try self.init(data: Data(contentsOf: url, options: .mappedIfSafe))
     }
 
-    /// Parses an in-memory capture.
+    /// Opens an in-memory capture buffer for streaming.
     public init(data: Data) throws {
-        let parsed = try CaptureFile.parse(data)
-        self.format = parsed.format
-        self.parsedPackets = parsed.packets
-        self.engine = BufferedPacketEngine(packets: parsed.packets, linkType: parsed.linkType)
+        let cursor = try CaptureFileCursor(data: data)
+        self.data = data
+        self.format = cursor.format
+        self.engine = StreamingCaptureEngine(cursor: cursor)
     }
 
     public func packets() -> PacketSequence {

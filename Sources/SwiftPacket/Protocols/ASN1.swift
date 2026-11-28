@@ -95,10 +95,17 @@ struct ASN1Reader {
         var tagNumber = UInt64(identifier & 0x1F)
         if tagNumber == 0x1F {
             tagNumber = 0
+            var terminated = false
             for _ in 0..<9 {
                 let byte = try reader.readUInt8()
                 tagNumber = tagNumber << 7 | UInt64(byte & 0x7F)
-                if byte & 0x80 == 0 { break }
+                if byte & 0x80 == 0 {
+                    terminated = true
+                    break
+                }
+            }
+            guard terminated else {
+                throw DecodingError.malformed("ASN.1 high-tag number exceeds 9 octets")
             }
         }
 
@@ -217,19 +224,32 @@ extension ASN1Element {
         guard elementClass == .universal else { return nil }
         let text = String(decoding: content, as: UTF8.self)
         guard text.hasSuffix("Z") else { return nil }
-        let digits = text.dropLast().prefix(while: \.isNumber)
+        let body = text.dropLast()
+        // Strictly ASCII digits so Unicode numerals never slip past and fail Int(_:).
+        let digits = body.prefix(while: { $0.isASCII && $0.isNumber })
+        let trailing = body.dropFirst(digits.count)
 
         var year: Int
         var rest: Substring
         switch tagNumber {
         case Self.tagUTCTime:
-            guard digits.count == 12 || digits.count == 10 else { return nil }
-            let yy = Int(digits.prefix(2))!
+            guard trailing.isEmpty,
+                digits.count == 12 || digits.count == 10,
+                let yy = Int(digits.prefix(2))
+            else { return nil }
             year = yy < 50 ? 2000 + yy : 1900 + yy  // RFC 5280 §4.1.2.5.1
             rest = digits.dropFirst(2)
         case Self.tagGeneralizedTime:
-            guard digits.count >= 10 else { return nil }
-            year = Int(digits.prefix(4))!
+            if !trailing.isEmpty {
+                guard trailing.first == ".",
+                    trailing.count > 1,
+                    trailing.dropFirst().allSatisfy({ $0.isASCII && $0.isNumber })
+                else { return nil }
+            }
+            guard digits.count == 14 || digits.count == 12 || digits.count == 10,
+                let yyyy = Int(digits.prefix(4))
+            else { return nil }
+            year = yyyy
             rest = digits.dropFirst(4)
         default:
             return nil
@@ -244,21 +264,26 @@ extension ASN1Element {
         else { return nil }
         let second = take2() ?? 0
 
+        guard (1...12).contains(month), (1...31).contains(day), (0...23).contains(hour),
+            (0...59).contains(minute), (0...60).contains(second)
+        else { return nil }
+
+        let utc = TimeZone(secondsFromGMT: 0)!
         var components = DateComponents()
-        components.timeZone = TimeZone(identifier: "UTC")
+        components.timeZone = utc
         components.year = year
         components.month = month
         components.day = day
         components.hour = hour
         components.minute = minute
-        components.second = second
+        components.second = min(second, 59)  // clamp leap second for calendar check
 
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC")!
-        guard calendar.date(from: components) != nil, (1...12).contains(month),
-            (1...31).contains(day), (0...23).contains(hour), (0...59).contains(minute),
-            (0...61).contains(second)
-        else { return nil }
-        return calendar.date(from: components)
+        calendar.timeZone = utc
+        guard let date = calendar.date(from: components) else { return nil }
+        // Verify no calendar rollover occurred (e.g. Feb 30 → Mar 2).
+        let check = calendar.dateComponents([.year, .month, .day], from: date)
+        guard check.year == year, check.month == month, check.day == day else { return nil }
+        return date
     }
 }

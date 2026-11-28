@@ -54,57 +54,87 @@ public actor TLSStreamAssembler {
         var clientHelloReported = false
         var serverHelloReported = false
         var certificatesReported = false
+        var lastActivity: Date
     }
 
     private let configuration: Configuration
     private let reassembler: TCPReassembler
+    private let reassemblerTimeout: TimeInterval
     private var states: [TCPStreamKey: StreamState] = [:]
+
+    /// The number of half-streams currently tracked (for diagnostics/tests).
+    public var trackedStreamCount: Int { states.count }
 
     public init(
         configuration: Configuration = Configuration(),
         reassemblerConfiguration: TCPReassembler.Configuration = .init()
     ) {
         self.configuration = configuration
+        self.reassemblerTimeout = reassemblerConfiguration.streamTimeout
         self.reassembler = TCPReassembler(configuration: reassemblerConfiguration)
     }
 
     /// Processes one packet, returning any TLS handshake facts it completed.
     public func process(_ packet: Packet, now: Date = Date()) async -> [TLSHandshakeEvent] {
         let deliveries = await reassembler.process(packet, now: now)
-        return consume(deliveries)
+        return consume(deliveries, now: now)
     }
 
     /// Flushes reassembly (skipping unrecoverable gaps) and returns any TLS
     /// facts that become parseable as a result.
     public func flush(force: Bool = false, now: Date = Date()) async -> [TLSHandshakeEvent] {
-        consume(await reassembler.flush(force: force, now: now))
+        let events = consume(await reassembler.flush(force: force, now: now), now: now)
+        let deadline = now.addingTimeInterval(-reassemblerTimeout)
+        states = states.filter { $0.value.lastActivity >= deadline }
+        return events
     }
 
     /// Drains all streams at end-of-capture.
     public func close(now: Date = Date()) async -> [TLSHandshakeEvent] {
-        let events = consume(await reassembler.close(now: now))
+        let events = consume(await reassembler.close(now: now), now: now)
         states.removeAll()
         return events
     }
 
-    private func consume(_ deliveries: [TCPSegmentDelivery]) -> [TLSHandshakeEvent] {
+    private func consume(_ deliveries: [TCPSegmentDelivery], now: Date) -> [TLSHandshakeEvent] {
         var events: [TLSHandshakeEvent] = []
         for delivery in deliveries {
-            events.append(contentsOf: handle(delivery))
+            events.append(contentsOf: handle(delivery, now: now))
         }
         return events
     }
 
-    private func handle(_ delivery: TCPSegmentDelivery) -> [TLSHandshakeEvent] {
+    private func handle(_ delivery: TCPSegmentDelivery, now: Date) -> [TLSHandshakeEvent] {
+        // On stream teardown with no trailing payload, release state immediately
+        // so closed streams neither leak memory nor block reused 4-tuples.
+        if delivery.isEnd && delivery.data.isEmpty {
+            states[delivery.stream] = nil
+            return []
+        }
+
         // A gap corrupts the byte stream; a handshake straddling it can't be
         // trusted, so stop tracking this stream.
         if delivery.hasGap {
-            states[delivery.stream]?.isTLS = false
+            if delivery.isEnd {
+                states[delivery.stream] = nil
+            } else {
+                var dropped = states[delivery.stream] ?? StreamState(lastActivity: now)
+                dropped.isTLS = false
+                dropped.buffer = Data()
+                dropped.lastActivity = now
+                states[delivery.stream] = dropped
+            }
+            return []
         }
 
-        var state = states[delivery.stream] ?? StreamState()
+        var state = states[delivery.stream] ?? StreamState(lastActivity: now)
+        state.lastActivity = now
         if state.isTLS == false {
-            states[delivery.stream] = state
+            if delivery.isEnd {
+                states[delivery.stream] = nil
+            } else {
+                states[delivery.stream] = state
+            }
             return []
         }
 
@@ -117,13 +147,13 @@ public actor TLSStreamAssembler {
             state.isTLS = TLSDecoder.looksLikeTLSRecord(state.buffer)
             if state.isTLS == false {
                 state.buffer = Data()  // free it; not our traffic
-                states[delivery.stream] = state
+                states[delivery.stream] = delivery.isEnd ? nil : state
                 return []
             }
         }
 
         guard state.isTLS == true else {
-            states[delivery.stream] = state
+            states[delivery.stream] = delivery.isEnd ? nil : state
             return []
         }
 
@@ -131,7 +161,7 @@ public actor TLSStreamAssembler {
         if state.buffer.count > configuration.maximumHandshakeBytes {
             state.isTLS = false
             state.buffer = Data()
-            states[delivery.stream] = state
+            states[delivery.stream] = delivery.isEnd ? nil : state
             return []
         }
 
@@ -153,15 +183,26 @@ public actor TLSStreamAssembler {
                     TLSHandshakeEvent(stream: delivery.stream, discovery: .certificates, tls: tls))
             }
 
-            // Once we have the client hello, or the server's certificates,
-            // there's nothing more to learn from this direction — free it.
-            if state.clientHelloReported || state.certificatesReported {
+            // Stop buffering once we have everything passively observable from
+            // this direction:
+            // - ClientHello on the client half-stream
+            // - Certificates on a TLS <= 1.2 server half-stream
+            // - ServerHello negotiating TLS 1.3 (certificates are encrypted)
+            // - Any ApplicationData record (handshake is over / encrypted)
+            let isTLS13Server =
+                state.serverHelloReported
+                && (tls.serverHello?.negotiatedVersion ?? 0) >= 0x0304
+            let sawApplicationData = tls.records.contains(where: \.isApplicationData)
+
+            if state.clientHelloReported || state.certificatesReported || isTLS13Server
+                || sawApplicationData
+            {
                 state.buffer = Data()
                 state.isTLS = false
             }
         }
 
-        states[delivery.stream] = state
+        states[delivery.stream] = delivery.isEnd ? nil : state
         return events
     }
 }

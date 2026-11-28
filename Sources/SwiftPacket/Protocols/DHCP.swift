@@ -4,6 +4,11 @@ import Foundation
 public struct DHCPOption: Sendable, Hashable {
     public let code: UInt8
     public let value: Data
+
+    public init(code: UInt8, value: Data) {
+        self.code = code
+        self.value = value
+    }
 }
 
 /// A DHCPv4 / BOOTP message (RFC 2131), UDP ports 67/68.
@@ -33,6 +38,56 @@ public struct DHCPv4: Layer {
     fileprivate let bytes: Data
     public var layerContents: Data { bytes }
     public var layerPayload: Data { Data() }
+
+    public init(
+        op: UInt8 = 1,
+        hardwareType: UInt8 = 1,
+        hops: UInt8 = 0,
+        transactionID: UInt32,
+        seconds: UInt16 = 0,
+        broadcast: Bool = false,
+        clientAddress: IPv4Address = .any,
+        yourAddress: IPv4Address = .any,
+        serverAddress: IPv4Address = .any,
+        gatewayAddress: IPv4Address = .any,
+        clientHardwareAddress: Data = Data(),
+        options: [DHCPOption] = []
+    ) {
+        self.op = op
+        self.hardwareType = hardwareType
+        self.hops = hops
+        self.transactionID = transactionID
+        self.seconds = seconds
+        self.broadcast = broadcast
+        self.clientAddress = clientAddress
+        self.yourAddress = yourAddress
+        self.serverAddress = serverAddress
+        self.gatewayAddress = gatewayAddress
+        self.clientHardwareAddress = clientHardwareAddress
+        self.options = options
+        self.bytes = Data()
+    }
+
+    fileprivate init(
+        op: UInt8, hardwareType: UInt8, hops: UInt8, transactionID: UInt32, seconds: UInt16,
+        broadcast: Bool, clientAddress: IPv4Address, yourAddress: IPv4Address,
+        serverAddress: IPv4Address, gatewayAddress: IPv4Address, clientHardwareAddress: Data,
+        options: [DHCPOption], bytes: Data
+    ) {
+        self.op = op
+        self.hardwareType = hardwareType
+        self.hops = hops
+        self.transactionID = transactionID
+        self.seconds = seconds
+        self.broadcast = broadcast
+        self.clientAddress = clientAddress
+        self.yourAddress = yourAddress
+        self.serverAddress = serverAddress
+        self.gatewayAddress = gatewayAddress
+        self.clientHardwareAddress = clientHardwareAddress
+        self.options = options
+        self.bytes = bytes
+    }
 
     /// The first option with the given code.
     public func option(_ code: UInt8) -> Data? {
@@ -130,6 +185,11 @@ public struct DHCPv4Decoder: LayerDecoder {
 public struct DHCPv6Option: Sendable, Hashable {
     public let code: UInt16
     public let value: Data
+
+    public init(code: UInt16, value: Data) {
+        self.code = code
+        self.value = value
+    }
 }
 
 /// A DHCPv6 message (RFC 8415), UDP ports 546/547.
@@ -146,6 +206,20 @@ public struct DHCPv6: Layer {
     fileprivate let bytes: Data
     public var layerContents: Data { bytes }
     public var layerPayload: Data { Data() }
+
+    public init(messageType: UInt8, transactionID: UInt32, options: [DHCPv6Option] = []) {
+        self.messageType = messageType
+        self.transactionID = transactionID & 0x00FF_FFFF
+        self.options = options
+        self.bytes = Data()
+    }
+
+    fileprivate init(messageType: UInt8, transactionID: UInt32, options: [DHCPv6Option], bytes: Data) {
+        self.messageType = messageType
+        self.transactionID = transactionID
+        self.options = options
+        self.bytes = bytes
+    }
 
     /// The first option with the given code.
     public func option(_ code: UInt16) -> Data? {
@@ -231,6 +305,59 @@ public struct NTP: Layer {
     fileprivate let bytes: Data
     public var layerContents: Data { bytes }
     public var layerPayload: Data { Data() }
+
+    public init(
+        leapIndicator: UInt8 = 0,
+        version: UInt8 = 4,
+        mode: UInt8 = 3,
+        stratum: UInt8 = 0,
+        poll: Int8 = 0,
+        precision: Int8 = 0,
+        rootDelay: UInt32 = 0,
+        rootDispersion: UInt32 = 0,
+        referenceID: UInt32 = 0,
+        referenceTimestamp: UInt64 = 0,
+        originTimestamp: UInt64 = 0,
+        receiveTimestamp: UInt64 = 0,
+        transmitTimestamp: UInt64 = 0
+    ) {
+        self.leapIndicator = leapIndicator
+        self.version = version
+        self.mode = mode
+        self.stratum = stratum
+        self.poll = poll
+        self.precision = precision
+        self.rootDelay = rootDelay
+        self.rootDispersion = rootDispersion
+        self.referenceID = referenceID
+        self.referenceTimestamp = referenceTimestamp
+        self.originTimestamp = originTimestamp
+        self.receiveTimestamp = receiveTimestamp
+        self.transmitTimestamp = transmitTimestamp
+        self.bytes = Data()
+    }
+
+    fileprivate init(
+        leapIndicator: UInt8, version: UInt8, mode: UInt8, stratum: UInt8, poll: Int8,
+        precision: Int8, rootDelay: UInt32, rootDispersion: UInt32, referenceID: UInt32,
+        referenceTimestamp: UInt64, originTimestamp: UInt64, receiveTimestamp: UInt64,
+        transmitTimestamp: UInt64, bytes: Data
+    ) {
+        self.leapIndicator = leapIndicator
+        self.version = version
+        self.mode = mode
+        self.stratum = stratum
+        self.poll = poll
+        self.precision = precision
+        self.rootDelay = rootDelay
+        self.rootDispersion = rootDispersion
+        self.referenceID = referenceID
+        self.referenceTimestamp = referenceTimestamp
+        self.originTimestamp = originTimestamp
+        self.receiveTimestamp = receiveTimestamp
+        self.transmitTimestamp = transmitTimestamp
+        self.bytes = bytes
+    }
 
     public var modeName: String {
         switch mode {

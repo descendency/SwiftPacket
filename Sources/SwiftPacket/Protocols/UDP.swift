@@ -14,23 +14,66 @@ public struct UDP: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    /// Creates a UDP header for packet crafting / serialization.
+    public init(
+        sourcePort: UInt16,
+        destinationPort: UInt16,
+        length: Int? = nil,
+        checksum: UInt16 = 0,
+        payload: Data = Data()
+    ) {
+        self.sourcePort = sourcePort
+        self.destinationPort = destinationPort
+        self.length = length ?? (8 + payload.count)
+        self.checksum = checksum
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(
+        sourcePort: UInt16, destinationPort: UInt16, length: Int,
+        checksum: UInt16, payload: Data, header: Data
+    ) {
+        self.sourcePort = sourcePort
+        self.destinationPort = destinationPort
+        self.length = length
+        self.checksum = checksum
+        self.payload = payload
+        self.header = header
+    }
 }
 
 /// Decodes a UDP header. Payloads are routed to application decoders by
-/// well-known port — DNS (53), DHCPv4 (67/68), DHCPv6 (546/547), NTP (123),
-/// and VXLAN (4789); everything else becomes opaque ``Payload``.
+/// well-known port — DNS/mDNS/LLMNR (53/5353/5355), DHCPv4 (67/68),
+/// DHCPv6 (546/547), NTP (123), VXLAN (4789), QUIC (443 when the payload looks
+/// like a QUIC long header), WireGuard (51820), RADIUS (1812/1813), SIP (5060),
+/// GTPv1-U (2152), BFD (3784/4784), Syslog (514), NetFlow (2055), sFlow (6343);
+/// everything else becomes opaque ``Payload``.
 public struct UDPDecoder: LayerDecoder {
     public init() {}
 
     static let dnsPort: UInt16 = 53
 
-    static func nextLayerType(source: UInt16, destination: UInt16) -> LayerType {
+    static func nextLayerType(source: UInt16, destination: UInt16, payload: Data = Data()) -> LayerType {
         switch (source, destination) {
-        case (dnsPort, _), (_, dnsPort): return .dns
+        case (dnsPort, _), (_, dnsPort), (5353, _), (_, 5353), (5355, _), (_, 5355): return .dns
         case (67, _), (_, 67), (68, _), (_, 68): return .dhcpv4
         case (546, _), (_, 546), (547, _), (_, 547): return .dhcpv6
         case (123, _), (_, 123): return .ntp
         case (_, 4789): return .vxlan
+        case (_, 6081): return .geneve
+        case (1701, _), (_, 1701): return .l2tp
+        case (443, _), (_, 443):
+            return QUICDecoder.looksLikeQUICLongHeader(payload) ? .quic : .payload
+        case (51820, _), (_, 51820): return .wireGuard
+        case (1812, _), (_, 1812), (1813, _), (_, 1813): return .radius
+        case (5060, _), (_, 5060): return .sip
+        case (_, 2152), (2152, _): return .gtpv1
+        case (_, 3784), (_, 4784): return .bfd
+        case (_, 514): return .syslog
+        case (_, 2055): return .netflow
+        case (_, 6343): return .sflow
         default: return .payload
         }
     }
@@ -67,7 +110,8 @@ extension UDP {
         if payload.isEmpty {
             return (layer, .done)
         }
-        let next = UDPDecoder.nextLayerType(source: sourcePort, destination: destinationPort)
+        let next = UDPDecoder.nextLayerType(
+            source: sourcePort, destination: destinationPort, payload: payload)
         return (layer, .next(next, payload))
     }
 }

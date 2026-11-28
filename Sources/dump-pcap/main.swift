@@ -1,24 +1,41 @@
 import Foundation
 import SwiftPacket
 
-// Decodes and prints a summary of each packet in a .pcap file.
+// Decodes and prints a summary of each packet in a .pcap or .pcapng file.
 //
-//   dump-pcap [-x] <file.pcap> [bpf filter]
+//   dump-pcap [-x] [--tls] [--flows] <file.pcap|file.pcapng> [bpf filter]
 //
-// -x prints a per-layer legend and hex dump of each packet.
-// Example: dump-pcap -x capture.pcap "udp port 53"
+// -x       prints a per-layer legend and hex dump of each packet.
+// --tls    runs TLSStreamAssembler and prints recovered TLS handshakes & certs.
+// --flows  prints a flow-table summary grouped by canonical 5-tuple ConnectionKey.
+//
+// Example: dump-pcap -x capture.pcapng "udp port 53"
 
-var positional = Array(CommandLine.arguments.dropFirst())
-let hexMode = positional.first == "-x"
-if hexMode { positional.removeFirst() }
+var args = Array(CommandLine.arguments.dropFirst())
+var hexMode = false
+var tlsMode = false
+var flowMode = false
 
-guard positional.count >= 1 else {
-    FileHandle.standardError.write(Data("usage: dump-pcap [-x] <file.pcap> [bpf filter]\n".utf8))
+while let first = args.first, first.hasPrefix("-") {
+    switch first {
+    case "-x": hexMode = true
+    case "--tls": tlsMode = true
+    case "--flows": flowMode = true
+    default:
+        FileHandle.standardError.write(Data("Unknown option: \(first)\n".utf8))
+        exit(2)
+    }
+    args.removeFirst()
+}
+
+guard !args.isEmpty else {
+    FileHandle.standardError.write(
+        Data("usage: dump-pcap [-x] [--tls] [--flows] <file.pcap|file.pcapng> [bpf filter]\n".utf8))
     exit(2)
 }
 
-let path = positional[0]
-let filter = positional.count >= 2 ? positional[1] : nil
+let path = args[0]
+let filterExpression = args.count >= 2 ? args[1] : nil
 
 func describe(_ packet: Packet, index: Int) -> String {
     var parts = ["#\(index)", packet.summary]
@@ -38,28 +55,90 @@ func describe(_ packet: Packet, index: Int) -> String {
     if let dns = packet.layer(DNS.self), let question = dns.questions.first {
         parts.append("dns \(dns.isResponse ? "response" : "query") \(question.name)")
     }
+    if let tls = packet.layer(TLS.self), let sni = tls.serverName {
+        parts.append("sni=\(sni)")
+    }
+    if let quic = packet.layer(QUIC.self), let sni = quic.serverName {
+        parts.append("quic-sni=\(sni)")
+    }
 
     return parts.joined(separator: "  ")
 }
 
 do {
-    let reader = try PcapFileReader(path: path)
-    if let filter {
-        try reader.setFilter(filter)
-        print("Filter: \(filter)")
+    let url = URL(fileURLWithPath: path)
+    let reader = try CaptureFileReader(contentsOf: url)
+    var compiledFilters: [LinkType: BPFProgram] = [:]
+    if let filterExpression {
+        compiledFilters[reader.linkType] = try BPFProgram(
+            filterExpression, linkType: reader.linkType)
+        print("Filter: \(filterExpression)")
     }
 
+    let tlsAssembler = tlsMode ? TLSStreamAssembler() : nil
+    var flowCounts: [ConnectionKey: (packets: Int, bytes: Int)] = [:]
     var count = 0
+
     for try await captured in reader.packets() {
+        if let filterExpression {
+            let program: BPFProgram
+            if let existing = compiledFilters[captured.linkType] {
+                program = existing
+            } else {
+                program = try BPFProgram(filterExpression, linkType: captured.linkType)
+                compiledFilters[captured.linkType] = program
+            }
+            guard program.matches(captured) else { continue }
+        }
+
         count += 1
         let packet = captured.decoded(using: .standard)
-        print(describe(packet, index: count))
-        if hexMode {
-            print(packet.hexDump())
-            print("")
+
+        if let key = packet.connectionKey, flowMode {
+            let prev = flowCounts[key] ?? (0, 0)
+            flowCounts[key] = (prev.packets + 1, prev.bytes + captured.data.count)
+        }
+
+        if let tlsAssembler {
+            let events = await tlsAssembler.process(packet, now: captured.info.timestamp)
+            for event in events {
+                switch event.discovery {
+                case .clientHello:
+                    let sni = event.tls.serverName ?? "-"
+                    let ja4 = event.tls.clientHello?.ja4 ?? "-"
+                    print("TLS ClientHello  \(event.stream)  sni=\(sni)  ja4=\(ja4)")
+                case .serverHello:
+                    let ja4s = event.tls.serverHello?.ja4s ?? "-"
+                    print("TLS ServerHello  \(event.stream)  ja4s=\(ja4s)")
+                case .certificates:
+                    let cn = event.tls.certificates.first?.subject.commonName ?? "-"
+                    let fp = event.tls.certificates.first?.sha256Fingerprint ?? "-"
+                    print("TLS Cert  \(event.stream)  cn=\(cn)  sha256=\(fp)")
+                }
+            }
+        }
+
+        if !tlsMode && !flowMode {
+            print(describe(packet, index: count))
+            if hexMode {
+                print(packet.hexDump())
+                print("")
+            }
         }
     }
-    print("\n\(count) packet(s).")
+
+    if let tlsAssembler {
+        _ = await tlsAssembler.close()
+    }
+
+    if flowMode {
+        for (key, stats) in flowCounts.sorted(by: { $0.value.bytes > $1.value.bytes }) {
+            let cid = key.communityID() ?? "-"
+            print("\(key)  packets=\(stats.packets)  bytes=\(stats.bytes)  cid=\(cid)")
+        }
+    }
+
+    print("\n\(count) packet(s) [\(reader.format)].")
 } catch {
     FileHandle.standardError.write(Data("Error: \(error)\n".utf8))
     exit(1)

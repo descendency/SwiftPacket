@@ -66,11 +66,40 @@ public enum HTTPParseResult: Sendable {
 
 /// A stateless HTTP/1.x message framer.
 public enum HTTPFramer {
+    /// Maximum header block size scanned before declaring input non-HTTP.
+    public static let maximumHeaderBytes = 65_536
+
     /// Frames the HTTP message head at the start of `data`.
     public static func parse(_ data: Data) -> HTTPParseResult {
-        guard let headerEnd = endOfHeaders(data) else { return .incomplete }
-        let headEnd = data.startIndex + headerEnd
-        let head = String(decoding: data[data.startIndex..<headEnd], as: UTF8.self)
+        guard !data.isEmpty else { return .incomplete }
+
+        // Reject binary protocols (TLS, SSH binary, etc.) eagerly rather than
+        // returning `.incomplete` forever when `\r\n\r\n` never appears.
+        let scanLimit = min(data.count, maximumHeaderBytes)
+        let base = data.startIndex
+        if let firstCRLF = findCRLF(in: data, limit: scanLimit) {
+            let firstLine = String(decoding: data[base..<(base + firstCRLF)], as: UTF8.self)
+            guard parseStartLine(firstLine) != nil else { return .notHTTP }
+        } else {
+            // Check for obviously non-HTTP leading bytes (NUL or non-printable
+            // control chars other than CR/LF/HTAB) before the first CRLF.
+            let prefixEnd = base + min(scanLimit, 256)
+            for idx in base..<prefixEnd {
+                let byte = data[idx]
+                if byte == 0 || (byte < 0x20 && byte != 0x09 && byte != 0x0D && byte != 0x0A)
+                    || byte >= 0x7F
+                {
+                    return .notHTTP
+                }
+            }
+            return data.count >= maximumHeaderBytes ? .notHTTP : .incomplete
+        }
+
+        guard let headerEnd = endOfHeaders(data, limit: scanLimit) else {
+            return data.count >= maximumHeaderBytes ? .notHTTP : .incomplete
+        }
+        let headEnd = base + headerEnd
+        let head = String(decoding: data[base..<headEnd], as: UTF8.self)
 
         var lines = head.split(separator: "\r\n", omittingEmptySubsequences: false)
         // A trailing empty element from the final CRLF pair is expected.
@@ -93,22 +122,46 @@ public enum HTTPFramer {
         return .message(message)
     }
 
-    /// Finds the offset (from `data.startIndex`) of the `\r\n\r\n` that ends the
-    /// header block, or `nil` if it is not present yet. The returned offset is
-    /// the index of the first terminating `\r`.
-    private static func endOfHeaders(_ data: Data) -> Int? {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 4 else { return nil }
-        var index = 0
-        while index <= bytes.count - 4 {
-            if bytes[index] == 0x0D, bytes[index + 1] == 0x0A,
-                bytes[index + 2] == 0x0D, bytes[index + 3] == 0x0A
-            {
-                return index
+    private static func findCRLF(in data: Data, limit: Int) -> Int? {
+        guard limit >= 2 else { return nil }
+        let base = data.startIndex
+        var offset = 0
+        while offset <= limit - 2 {
+            if data[base + offset] == 0x0D && data[base + offset + 1] == 0x0A {
+                return offset
             }
-            index += 1
+            offset += 1
         }
         return nil
+    }
+
+    /// Finds the offset (from `data.startIndex`) of the `\r\n\r\n` that ends the
+    /// header block, or `nil` if it is not present yet. Zero-copy scan over `data`.
+    private static func endOfHeaders(_ data: Data, limit: Int) -> Int? {
+        guard limit >= 4 else { return nil }
+        let base = data.startIndex
+        var offset = 0
+        while offset <= limit - 4 {
+            if data[base + offset] == 0x0D, data[base + offset + 1] == 0x0A,
+                data[base + offset + 2] == 0x0D, data[base + offset + 3] == 0x0A
+            {
+                return offset
+            }
+            offset += 1
+        }
+        return nil
+    }
+
+    private static func isTokenChar(_ ch: Character) -> Bool {
+        guard let ascii = ch.asciiValue else { return false }
+        switch ascii {
+        case 0x30...0x39, 0x41...0x5A, 0x61...0x7A: return true  // 0-9, A-Z, a-z
+        case 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B, 0x2D, 0x2E, 0x5E, 0x5F, 0x60, 0x7C,
+            0x7E:
+            return true  // RFC 9110 tchar symbols (! # $ % & ' * + - . ^ _ ` | ~)
+        default:
+            return false
+        }
     }
 
     private static func parseStartLine(_ line: String) -> HTTPMessage.Kind? {
@@ -117,13 +170,18 @@ public enum HTTPFramer {
 
         if parts[0].hasPrefix("HTTP/") {
             // Response: VERSION STATUS REASON
-            guard let status = Int(parts[1]) else { return nil }
+            guard parts[1].count == 3,
+                parts[1].allSatisfy({ $0.isASCII && $0.isNumber }),
+                let status = Int(parts[1]), (100...999).contains(status)
+            else { return nil }
             return .response(version: String(parts[0]), statusCode: status, reason: String(parts[2]))
         }
         if parts[2].hasPrefix("HTTP/") {
             // Request: METHOD TARGET VERSION
             let method = String(parts[0])
-            guard method.allSatisfy({ $0.isLetter }) else { return nil }
+            guard !method.isEmpty, method.allSatisfy(isTokenChar), !parts[1].isEmpty else {
+                return nil
+            }
             return .request(method: method, target: String(parts[1]), version: String(parts[2]))
         }
         return nil
@@ -136,7 +194,10 @@ public enum HTTPFramer {
         if let te = value("Transfer-Encoding"), te.lowercased().contains("chunked") {
             return .chunked
         }
-        if let cl = value("Content-Length"), let length = Int(cl) {
+        if let cl = value("Content-Length"),
+            cl.allSatisfy({ $0.isASCII && $0.isNumber }),
+            let length = Int(cl), length >= 0
+        {
             return .length(length)
         }
         switch kind {

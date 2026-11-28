@@ -20,6 +20,8 @@ public struct EtherType: RawRepresentable, Hashable, Sendable {
     /// Transparent Ethernet bridging — an Ethernet frame inside GRE/VXLAN.
     public static let transparentEthernetBridging = EtherType(rawValue: 0x6558)
     public static let erspan = EtherType(rawValue: 0x88BE)
+    /// ERSPAN Type III (carried in GRE with EtherType `0x22EB`).
+    public static let erspanIII = EtherType(rawValue: 0x22EB)
 }
 
 /// The layer that decodes a payload with the given EtherType — shared by every
@@ -35,7 +37,7 @@ func etherNextLayerType(for etherType: EtherType) -> LayerType {
     case .lldp: return .lldp
     case .eapol: return .eapol
     case .transparentEthernetBridging: return .ethernet
-    case .erspan: return .erspan
+    case .erspan, .erspanIII: return .erspan
     default: return .payload
     }
 }
@@ -109,15 +111,36 @@ extension IPv6 {
 }
 
 extension Packet {
-    /// The L4 protocol number from the packet's IP header (IPv4 `protocol` or
-    /// IPv6 `next header`), if the packet has an IP layer.
+    /// The L4 protocol number from the packet's IP header (IPv4 `protocol`, or
+    /// the final `next header` after walking any IPv6 extension headers), if
+    /// the packet has an IP layer.
     ///
     /// This is the raw protocol identity — present even when the library has no
     /// decoder for the protocol, so consumers never have to bucket unrecognized
     /// transports as "other".
     public var ipProtocol: IPProtocol? {
-        if let v4 = layer(IPv4.self) { return v4.proto }
-        if let v6 = layer(IPv6.self) { return v6.nextHeader }
+        for (index, layer) in layers.enumerated() {
+            if let v4 = layer as? IPv4 { return v4.proto }
+            if let v6 = layer as? IPv6 {
+                var proto = v6.nextHeader
+                for next in layers[(index + 1)...] {
+                    if let ext = next as? IPv6HopByHop {
+                        proto = ext.nextHeader
+                    } else if let ext = next as? IPv6Routing {
+                        proto = ext.nextHeader
+                    } else if let ext = next as? IPv6DestinationOptions {
+                        proto = ext.nextHeader
+                    } else if let ext = next as? IPv6Fragment {
+                        proto = ext.nextHeader
+                    } else if let ext = next as? AH {
+                        proto = ext.nextHeader
+                    } else {
+                        break
+                    }
+                }
+                return proto
+            }
+        }
         return nil
     }
 }
@@ -179,4 +202,24 @@ extension LayerType {
     public static let ospf = LayerType(id: 40, name: "OSPF", category: .network)
     public static let radiotap = LayerType(id: 41, name: "Radiotap", category: .link)
     public static let dot11 = LayerType(id: 42, name: "802.11", category: .link)
+
+    // IPv6 extension headers.
+    public static let ipv6HopByHop = LayerType(id: 43, name: "IPv6HopByHop", category: .network)
+    public static let ipv6Routing = LayerType(id: 44, name: "IPv6Routing", category: .network)
+    public static let ipv6DestinationOptions = LayerType(
+        id: 45, name: "IPv6DestinationOptions", category: .network)
+
+    // Modern & on-demand protocols.
+    public static let quic = LayerType(id: 46, name: "QUIC", category: .application)
+    public static let wireGuard = LayerType(id: 47, name: "WireGuard", category: .application)
+    public static let radius = LayerType(id: 48, name: "RADIUS", category: .application)
+    public static let sip = LayerType(id: 49, name: "SIP", category: .application)
+    public static let gtpv1 = LayerType(id: 50, name: "GTPv1", category: .network)
+    public static let bfd = LayerType(id: 51, name: "BFD", category: .application)
+    public static let syslog = LayerType(id: 52, name: "Syslog", category: .application)
+    public static let netflow = LayerType(id: 53, name: "NetFlow", category: .application)
+    public static let sflow = LayerType(id: 54, name: "sFlow", category: .application)
+    public static let geneve = LayerType(id: 55, name: "Geneve", category: .network)
+    public static let l2tp = LayerType(id: 56, name: "L2TP", category: .network)
+    public static let rudp = LayerType(id: 57, name: "RUDP", category: .transport)
 }

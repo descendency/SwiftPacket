@@ -19,7 +19,7 @@ public struct SerializeOptions: Sendable {
 /// Layers serialize inner-first; each prepends its header onto the payload that
 /// inner layers have already written, so an outer layer can measure and check
 /// what it wraps.
-public struct SerializeBuffer {
+public struct SerializeBuffer: Sendable {
     public private(set) var bytes: Data
 
     public init() {
@@ -29,6 +29,7 @@ public struct SerializeBuffer {
     /// Prepends `prefix` to the front of the buffer.
     public mutating func prepend(_ prefix: Data) {
         var combined = Data()
+        combined.reserveCapacity(prefix.count + bytes.count)
         combined.append(prefix)
         combined.append(bytes)
         bytes = combined
@@ -42,7 +43,7 @@ public struct SerializeBuffer {
 
 /// Cross-layer information made available to each layer while serializing —
 /// currently the network addresses needed for transport checksums.
-public struct SerializationContext {
+public struct SerializationContext: Sendable {
     let pseudoHeader: PseudoHeaderSource?
 
     /// An empty context (no network layer available for checksums).
@@ -50,19 +51,32 @@ public struct SerializationContext {
         self.pseudoHeader = nil
     }
 
-    /// Derives checksum context by finding the first IPv4/IPv6 layer in `layers`.
+    init(pseudoHeader: PseudoHeaderSource?) {
+        self.pseudoHeader = pseudoHeader
+    }
+
+    /// Derives checksum context by finding the innermost IPv4/IPv6 layer in `layers`.
     public init(layers: [any SerializableLayer]) {
-        var found: PseudoHeaderSource?
-        for layer in layers {
+        self.pseudoHeader = Self.enclosingPseudoHeader(in: layers, before: layers.count)
+    }
+
+    static func enclosingPseudoHeader(
+        in layers: [any SerializableLayer], before index: Int
+    ) -> PseudoHeaderSource? {
+        guard index > 0 else { return nil }
+        for cursor in stride(from: index - 1, through: 0, by: -1) {
+            let layer = layers[cursor]
             if let ip = layer as? IPv4 {
-                found = PseudoHeaderSource(source: ip.sourceAddress.dataBytes, destination: ip.destinationAddress.dataBytes, isIPv6: false)
-                break
+                return PseudoHeaderSource(
+                    source: ip.sourceAddress.dataBytes, destination: ip.destinationAddress.dataBytes,
+                    isIPv6: false)
             } else if let ip = layer as? IPv6 {
-                found = PseudoHeaderSource(source: ip.sourceAddress.dataBytes, destination: ip.destinationAddress.dataBytes, isIPv6: true)
-                break
+                return PseudoHeaderSource(
+                    source: ip.sourceAddress.dataBytes, destination: ip.destinationAddress.dataBytes,
+                    isIPv6: true)
             }
         }
-        self.pseudoHeader = found
+        return nil
     }
 }
 
@@ -83,14 +97,19 @@ public enum SerializationError: Error, Sendable, Equatable {
 }
 
 /// Serializes `layers` (outermost first) into a single byte buffer.
+///
+/// Each layer receives a ``SerializationContext`` derived from its immediately
+/// enclosing IPv4/IPv6 layer, so tunneled packets (VXLAN, GRE, IP-in-IP) compute
+/// inner and outer transport checksums against their respective IP headers.
 public func serializeLayers(
     _ layers: [any SerializableLayer],
     options: SerializeOptions = SerializeOptions()
 ) throws -> Data {
-    let context = SerializationContext(layers: layers)
     var buffer = SerializeBuffer()
-    for layer in layers.reversed() {
-        try layer.serialize(into: &buffer, context: context, options: options)
+    for index in stride(from: layers.count - 1, through: 0, by: -1) {
+        let context = SerializationContext(
+            pseudoHeader: SerializationContext.enclosingPseudoHeader(in: layers, before: index))
+        try layers[index].serialize(into: &buffer, context: context, options: options)
     }
     return buffer.bytes
 }

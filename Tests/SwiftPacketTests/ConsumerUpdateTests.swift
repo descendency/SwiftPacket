@@ -262,7 +262,7 @@ enum SSHKEXInitTests {
 struct DefragCapturedTests {
 
     @Test("reassembly yields a CapturedPacket that re-decodes through the pipeline")
-    func capturedRoundTrip() async {
+    func capturedRoundTrip() async throws {
         let inner = ProtocolTests.udpHeader + ProtocolTests.dnsQuery  // 37 bytes
         let first = FragmentBuilder.ipv4Fragment(offset: 0, more: true, payload: Array(inner[0..<16]))
         let second = FragmentBuilder.ipv4Fragment(offset: 16, more: false, payload: Array(inner[16...]))
@@ -279,13 +279,13 @@ struct DefragCapturedTests {
         #expect(r1.captured == nil)  // incomplete
 
         let r2 = await defrag.process(captured(second))
-        let reassembled = try? #require(r2.captured)
-        #expect(reassembled?.linkType == .raw)
-        #expect(reassembled?.info.timestamp == Date(timeIntervalSince1970: 1000))
+        let reassembled = try #require(r2.captured)
+        #expect(reassembled.linkType == .raw)
+        #expect(reassembled.info.timestamp == Date(timeIntervalSince1970: 1000))
         // The reassembled CapturedPacket decodes end-to-end.
-        let packet = reassembled?.decoded(using: .standard)
-        #expect(packet?.summary == "IPv4 | UDP | DNS")
-        #expect(packet?.layer(DNS.self)?.questions.first?.name == "example.com")
+        let packet = reassembled.decoded(using: .standard)
+        #expect(packet.summary == "IPv4 | UDP | DNS")
+        #expect(packet.layer(DNS.self)?.questions.first?.name == "example.com")
     }
 
     @Test("a non-fragment passes through unchanged")

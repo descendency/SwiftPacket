@@ -28,6 +28,20 @@ public struct Packet: Sendable {
         return nil
     }
 
+    /// Every layer of the given concrete type, outermost first. Useful for
+    /// tunneled or stacked encapsulations (Q-in-Q VLANs, VXLAN, GRE, IP-in-IP).
+    public func layers<L: Layer>(ofType type: L.Type) -> [L] {
+        layers.compactMap { $0 as? L }
+    }
+
+    /// The last (innermost) layer of the given concrete type, if present.
+    public func lastLayer<L: Layer>(_ type: L.Type) -> L? {
+        for layer in layers.reversed() {
+            if let match = layer as? L { return match }
+        }
+        return nil
+    }
+
     /// Whether a layer of the given type is present.
     public func contains(_ type: LayerType) -> Bool {
         layers.contains { $0.layerType == type }

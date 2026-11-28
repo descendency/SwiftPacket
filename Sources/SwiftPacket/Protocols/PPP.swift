@@ -17,6 +17,32 @@ public struct PPPoE: Layer {
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
 
+    public init(
+        version: UInt8 = 1, type: UInt8 = 1, code: UInt8 = 0,
+        sessionID: UInt16, length: Int = 0, payload: Data = Data()
+    ) {
+        self.version = version
+        self.type = type
+        self.code = code
+        self.sessionID = sessionID
+        self.length = length
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(
+        version: UInt8, type: UInt8, code: UInt8, sessionID: UInt16,
+        length: Int, payload: Data, header: Data
+    ) {
+        self.version = version
+        self.type = type
+        self.code = code
+        self.sessionID = sessionID
+        self.length = length
+        self.payload = payload
+        self.header = header
+    }
+
     public var isSessionData: Bool { code == 0 }
 }
 
@@ -64,6 +90,18 @@ public struct PPP: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    public init(protocolNumber: UInt16, payload: Data = Data()) {
+        self.protocolNumber = protocolNumber
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(protocolNumber: UInt16, payload: Data, header: Data) {
+        self.protocolNumber = protocolNumber
+        self.payload = payload
+        self.header = header
+    }
 }
 
 /// Decodes a PPP header: the optional `FF 03` address/control prefix (HDLC

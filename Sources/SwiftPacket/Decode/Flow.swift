@@ -7,11 +7,15 @@ import Foundation
 /// of different layers never collide and each renders in its natural form.
 public struct Endpoint: Hashable, Sendable, CustomStringConvertible {
     /// The layer an endpoint belongs to.
-    public enum Kind: Sendable, Hashable {
-        case mac
-        case ipv4
-        case ipv6
-        case port
+    public enum Kind: UInt8, Sendable, Hashable, Comparable {
+        case mac = 0
+        case ipv4 = 1
+        case ipv6 = 2
+        case port = 3
+
+        public static func < (lhs: Kind, rhs: Kind) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
     }
 
     public let kind: Kind
@@ -46,9 +50,10 @@ public struct Endpoint: Hashable, Sendable, CustomStringConvertible {
         return UInt16(bytes[0]) << 8 | UInt16(bytes[1])
     }
 
-    /// Byte-lexicographic ordering (shorter addresses first), used to
+    /// Byte-lexicographic ordering (kind, then length, then bytes), used to
     /// canonicalize flows into a direction-insensitive form.
     static func precedes(_ lhs: Endpoint, _ rhs: Endpoint) -> Bool {
+        if lhs.kind != rhs.kind { return lhs.kind < rhs.kind }
         if lhs.bytes.count != rhs.bytes.count { return lhs.bytes.count < rhs.bytes.count }
         for (left, right) in zip(lhs.bytes, rhs.bytes) where left != right { return left < right }
         return false
@@ -94,18 +99,7 @@ public struct Flow: Hashable, Sendable, CustomStringConvertible {
     /// so `a → b` and `b → a` produce equal canonical flows (and equal
     /// hashes). Use this as a dictionary key to fold both directions together.
     public var canonical: Flow {
-        Flow.ordered(source, destination) ? self : reversed
-    }
-
-    /// Whether two endpoints are already in canonical (ascending) order.
-    private static func ordered(_ lhs: Endpoint, _ rhs: Endpoint) -> Bool {
-        if lhs.bytes.count != rhs.bytes.count {
-            return lhs.bytes.count < rhs.bytes.count
-        }
-        for (left, right) in zip(lhs.bytes, rhs.bytes) where left != right {
-            return left < right
-        }
-        return true
+        Endpoint.precedes(destination, source) ? reversed : self
     }
 
     public var description: String {
@@ -114,15 +108,21 @@ public struct Flow: Hashable, Sendable, CustomStringConvertible {
 }
 
 /// A bidirectional connection key spanning the network and transport layers —
-/// the canonical 5-tuple. Equal for both directions of the same connection.
+/// the canonical 5-tuple (addresses, ports, and IP protocol). Equal for both
+/// directions of the same connection, while distinguishing protocols (such as
+/// TCP vs UDP on the same ports).
 ///
 /// Build one with ``Packet/connectionKey``; use it to correlate the two halves
-/// of a TCP/UDP conversation in a flow table.
+/// of a TCP/UDP/SCTP conversation in a flow table.
 public struct ConnectionKey: Hashable, Sendable, CustomStringConvertible {
     public let network: Flow
     public let transport: Flow?
+    /// The L4 IP protocol (TCP, UDP, SCTP, ICMP, …), preventing collisions
+    /// between different protocols sharing the same endpoints (e.g. TCP/443 vs
+    /// UDP/443 QUIC).
+    public let proto: IPProtocol?
 
-    public init(network: Flow, transport: Flow?) {
+    public init(network: Flow, transport: Flow?, proto: IPProtocol? = nil) {
         // Canonicalize the network and transport flows *together* so both
         // directions map equal AND each address stays paired with its own
         // port. (Canonicalizing them independently could pair a source address
@@ -139,13 +139,15 @@ public struct ConnectionKey: Hashable, Sendable, CustomStringConvertible {
         }
         self.network = flip ? network.reversed : network
         self.transport = flip ? transport?.reversed : transport
+        self.proto = proto
     }
 
     public var description: String {
+        let protoPrefix = proto.map { "\($0) " } ?? ""
         if let transport {
-            return "\(network) / \(transport)"
+            return "\(protoPrefix)\(network) / \(transport)"
         }
-        return network.description
+        return "\(protoPrefix)\(network)"
     }
 }
 
@@ -186,11 +188,11 @@ extension Packet {
         return nil
     }
 
-    /// A bidirectional connection key (canonical network + transport flow),
-    /// or `nil` if the packet has no network layer. Both directions of a
-    /// conversation produce equal keys.
+    /// A bidirectional connection key (canonical 5-tuple: network flow,
+    /// transport flow, and IP protocol), or `nil` if the packet has no network
+    /// layer. Both directions of a conversation produce equal keys.
     public var connectionKey: ConnectionKey? {
         guard let networkFlow else { return nil }
-        return ConnectionKey(network: networkFlow, transport: transportFlow)
+        return ConnectionKey(network: networkFlow, transport: transportFlow, proto: ipProtocol)
     }
 }

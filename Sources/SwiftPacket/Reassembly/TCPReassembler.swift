@@ -16,7 +16,7 @@ public struct TCPStreamKey: Hashable, Sendable, CustomStringConvertible {
     /// The bidirectional connection this half-stream belongs to; equal for
     /// both directions.
     public var connection: ConnectionKey {
-        ConnectionKey(network: network, transport: transport)
+        ConnectionKey(network: network, transport: transport, proto: .tcp)
     }
 
     /// The key for the opposite direction.
@@ -61,6 +61,16 @@ public struct TCPSegmentDelivery: Sendable {
 /// An `actor`; deliveries are returned to the caller rather than pushed to a
 /// delegate, which keeps ordering explicit and sidesteps re-entrancy.
 public actor TCPReassembler {
+    /// Policy controlling how overlapping out-of-order TCP segments are
+    /// resolved while buffered prior to delivery.
+    public enum OverlapPolicy: Sendable, Hashable {
+        /// Earlier-arriving buffered bytes win overlaps (default).
+        case firstWins
+        /// Later-arriving buffered bytes overwrite overlapping ranges of
+        /// previously buffered (not yet delivered) segments.
+        case lastWins
+    }
+
     public struct Configuration: Sendable {
         /// Most out-of-order bytes to buffer per half-stream before forcing a
         /// gap flush.
@@ -69,25 +79,66 @@ public actor TCPReassembler {
         public var streamTimeout: TimeInterval
         /// Most half-streams to track at once.
         public var maximumStreams: Int
+        /// How overlapping buffered out-of-order segments are resolved.
+        public var overlapPolicy: OverlapPolicy
 
         public init(
             maximumBufferedBytes: Int = 4 << 20,
             streamTimeout: TimeInterval = 60,
-            maximumStreams: Int = 65_536
+            maximumStreams: Int = 65_536,
+            overlapPolicy: OverlapPolicy = .firstWins
         ) {
             self.maximumBufferedBytes = maximumBufferedBytes
             self.streamTimeout = streamTimeout
             self.maximumStreams = maximumStreams
+            self.overlapPolicy = overlapPolicy
         }
     }
 
+    private var core: TCPReassemblerCore
+
+    public init(configuration: Configuration = Configuration()) {
+        self.core = TCPReassemblerCore(configuration: configuration)
+    }
+
+    /// The number of half-streams currently tracked.
+    public var streamCount: Int { core.streamCount }
+
+    /// Processes one packet; returns any in-order bytes it made deliverable.
+    ///
+    /// A packet with no TCP layer, or a TCP layer with no network/port flow,
+    /// yields no deliveries.
+    public func process(_ packet: Packet, now: Date = Date()) -> [TCPSegmentDelivery] {
+        core.process(packet, now: now)
+    }
+
+    /// Skips past unrecoverable gaps and evicts idle streams.
+    ///
+    /// - Parameter force: when `true`, every stream with buffered data waiting
+    ///   behind a gap is advanced to its next available bytes (reporting the
+    ///   skipped ``TCPSegmentDelivery/gapLength``), even if not yet idle. Use
+    ///   this when a stream has stalled and you would rather have the bytes
+    ///   after the hole than wait for data that was dropped by the capture.
+    public func flush(force: Bool = false, now: Date = Date()) -> [TCPSegmentDelivery] {
+        core.flush(force: force, now: now)
+    }
+
+    /// Drains and removes every stream (end of capture).
+    public func close(now: Date = Date()) -> [TCPSegmentDelivery] {
+        core.close(now: now)
+    }
+}
+
+/// Non-actor core engine shared by ``TCPReassembler`` and
+/// ``TCPConnectionAssembler``, avoiding actor-hop reentrancy.
+struct TCPReassemblerCore: Sendable {
     /// One out-of-order segment awaiting its turn.
-    private struct Segment {
+    private struct Segment: Sendable {
         let sequence: UInt32
         let data: Data
     }
 
-    private struct HalfStream {
+    private struct HalfStream: Sendable {
         /// Next in-order absolute sequence number expected; `nil` until the
         /// first segment (or SYN) fixes the origin.
         var nextSequence: UInt32?
@@ -99,15 +150,14 @@ public actor TCPReassembler {
         var lastActivity: Date
     }
 
-    private let configuration: Configuration
+    private let configuration: TCPReassembler.Configuration
     private var streams: [TCPStreamKey: HalfStream] = [:]
 
-    public init(configuration: Configuration = Configuration()) {
+    init(configuration: TCPReassembler.Configuration) {
         self.configuration = configuration
     }
 
-    /// The number of half-streams currently tracked.
-    public var streamCount: Int { streams.count }
+    var streamCount: Int { streams.count }
 
     // MARK: - Sequence arithmetic (32-bit modular, RFC 1982)
 
@@ -120,11 +170,7 @@ public actor TCPReassembler {
 
     // MARK: - Ingest
 
-    /// Processes one packet; returns any in-order bytes it made deliverable.
-    ///
-    /// A packet with no TCP layer, or a TCP layer with no network/port flow,
-    /// yields no deliveries.
-    public func process(_ packet: Packet, now: Date = Date()) -> [TCPSegmentDelivery] {
+    mutating func process(_ packet: Packet, now: Date = Date()) -> [TCPSegmentDelivery] {
         guard let tcp = packet.layer(TCP.self),
             let network = packet.networkFlow,
             let transport = packet.transportFlow
@@ -145,12 +191,16 @@ public actor TCPReassembler {
         return deliveries
     }
 
-    private func ingest(into stream: inout HalfStream, key: TCPStreamKey, tcp: TCP)
+    private mutating func ingest(into stream: inout HalfStream, key: TCPStreamKey, tcp: TCP)
         -> [TCPSegmentDelivery]
     {
         var out: [TCPSegmentDelivery] = []
 
         if tcp.rst {
+            // Abort the half-stream immediately and release any buffered OOO
+            // segments so the entry is removed from `streams`.
+            stream.buffered.removeAll()
+            stream.bufferedBytes = 0
             if !stream.closed {
                 stream.closed = true
                 out.append(
@@ -180,11 +230,16 @@ public actor TCPReassembler {
         if !payload.isEmpty {
             insert(Segment(sequence: dataSequence, data: payload), into: &stream)
             out.append(contentsOf: drain(&stream, key: key))
+            // Enforce the per-stream buffer cap on ingest (not only on flush)
+            // so a lossy or malicious stream cannot grow unboundedly.
+            while stream.bufferedBytes > configuration.maximumBufferedBytes, !stream.buffered.isEmpty {
+                out.append(contentsOf: skipGap(&stream, key: key))
+            }
         }
 
         // A FIN whose sequence has been reached closes the stream.
         if let fin = stream.finSequence, let next = stream.nextSequence,
-            next == fin, !stream.closed
+            Self.le(fin, next), !stream.closed
         {
             stream.closed = true
             out.append(
@@ -194,11 +249,59 @@ public actor TCPReassembler {
         return out
     }
 
-    /// Buffers an out-of-order (or in-order) segment, dropping data already
-    /// delivered and enforcing the per-stream byte cap.
+    /// Buffers an out-of-order (or in-order) segment, applying
+    /// ``TCPReassembler/Configuration/overlapPolicy`` when overlapping already
+    /// buffered segments.
     private func insert(_ segment: Segment, into stream: inout HalfStream) {
-        stream.buffered.append(segment)
-        stream.bufferedBytes += segment.data.count
+        if configuration.overlapPolicy == .lastWins {
+            // Trim any already-delivered prefix before clipping buffered segments.
+            var newStart = segment.sequence
+            var newData = segment.data
+            if let next = stream.nextSequence, Self.lt(newStart, next) {
+                let end = newStart &+ UInt32(newData.count)
+                if Self.le(end, next) {
+                    return  // Pure retransmit behind nextSequence; ignore.
+                }
+                let trim = Int(next &- newStart)
+                newData = Data(newData.dropFirst(trim))
+                newStart = next
+            }
+            guard !newData.isEmpty else { return }
+            let newEnd = newStart &+ UInt32(newData.count)
+
+            var updated: [Segment] = []
+            updated.reserveCapacity(stream.buffered.count + 2)
+            var updatedBytes = 0
+
+            for old in stream.buffered {
+                let oldStart = old.sequence
+                let oldEnd = oldStart &+ UInt32(old.data.count)
+                if Self.le(oldEnd, newStart) || Self.le(newEnd, oldStart) {
+                    updated.append(old)
+                    updatedBytes += old.data.count
+                } else {
+                    if Self.lt(oldStart, newStart) {
+                        let keep = Int(newStart &- oldStart)
+                        let left = Data(old.data.prefix(keep))
+                        updated.append(Segment(sequence: oldStart, data: left))
+                        updatedBytes += left.count
+                    }
+                    if Self.lt(newEnd, oldEnd) {
+                        let drop = Int(newEnd &- oldStart)
+                        let right = Data(old.data.dropFirst(drop))
+                        updated.append(Segment(sequence: newEnd, data: right))
+                        updatedBytes += right.count
+                    }
+                }
+            }
+            updated.append(Segment(sequence: newStart, data: newData))
+            updatedBytes += newData.count
+            stream.buffered = updated
+            stream.bufferedBytes = updatedBytes
+        } else {
+            stream.buffered.append(segment)
+            stream.bufferedBytes += segment.data.count
+        }
     }
 
     /// Delivers every buffered byte that is now contiguous from
@@ -246,14 +349,7 @@ public actor TCPReassembler {
 
     // MARK: - Flush & close
 
-    /// Skips past unrecoverable gaps and evicts idle streams.
-    ///
-    /// - Parameter force: when `true`, every stream with buffered data waiting
-    ///   behind a gap is advanced to its next available bytes (reporting the
-    ///   skipped ``TCPSegmentDelivery/gapLength``), even if not yet idle. Use
-    ///   this when a stream has stalled and you would rather have the bytes
-    ///   after the hole than wait for data that was dropped by the capture.
-    public func flush(force: Bool = false, now: Date = Date()) -> [TCPSegmentDelivery] {
+    mutating func flush(force: Bool = false, now: Date = Date()) -> [TCPSegmentDelivery] {
         var out: [TCPSegmentDelivery] = []
         let deadline = now.addingTimeInterval(-configuration.streamTimeout)
 
@@ -261,9 +357,19 @@ public actor TCPReassembler {
             let idle = stream.lastActivity < deadline
             let overCap = stream.bufferedBytes > configuration.maximumBufferedBytes
             if force || idle || overCap {
-                out.append(contentsOf: skipGap(&stream, key: key))
+                out.append(contentsOf: skipGap(&stream, key: key, drainAll: idle))
             }
-            if stream.closed && stream.buffered.isEmpty || (idle && stream.buffered.isEmpty) {
+            if stream.closed && stream.buffered.isEmpty {
+                streams[key] = nil
+            } else if idle && stream.buffered.isEmpty {
+                if !stream.closed {
+                    stream.closed = true
+                    out.append(
+                        TCPSegmentDelivery(
+                            stream: key, data: Data(),
+                            sequenceNumber: stream.nextSequence ?? 0,
+                            gapLength: 0, isEnd: true))
+                }
                 streams[key] = nil
             } else {
                 streams[key] = stream
@@ -272,8 +378,7 @@ public actor TCPReassembler {
         return out
     }
 
-    /// Drains and removes every stream (end of capture).
-    public func close(now: Date = Date()) -> [TCPSegmentDelivery] {
+    mutating func close(now: Date = Date()) -> [TCPSegmentDelivery] {
         var out: [TCPSegmentDelivery] = []
         for (key, var stream) in streams {
             out.append(contentsOf: skipGap(&stream, key: key, drainAll: true))
@@ -322,10 +427,19 @@ public actor TCPReassembler {
             }
         } while drainAll && !stream.buffered.isEmpty
 
+        if let fin = stream.finSequence, let next = stream.nextSequence,
+            Self.le(fin, next), !stream.closed
+        {
+            stream.closed = true
+            out.append(
+                TCPSegmentDelivery(
+                    stream: key, data: Data(), sequenceNumber: next, gapLength: 0, isEnd: true))
+        }
+
         return out
     }
 
-    private func enforceStreamCap() {
+    private mutating func enforceStreamCap() {
         guard streams.count > configuration.maximumStreams else { return }
         if let oldest = streams.min(by: { $0.value.lastActivity < $1.value.lastActivity })?.key {
             streams[oldest] = nil

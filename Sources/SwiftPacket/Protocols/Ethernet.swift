@@ -12,6 +12,31 @@ public struct Ethernet: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    /// Creates an Ethernet II header for packet crafting / serialization.
+    public init(
+        destination: MACAddress,
+        source: MACAddress,
+        etherType: EtherType,
+        payload: Data = Data()
+    ) {
+        self.destination = destination
+        self.source = source
+        self.etherType = etherType
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(
+        destination: MACAddress, source: MACAddress, etherType: EtherType,
+        payload: Data, header: Data
+    ) {
+        self.destination = destination
+        self.source = source
+        self.etherType = etherType
+        self.payload = payload
+        self.header = header
+    }
 }
 
 /// Decodes an Ethernet II frame header (14 bytes).

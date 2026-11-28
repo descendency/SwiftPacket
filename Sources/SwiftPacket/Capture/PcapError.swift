@@ -30,6 +30,19 @@ extension PcapError {
     }
 }
 
+/// Serializes all `pcap_compile` calls across the process. libpcap's filter
+/// compiler uses non-reentrant global parser state on macOS and older libpcap
+/// builds, so concurrent `BPFProgram` / `setFilter` calls must not overlap.
+enum PcapCompileLock {
+    private static let lock = NSLock()
+
+    static func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+}
+
 /// Runs `body` with a zero-initialized libpcap error buffer and returns both the
 /// closure's result and the buffer's contents as a `String`.
 ///

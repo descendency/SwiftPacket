@@ -20,6 +20,8 @@ jobs:
         run: swift build -v
       - name: Test
         run: swift test
+      - name: Test (AddressSanitizer)
+        run: swift test --sanitize=address
       - name: Release build
         run: swift build -c release
 
@@ -61,5 +63,7 @@ jobs:
           fi
       - name: Test
         run: swift test
+      - name: Test (AddressSanitizer)
+        run: swift test --sanitize=address
       - name: Release build
         run: swift build -c release

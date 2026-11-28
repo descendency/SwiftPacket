@@ -30,6 +30,78 @@ public struct TCP: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    /// Creates a TCP header for packet crafting / serialization.
+    public init(
+        sourcePort: UInt16,
+        destinationPort: UInt16,
+        sequenceNumber: UInt32 = 0,
+        acknowledgmentNumber: UInt32 = 0,
+        headerLength: Int? = nil,
+        window: UInt16 = 65535,
+        checksum: UInt16 = 0,
+        urgentPointer: UInt16 = 0,
+        options: Data = Data(),
+        payload: Data = Data(),
+        ns: Bool = false,
+        cwr: Bool = false,
+        ece: Bool = false,
+        urg: Bool = false,
+        ack: Bool = false,
+        psh: Bool = false,
+        rst: Bool = false,
+        syn: Bool = false,
+        fin: Bool = false
+    ) {
+        self.sourcePort = sourcePort
+        self.destinationPort = destinationPort
+        self.sequenceNumber = sequenceNumber
+        self.acknowledgmentNumber = acknowledgmentNumber
+        self.headerLength = headerLength ?? (20 + options.count)
+        self.window = window
+        self.checksum = checksum
+        self.urgentPointer = urgentPointer
+        self.options = options
+        self.payload = payload
+        self.ns = ns
+        self.cwr = cwr
+        self.ece = ece
+        self.urg = urg
+        self.ack = ack
+        self.psh = psh
+        self.rst = rst
+        self.syn = syn
+        self.fin = fin
+        self.header = Data()
+    }
+
+    fileprivate init(
+        sourcePort: UInt16, destinationPort: UInt16, sequenceNumber: UInt32,
+        acknowledgmentNumber: UInt32, headerLength: Int, window: UInt16, checksum: UInt16,
+        urgentPointer: UInt16, options: Data, payload: Data, ns: Bool, cwr: Bool, ece: Bool,
+        urg: Bool, ack: Bool, psh: Bool, rst: Bool, syn: Bool, fin: Bool, header: Data
+    ) {
+        self.sourcePort = sourcePort
+        self.destinationPort = destinationPort
+        self.sequenceNumber = sequenceNumber
+        self.acknowledgmentNumber = acknowledgmentNumber
+        self.headerLength = headerLength
+        self.window = window
+        self.checksum = checksum
+        self.urgentPointer = urgentPointer
+        self.options = options
+        self.payload = payload
+        self.ns = ns
+        self.cwr = cwr
+        self.ece = ece
+        self.urg = urg
+        self.ack = ack
+        self.psh = psh
+        self.rst = rst
+        self.syn = syn
+        self.fin = fin
+        self.header = header
+    }
 }
 
 /// Decodes a TCP header. The payload is delivered as opaque ``Payload``; the

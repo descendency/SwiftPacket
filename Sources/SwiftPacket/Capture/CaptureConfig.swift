@@ -29,6 +29,14 @@ public struct CaptureConfig: Sendable {
     /// (`pcap_set_rfmon`). Only meaningful on Wi-Fi interfaces that support it.
     public var monitorMode: Bool
 
+    /// Desired capture timestamp precision (`pcap_set_tstamp_precision`), or
+    /// `nil` to accept libpcap's default (microseconds).
+    public var timestampPrecision: TimestampPrecision?
+
+    /// Desired libpcap timestamp source (`pcap_set_tstamp_type`, e.g.
+    /// `PCAP_TSTAMP_HOST`, `PCAP_TSTAMP_ADAPTER`), or `nil` for the default.
+    public var timestampType: Int32?
+
     /// The per-block memory of the Linux `AF_PACKET` `TPACKET_V3` ring, in
     /// bytes (page-aligned). Ignored by the libpcap backend.
     public var ringBlockSize: Int32
@@ -44,6 +52,8 @@ public struct CaptureConfig: Sendable {
         timeoutMilliseconds: Int32 = 1000,
         bufferSize: Int32? = nil,
         monitorMode: Bool = false,
+        timestampPrecision: TimestampPrecision? = nil,
+        timestampType: Int32? = nil,
         ringBlockSize: Int32 = 1 << 20,
         ringBlockCount: Int32 = 32
     ) {
@@ -53,6 +63,8 @@ public struct CaptureConfig: Sendable {
         self.timeoutMilliseconds = timeoutMilliseconds
         self.bufferSize = bufferSize
         self.monitorMode = monitorMode
+        self.timestampPrecision = timestampPrecision
+        self.timestampType = timestampType
         self.ringBlockSize = ringBlockSize
         self.ringBlockCount = ringBlockCount
     }

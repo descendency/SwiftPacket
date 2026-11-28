@@ -76,6 +76,22 @@ public enum X509AlternativeName: Sendable, Hashable {
     }
 }
 
+/// X.509 Key Usage bit flags (RFC 5280 §4.2.1.3, OID `2.5.29.15`).
+public struct X509KeyUsage: OptionSet, Sendable, Hashable {
+    public let rawValue: UInt16
+    public init(rawValue: UInt16) { self.rawValue = rawValue }
+
+    public static let digitalSignature = X509KeyUsage(rawValue: 1 << 0)
+    public static let contentCommitment = X509KeyUsage(rawValue: 1 << 1)
+    public static let keyEncipherment = X509KeyUsage(rawValue: 1 << 2)
+    public static let dataEncipherment = X509KeyUsage(rawValue: 1 << 3)
+    public static let keyAgreement = X509KeyUsage(rawValue: 1 << 4)
+    public static let keyCertSign = X509KeyUsage(rawValue: 1 << 5)
+    public static let crlSign = X509KeyUsage(rawValue: 1 << 6)
+    public static let encipherOnly = X509KeyUsage(rawValue: 1 << 7)
+    public static let decipherOnly = X509KeyUsage(rawValue: 1 << 8)
+}
+
 /// A parsed X.509 v3 certificate (RFC 5280) — the fields that matter for
 /// network forensics: identity, validity, key, and fingerprints.
 ///
@@ -113,6 +129,16 @@ public struct X509Certificate: Sendable {
     /// The CA flag from a basic-constraints extension, or `nil` if the
     /// certificate has none.
     public let isCA: Bool?
+    /// Optional `pathLenConstraint` from basic constraints (OID `2.5.29.19`).
+    public let basicConstraintsPathLength: Int?
+    /// Key usage flags (OID `2.5.29.15`), if present.
+    public let keyUsage: X509KeyUsage?
+    /// Extended key usage OIDs (OID `2.5.29.37`), e.g. `"1.3.6.1.5.5.7.3.1"` for serverAuth.
+    public let extendedKeyUsage: [String]
+    /// Subject Key Identifier octets (OID `2.5.29.14`), if present.
+    public let subjectKeyIdentifier: Data?
+    /// Authority Key Identifier keyIdentifier octets (OID `2.5.29.35`), if present.
+    public let authorityKeyIdentifier: Data?
     /// Whether the certificate is self-issued (issuer equals subject).
     public var isSelfIssued: Bool { issuer == subject }
 
@@ -264,6 +290,12 @@ extension X509Certificate {
         // Optional trailing fields: unique IDs [1]/[2], extensions [3].
         var alternativeNames: [X509AlternativeName] = []
         var isCA: Bool?
+        var pathLen: Int?
+        var keyUsage: X509KeyUsage?
+        var extendedKeyUsage: [String] = []
+        var subjectKeyID: Data?
+        var authorityKeyID: Data?
+
         while let trailing = fields.next() {
             guard trailing.isContextSpecific(3),
                 let extensions = try? trailing.children().first, // SEQUENCE OF Extension
@@ -277,11 +309,45 @@ extension X509Certificate {
                     value.isUniversal(ASN1Element.tagOctetString)
                 else { continue }
                 switch oid {
+                case "2.5.29.14":  // subjectKeyIdentifier ::= OCTET STRING
+                    if let elem = try? ASN1Element.parse(value.content),
+                        elem.isUniversal(ASN1Element.tagOctetString)
+                    {
+                        subjectKeyID = elem.content
+                    }
+                case "2.5.29.15":  // keyUsage ::= BIT STRING
+                    if let elem = try? ASN1Element.parse(value.content),
+                        let bits = elem.bitStringValue
+                    {
+                        keyUsage = Self.parseKeyUsage(bits)
+                    }
                 case "2.5.29.17":  // subjectAltName
                     alternativeNames = Self.parseAlternativeNames(value.content)
-                case "2.5.29.19":  // basicConstraints
-                    let inner = try? ASN1Element.parse(value.content).children()
-                    isCA = inner?.first?.booleanValue ?? false
+                case "2.5.29.19":  // basicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
+                    if let inner = try? ASN1Element.parse(value.content).children() {
+                        if let first = inner.first, let boolVal = first.booleanValue {
+                            isCA = boolVal
+                            if inner.count > 1, let len = inner[1].integerValue, len <= UInt64(Int.max) {
+                                pathLen = Int(len)
+                            }
+                        } else {
+                            isCA = false
+                            if let first = inner.first, let len = first.integerValue, len <= UInt64(Int.max) {
+                                pathLen = Int(len)
+                            }
+                        }
+                    }
+                case "2.5.29.35":  // authorityKeyIdentifier ::= SEQUENCE { [0] keyIdentifier OPTIONAL, ... }
+                    if let inner = try? ASN1Element.parse(value.content).children() {
+                        for child in inner where child.isContextSpecific(0) {
+                            authorityKeyID = child.content
+                            break
+                        }
+                    }
+                case "2.5.29.37":  // extKeyUsage ::= SEQUENCE OF KeyPurposeId (OID)
+                    if let inner = try? ASN1Element.parse(value.content).children() {
+                        extendedKeyUsage = inner.compactMap(\.oidValue)
+                    }
                 default:
                     continue
                 }
@@ -289,8 +355,28 @@ extension X509Certificate {
         }
         self.subjectAlternativeNames = alternativeNames
         self.isCA = isCA
+        self.basicConstraintsPathLength = pathLen
+        self.keyUsage = keyUsage
+        self.extendedKeyUsage = extendedKeyUsage
+        self.subjectKeyIdentifier = subjectKeyID
+        self.authorityKeyIdentifier = authorityKeyID
 
         self.der = certificate.raw
+    }
+
+    /// Decodes X.509 KeyUsage BIT STRING bytes (MSB of byte 0 is bit 0 = digitalSignature).
+    private static func parseKeyUsage(_ bytes: Data) -> X509KeyUsage {
+        var raw: UInt16 = 0
+        if let b0 = bytes.first {
+            for bit in 0..<8 {
+                if (b0 & (0x80 >> bit)) != 0 { raw |= (1 << bit) }
+            }
+        }
+        if bytes.count >= 2 {
+            let b1 = bytes[bytes.index(after: bytes.startIndex)]
+            if (b1 & 0x80) != 0 { raw |= (1 << 8) }
+        }
+        return X509KeyUsage(rawValue: raw)
     }
 
     /// Name ::= SEQUENCE OF SET OF SEQUENCE { type OID, value ANY }

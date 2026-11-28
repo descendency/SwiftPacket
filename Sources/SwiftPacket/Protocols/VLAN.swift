@@ -18,6 +18,34 @@ public struct Dot1Q: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    /// Creates an 802.1Q VLAN tag for packet crafting / serialization.
+    public init(
+        priority: UInt8 = 0,
+        dropEligible: Bool = false,
+        vlanID: UInt16,
+        etherType: EtherType,
+        payload: Data = Data()
+    ) {
+        self.priority = priority
+        self.dropEligible = dropEligible
+        self.vlanID = vlanID
+        self.etherType = etherType
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(
+        priority: UInt8, dropEligible: Bool, vlanID: UInt16,
+        etherType: EtherType, payload: Data, header: Data
+    ) {
+        self.priority = priority
+        self.dropEligible = dropEligible
+        self.vlanID = vlanID
+        self.etherType = etherType
+        self.payload = payload
+        self.header = header
+    }
 }
 
 /// Decodes a 4-byte 802.1Q tag and chains to the tagged payload's decoder.
@@ -56,6 +84,13 @@ public struct MPLSLabel: Sendable, Hashable {
     /// Whether this is the bottom of the label stack.
     public let bottomOfStack: Bool
     public let ttl: UInt8
+
+    public init(label: UInt32, trafficClass: UInt8 = 0, bottomOfStack: Bool = true, ttl: UInt8 = 64) {
+        self.label = label & 0x000F_FFFF
+        self.trafficClass = trafficClass & 0x07
+        self.bottomOfStack = bottomOfStack
+        self.ttl = ttl
+    }
 }
 
 /// An MPLS label stack (RFC 3032).
@@ -70,6 +105,18 @@ public struct MPLS: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    public init(labels: [MPLSLabel], payload: Data = Data()) {
+        self.labels = labels
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(labels: [MPLSLabel], payload: Data, header: Data) {
+        self.labels = labels
+        self.payload = payload
+        self.header = header
+    }
 }
 
 /// Decodes an MPLS label stack. MPLS carries no protocol field, so the payload

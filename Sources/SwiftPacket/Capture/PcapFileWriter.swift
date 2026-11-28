@@ -47,21 +47,32 @@ public final class PcapFileWriter: @unchecked Sendable {
         guard !closed else { return }
 
         var header = pcap_pkthdr()
-        let seconds = packet.info.timestamp.timeIntervalSince1970
+        let seconds = max(0, packet.info.timestamp.timeIntervalSince1970)
         let whole = seconds.rounded(.down)
         // time_t / suseconds_t: the fields' concrete types differ between
         // Darwin (Int32 microseconds) and glibc (Int); the typedefs are
         // portable.
         header.ts.tv_sec = time_t(whole)
-        header.ts.tv_usec = suseconds_t((seconds - whole) * 1_000_000)
-        header.caplen = bpf_u_int32(packet.info.captureLength)
-        header.len = bpf_u_int32(packet.info.originalLength)
+        header.ts.tv_usec = suseconds_t(min(999_999, Int((seconds - whole) * 1_000_000)))
+        // Clamp caplen to the actual bytes available so pcap_dump can never
+        // read past the end of `packet.data`.
+        let caplen = min(max(0, packet.info.captureLength), packet.data.count)
+        let wirelen = max(caplen, packet.info.originalLength)
+        header.caplen = bpf_u_int32(truncatingIfNeeded: caplen)
+        header.len = bpf_u_int32(truncatingIfNeeded: wirelen)
 
         // pcap_dump's first argument is the dumper reinterpreted as a byte
         // pointer (its historical "user" parameter).
         let dumperUser = UnsafeMutableRawPointer(dumper).assumingMemoryBound(to: UInt8.self)
-        packet.data.withUnsafeBytes { raw in
-            pcap_dump(dumperUser, &header, raw.bindMemory(to: UInt8.self).baseAddress)
+        var emptySentinel: UInt8 = 0
+        if caplen == 0 {
+            withUnsafePointer(to: &emptySentinel) { sentinel in
+                pcap_dump(dumperUser, &header, sentinel)
+            }
+        } else {
+            packet.data.withUnsafeBytes { raw in
+                pcap_dump(dumperUser, &header, raw.bindMemory(to: UInt8.self).baseAddress!)
+            }
         }
     }
 

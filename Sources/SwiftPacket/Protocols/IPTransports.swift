@@ -22,6 +22,33 @@ public struct IGMP: Layer {
     public var layerContents: Data { bytes }
     public var layerPayload: Data { Data() }
 
+    public init(
+        type: UInt8,
+        maxResponseTime: UInt8 = 0,
+        checksum: UInt16 = 0,
+        groupAddress: IPv4Address? = nil,
+        groupRecords: [IGMPGroupRecord] = []
+    ) {
+        self.type = type
+        self.maxResponseTime = maxResponseTime
+        self.checksum = checksum
+        self.groupAddress = groupAddress
+        self.groupRecords = groupRecords
+        self.bytes = Data()
+    }
+
+    fileprivate init(
+        type: UInt8, maxResponseTime: UInt8, checksum: UInt16,
+        groupAddress: IPv4Address?, groupRecords: [IGMPGroupRecord], bytes: Data
+    ) {
+        self.type = type
+        self.maxResponseTime = maxResponseTime
+        self.checksum = checksum
+        self.groupAddress = groupAddress
+        self.groupRecords = groupRecords
+        self.bytes = bytes
+    }
+
     public var typeName: String {
         switch type {
         case 0x11: return "MembershipQuery"
@@ -40,6 +67,12 @@ public struct IGMPGroupRecord: Sendable, Hashable {
     public let recordType: UInt8
     public let multicastAddress: IPv4Address
     public let sourceAddresses: [IPv4Address]
+
+    public init(recordType: UInt8, multicastAddress: IPv4Address, sourceAddresses: [IPv4Address] = []) {
+        self.recordType = recordType
+        self.multicastAddress = multicastAddress
+        self.sourceAddresses = sourceAddresses
+    }
 }
 
 /// Decodes IGMP v1/v2 messages and v3 membership reports.
@@ -107,6 +140,20 @@ public struct ESP: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { encrypted }
+
+    public init(spi: UInt32, sequenceNumber: UInt32, encrypted: Data = Data()) {
+        self.spi = spi
+        self.sequenceNumber = sequenceNumber
+        self.encrypted = encrypted
+        self.header = Data()
+    }
+
+    fileprivate init(spi: UInt32, sequenceNumber: UInt32, encrypted: Data, header: Data) {
+        self.spi = spi
+        self.sequenceNumber = sequenceNumber
+        self.encrypted = encrypted
+        self.header = header
+    }
 }
 
 /// Decodes the 8-byte cleartext prefix of an ESP packet.
@@ -145,6 +192,30 @@ public struct AH: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    public init(
+        nextHeader: IPProtocol, spi: UInt32, sequenceNumber: UInt32,
+        icv: Data = Data(repeating: 0, count: 12), payload: Data = Data()
+    ) {
+        self.nextHeader = nextHeader
+        self.spi = spi
+        self.sequenceNumber = sequenceNumber
+        self.icv = icv
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(
+        nextHeader: IPProtocol, spi: UInt32, sequenceNumber: UInt32,
+        icv: Data, payload: Data, header: Data
+    ) {
+        self.nextHeader = nextHeader
+        self.spi = spi
+        self.sequenceNumber = sequenceNumber
+        self.icv = icv
+        self.payload = payload
+        self.header = header
+    }
 }
 
 /// Decodes an AH header and chains to the protected protocol.
@@ -186,7 +257,55 @@ public struct AHDecoder: LayerDecoder {
 
 // MARK: - SCTP
 
-/// One SCTP chunk, with its raw value bytes.
+/// Decoded SCTP DATA chunk body (chunk type 0, RFC 9260 §3.3.1).
+public struct SCTPDataChunk: Sendable, Hashable {
+    public let unordered: Bool
+    public let beginFragment: Bool
+    public let endFragment: Bool
+    public let tsn: UInt32
+    public let streamIdentifier: UInt16
+    public let streamSequenceNumber: UInt16
+    public let payloadProtocolID: UInt32
+    public let userData: Data
+}
+
+/// Decoded SCTP INIT / INIT-ACK chunk body (chunk types 1/2, RFC 9260 §3.3.2).
+public struct SCTPInitChunk: Sendable, Hashable {
+    public let initiateTag: UInt32
+    public let advertisedReceiverWindowCredit: UInt32
+    public let outboundStreams: UInt16
+    public let inboundStreams: UInt16
+    public let initialTSN: UInt32
+}
+
+/// Decoded SCTP SACK chunk body (chunk type 3, RFC 9260 §3.3.4).
+public struct SCTPSackChunk: Sendable, Hashable {
+    public let cumulativeTSNAck: UInt32
+    public let advertisedReceiverWindowCredit: UInt32
+    public let gapAckBlocks: [(start: UInt16, end: UInt16)]
+    public let duplicateTSNs: [UInt32]
+
+    public static func == (lhs: SCTPSackChunk, rhs: SCTPSackChunk) -> Bool {
+        lhs.cumulativeTSNAck == rhs.cumulativeTSNAck
+            && lhs.advertisedReceiverWindowCredit == rhs.advertisedReceiverWindowCredit
+            && lhs.gapAckBlocks.count == rhs.gapAckBlocks.count
+            && zip(lhs.gapAckBlocks, rhs.gapAckBlocks).allSatisfy { $0.start == $1.start && $0.end == $1.end }
+            && lhs.duplicateTSNs == rhs.duplicateTSNs
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(cumulativeTSNAck)
+        hasher.combine(advertisedReceiverWindowCredit)
+        for block in gapAckBlocks {
+            hasher.combine(block.start)
+            hasher.combine(block.end)
+        }
+        hasher.combine(duplicateTSNs)
+    }
+}
+
+/// One SCTP chunk, with its raw value bytes and structured accessors for
+/// DATA, INIT/INIT-ACK, and SACK chunks.
 public struct SCTPChunk: Sendable, Hashable {
     /// 0 = DATA, 1 = INIT, 2 = INIT-ACK, 3 = SACK, 4 = HEARTBEAT, …
     public let type: UInt8
@@ -195,6 +314,76 @@ public struct SCTPChunk: Sendable, Hashable {
     public let length: Int
     /// The chunk value (contents after the 4-byte chunk header).
     public let value: Data
+
+    public init(type: UInt8, flags: UInt8 = 0, value: Data = Data()) {
+        self.type = type
+        self.flags = flags
+        self.length = 4 + value.count
+        self.value = value
+    }
+
+    init(type: UInt8, flags: UInt8, length: Int, value: Data) {
+        self.type = type
+        self.flags = flags
+        self.length = length
+        self.value = value
+    }
+
+    /// Decoded DATA chunk, when `type == 0`.
+    public var dataChunk: SCTPDataChunk? {
+        guard type == 0 else { return nil }
+        var r = ByteReader(value)
+        guard let tsn = try? r.readUInt32(),
+            let sid = try? r.readUInt16(),
+            let ssn = try? r.readUInt16(),
+            let ppid = try? r.readUInt32()
+        else { return nil }
+        return SCTPDataChunk(
+            unordered: (flags & 0x04) != 0,
+            beginFragment: (flags & 0x02) != 0,
+            endFragment: (flags & 0x01) != 0,
+            tsn: tsn, streamIdentifier: sid, streamSequenceNumber: ssn,
+            payloadProtocolID: ppid, userData: Data(r.readRemaining()))
+    }
+
+    /// Decoded INIT / INIT-ACK chunk, when `type == 1` or `type == 2`.
+    public var initChunk: SCTPInitChunk? {
+        guard type == 1 || type == 2 else { return nil }
+        var r = ByteReader(value)
+        guard let tag = try? r.readUInt32(),
+            let arwnd = try? r.readUInt32(),
+            let outStreams = try? r.readUInt16(),
+            let inStreams = try? r.readUInt16(),
+            let tsn = try? r.readUInt32()
+        else { return nil }
+        return SCTPInitChunk(
+            initiateTag: tag, advertisedReceiverWindowCredit: arwnd,
+            outboundStreams: outStreams, inboundStreams: inStreams, initialTSN: tsn)
+    }
+
+    /// Decoded SACK chunk, when `type == 3`.
+    public var sackChunk: SCTPSackChunk? {
+        guard type == 3 else { return nil }
+        var r = ByteReader(value)
+        guard let cumTSN = try? r.readUInt32(),
+            let arwnd = try? r.readUInt32(),
+            let gapCount = try? r.readUInt16(),
+            let dupCount = try? r.readUInt16()
+        else { return nil }
+        var gaps: [(start: UInt16, end: UInt16)] = []
+        for _ in 0..<min(Int(gapCount), 1024) {
+            guard let s = try? r.readUInt16(), let e = try? r.readUInt16() else { break }
+            gaps.append((s, e))
+        }
+        var dups: [UInt32] = []
+        for _ in 0..<min(Int(dupCount), 1024) {
+            guard let d = try? r.readUInt32() else { break }
+            dups.append(d)
+        }
+        return SCTPSackChunk(
+            cumulativeTSNAck: cumTSN, advertisedReceiverWindowCredit: arwnd,
+            gapAckBlocks: gaps, duplicateTSNs: dups)
+    }
 
     public var typeName: String {
         switch type {
@@ -216,6 +405,18 @@ public struct SCTPChunk: Sendable, Hashable {
     }
 }
 
+/// Computes the CRC-32C (Castagnoli, polynomial `0x82F63B78`) checksum used by SCTP (RFC 9260).
+public func crc32c(_ data: Data) -> UInt32 {
+    var crc: UInt32 = 0xFFFF_FFFF
+    for byte in data {
+        crc ^= UInt32(byte)
+        for _ in 0..<8 {
+            crc = (crc & 1) != 0 ? (crc >> 1) ^ 0x82F6_3B78 : (crc >> 1)
+        }
+    }
+    return ~crc
+}
+
 /// An SCTP common header plus its chunk list (RFC 9260).
 public struct SCTP: Layer {
     public static let layerType = LayerType.sctp
@@ -229,6 +430,44 @@ public struct SCTP: Layer {
     fileprivate let bytes: Data
     public var layerContents: Data { bytes }
     public var layerPayload: Data { Data() }
+
+    /// Verifies the SCTP CRC-32C checksum (RFC 9260 Appendix B: little-endian
+    /// CRC-32C computed over the packet with bytes `8..<12` zeroed).
+    public var isChecksumValid: Bool {
+        guard bytes.count >= 12 else { return false }
+        var copy = [UInt8](bytes)
+        copy[8] = 0; copy[9] = 0; copy[10] = 0; copy[11] = 0
+        let computed = crc32c(Data(copy))
+        // SCTP stores CRC-32C in little-endian wire order (when read big-endian as `checksum`, swap).
+        return computed == checksum.byteSwapped
+    }
+
+    public init(
+        sourcePort: UInt16,
+        destinationPort: UInt16,
+        verificationTag: UInt32 = 0,
+        checksum: UInt32 = 0,
+        chunks: [SCTPChunk] = []
+    ) {
+        self.sourcePort = sourcePort
+        self.destinationPort = destinationPort
+        self.verificationTag = verificationTag
+        self.checksum = checksum
+        self.chunks = chunks
+        self.bytes = Data()
+    }
+
+    fileprivate init(
+        sourcePort: UInt16, destinationPort: UInt16, verificationTag: UInt32,
+        checksum: UInt32, chunks: [SCTPChunk], bytes: Data
+    ) {
+        self.sourcePort = sourcePort
+        self.destinationPort = destinationPort
+        self.verificationTag = verificationTag
+        self.checksum = checksum
+        self.chunks = chunks
+        self.bytes = bytes
+    }
 }
 
 /// Decodes the SCTP common header and walks the chunk list. A truncated final
@@ -288,6 +527,30 @@ public struct UDPLite: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    public init(
+        sourcePort: UInt16, destinationPort: UInt16,
+        checksumCoverage: Int = 0, checksum: UInt16 = 0, payload: Data = Data()
+    ) {
+        self.sourcePort = sourcePort
+        self.destinationPort = destinationPort
+        self.checksumCoverage = checksumCoverage
+        self.checksum = checksum
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(
+        sourcePort: UInt16, destinationPort: UInt16,
+        checksumCoverage: Int, checksum: UInt16, payload: Data, header: Data
+    ) {
+        self.sourcePort = sourcePort
+        self.destinationPort = destinationPort
+        self.checksumCoverage = checksumCoverage
+        self.checksum = checksum
+        self.payload = payload
+        self.header = header
+    }
 }
 
 /// Decodes the 8-byte UDP-Lite header.
@@ -337,6 +600,39 @@ public struct VRRP: Layer {
     fileprivate let bytes: Data
     public var layerContents: Data { bytes }
     public var layerPayload: Data { Data() }
+
+    public init(
+        version: UInt8 = 2,
+        type: UInt8 = 1,
+        virtualRouterID: UInt8,
+        priority: UInt8 = 100,
+        advertisementInterval: UInt16 = 1,
+        checksum: UInt16 = 0,
+        addresses: [IPv4Address]
+    ) {
+        self.version = version
+        self.type = type
+        self.virtualRouterID = virtualRouterID
+        self.priority = priority
+        self.advertisementInterval = advertisementInterval
+        self.checksum = checksum
+        self.addresses = addresses
+        self.bytes = Data()
+    }
+
+    fileprivate init(
+        version: UInt8, type: UInt8, virtualRouterID: UInt8, priority: UInt8,
+        advertisementInterval: UInt16, checksum: UInt16, addresses: [IPv4Address], bytes: Data
+    ) {
+        self.version = version
+        self.type = type
+        self.virtualRouterID = virtualRouterID
+        self.priority = priority
+        self.advertisementInterval = advertisementInterval
+        self.checksum = checksum
+        self.addresses = addresses
+        self.bytes = bytes
+    }
 }
 
 /// Decodes VRRP v2/v3 advertisements (over IPv4).

@@ -4,6 +4,45 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] — Unreleased
+
+### Breaking Changes
+
+- **`ConnectionKey` is now a true 5-tuple**: added `proto: IPProtocol?` (defaulting to `nil`) so TCP and UDP flows sharing the same IP/port endpoints no longer collide.
+- **`CaptureFileWriter.write(_:interfaceID:comment:)` now throws**: migrated from deprecated `FileHandle.write(_:)` (which raised uncatchable ObjC exceptions on I/O errors) to `FileHandle.write(contentsOf:)`.
+- **`BPFProgram.matches(_ packet:)` enforces link-type matching**: returns `false` when `packet.linkType != self.linkType` instead of running bytecode compiled for a different link layer.
+- **`Dot11.bssid` follows IEEE 802.11 `toDS`/`fromDS` semantics**: returns `address1` for STA→AP, `address2` for AP→STA, `address3` for Management/IBSS, and `nil` for WDS.
+
+### Fixed
+
+- **ASN.1 / X.509**: eliminated runtime force-unwrap trap on non-ASCII Unicode digits in `UTCTime`/`GeneralizedTime`; rejected invalid calendar date rollovers (e.g. Feb 30), trailing garbage, and unterminated high-tag numbers.
+- **IPDefragmenter**: fixed `UInt8` overflow traps in IPv4/IPv6 header rebuilds when payloads approach or exceed 64 KiB; replaced per-fragment buffer allocation with O(k log k) interval coverage checks; added deterministic `now:` timestamps.
+- **TCPReassembler**: enforced `maximumBufferedBytes` during `process(_:)`; cleared buffered segments immediately on `RST`; closed streams cleanly when `skipGap` reaches `FIN`; emitted `isEnd` on idle eviction.
+- **TLSStreamAssembler**: freed per-stream state on `isEnd` and idle flush (fixing unbounded memory leak and 4-tuple port-reuse drops); stopped re-parsing TLS 1.3 server streams after `ServerHello` / `ApplicationData`.
+- **PcapFileWriter**: clamped `caplen` to `packet.data.count` (fixing heap buffer over-read) and guarded empty `Data` pointers.
+- **AFPacketCapture (Linux)**: set up `TPACKET_V3` RX ring *before* `PACKET_FANOUT` (avoiding kernel `-EBUSY` fallback to `recvmsg`) and mapped `SIOCGIFHWADDR` hardware type to `LinkType`.
+- **OUIDatabase**: fixed double `data.startIndex` addition on sliced `Data` and added section blob bounds checking.
+- **Fingerprints**: fixed JA4 trailing underscore when `signatureAlgorithms` is empty; added Corelight Community ID v1 ICMPv4/ICMPv6 request/reply pairing.
+- **Wireless**: fixed Radiotap TSFT 8-byte alignment with extended presence words, 2-byte FHSS size, and `headerLength` bounds; stopped routing encrypted (`isProtected`) and Null Data 802.11 frames to LLC.
+- **PcapNG**: enforced block-body and option bounds and re-detected byte order on subsequent Section Header Blocks.
+- **DNS**: enforced RDATA bounds in MX/SRV/SOA/CNAME parsing and RFC 1035 255-octet name length cap.
+- **Serialization & Checksums**: resolved per-layer enclosing IP context for tunneled packets (VXLAN/GRE/IP-in-IP); rejected zero UDP checksums over IPv6; derived IHL/dataOffset from `20 + options.count` when `fixLengths` is enabled.
+- **Concurrency & Portability**: serialized `pcap_compile` behind a global lock; fixed `packet-bench` Linux formatting; clamped `OSPF`/`EAP` to declared lengths; removed stray `.DS_Store`.
+
+### Added
+
+- **Packet crafting & serialization breadth (~48 `SerializableLayer`s)**: public initializers and field-based wire serialization (including checksums & length fix-up) for `Ethernet`, `IPv4`, `IPv6`, `ARP`, `TCP`, `UDP`, `ICMPv4`, `ICMPv6`, `Dot1Q`, `VXLAN`, `GRE`, `Loopback`, IPv6 extension headers, `DNS`, `DHCPv4`, `DHCPv6`, `NTP`, `MPLS`, `LLC`, `STP`, `LLDP`, `EAPOL`, `LinuxSLL`, `PFLog`, `EtherIP`, `ERSPAN`, `Geneve`, `L2TP`, `PPPoE`, `PPP`, `GTPv1`, `IPv6Fragment`, `IGMP`, `ESP`, `AH`, `SCTP` (CRC-32C), `UDPLite`, `VRRP`, `RUDP`, `Radiotap`, `Dot11`, `CDP`, `EAP`, `OSPF`, `WireGuard`, `RADIUS`, `BFD`, and `Syslog`.
+- **Deeper wireless, SCTP & tunnel decoders**: Radiotap bitfields 0–19 (`tsft`, `flags`/`hasFCS`, `rate`/`rateMbps`, `channelFlags`, `fhss`, `antennaNoise`, `lockQuality`, TX attenuation/power, `antenna`, `dbAntennaSignal`/`Noise`, `rxFlags`, `mcs`), 802.11 management IEs (`ssid`, `managementElements`), `subtypeName`, 4-address WDS (`address4`), and `qosControl`; structured SCTP `DATA`/`INIT`/`SACK` chunk decoders + CRC-32C validation (`SCTP.isChecksumValid`); `Geneve` (UDP 6081), `L2TP` (UDP 1701 → `PPP`), `ERSPAN` Type III (`0x22EB`), and `RUDP`.
+- **Streaming `CaptureFileReader` & enhanced `CaptureFileWriter`**: memory-mapped lazy streaming cursor (O(1) memory), multi-interface pcapng writing (`addInterface`), per-packet `opt_comment`, Interface Statistics Blocks (`writeStatistics`), Name Resolution Blocks (`writeNameResolution` / `nameRecords`), Decryption Secrets Blocks (`writeDecryptionSecrets` / `decryptionSecrets`), `flush()`, and zero-file in-memory `CaptureFileWriter.encode(...)`.
+- **Reassembly & diffing**: `IPDefragmenter.OverlapPolicy` (`firstWins`, `lastWins`, `bsd`, `linux`), `TCPReassembler.OverlapPolicy` (`firstWins`, `lastWins`), bidirectional `TCPConnectionAssembler` pairing client/server TCP streams, and `ByteDiff` (`diff` / `format`).
+- **Capture & AF_PACKET parity**: `LiveCapture.setDirection(_:)`, `availableDatalinks()`, `setDatalink(_:)`, explicit `LiveCapture.close()` / `AFPacketCapture.close()`, `AFPacketFanoutMode` selection, Linux `TPACKET_V3` hardware-stripped 802.1Q VLAN tag re-insertion, `CaptureConfig.timestampPrecision` & `timestampType`, and `dump-pcap` pcapng + `--tls` / `--flows` support.
+- **QUIC Initial packet decryption**: QUIC v1/v2 long-header decoding and RFC 9001/9369 Initial packet decryption (HKDF-SHA256 + AES-128-GCM + header protection) recovering embedded TLS 1.3 ClientHello (SNI, ALPN, `q13d` JA4).
+- **Stateful `HTTPStreamAssembler` & `SSHStreamAssembler`**: cross-segment HTTP/1.x (Content-Length + chunked + keep-alive) and SSH (pre-banner lines + KEXINIT/HASSH) stream reassembly actors.
+- **IPv6 extension headers & tunnels**: `IPv6HopByHop`, `IPv6Routing`, `IPv6DestinationOptions`, `NoNextHeader` handling, IP-in-IP (4), 6in4 (41), and `Packet.layers(ofType:)` / `Packet.lastLayer(_:)`.
+- **Address & CIDR utilities**: `MACAddress(string:)`, MAC/IPv4/IPv6 classification properties, `IPv4Prefix` & `IPv6Prefix` CIDR matching, and `Interface.addresses` (`pcap_addr_t`).
+- **DNS, TLS & X.509 depth**: EDNS0 (`OPT` / `extendedResponseCode`), `CAA`, `SVCB`/`HTTPS`, `DNSTCPFramer`, mDNS/LLMNR routing; `TLSAlert`, `HelloRetryRequest`, `keyShareGroups`; X.509 `keyUsage`, `extendedKeyUsage`, `subjectKeyIdentifier`, `authorityKeyIdentifier`, `basicConstraintsPathLength`; `ICMPv4`/`ICMPv6` checksum validation.
+- **On-demand protocols**: `WireGuard`, `RADIUS`, `SIP`, `GTPv1` (chaining to inner IPv4/IPv6), `BFD`, `Syslog`, `NetFlow`, `SFlow`, `BGPMessage`, and `ModbusTCPMessage`.
+
 ## [0.2.0] — 2026-07-10
 
 Deepens the decode pipeline for network-monitoring consumers: uniform L4

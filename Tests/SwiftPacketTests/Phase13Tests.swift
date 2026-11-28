@@ -128,7 +128,7 @@ struct DiscoveryProtocolTests {
 
     @Test("OSPFv2 Hello decodes neighbors and DR/BDR, routing from IP proto 89")
     func ospfHello() throws {
-        var ospf: [UInt8] = [2, 1, 0, 44]  // version 2, Hello, length 44
+        var ospf: [UInt8] = [2, 1, 0, 48]  // version 2, Hello, length 48 (24 hdr + 20 body + 4 neighbor)
         ospf += [1, 1, 1, 1]  // router ID 1.1.1.1
         ospf += [0, 0, 0, 0]  // area ID
         ospf += [0, 0, 0, 0]  // checksum, auth type
@@ -186,14 +186,16 @@ struct WirelessTests {
         #expect(wifi?.isData == true)
         #expect(wifi?.typeName == "Data")
         #expect(wifi?.address1?.description == "aa:aa:aa:aa:aa:aa")
-        #expect(wifi?.bssid?.description == "cc:cc:cc:cc:cc:cc")
+        // from-DS frame: address2 is the BSSID per IEEE 802.11.
+        #expect(wifi?.bssid?.description == "bb:bb:bb:bb:bb:bb")
         #expect(packet.layer(DNS.self)?.questions.first?.name == "example.com")
     }
 
     @Test("radiotap decodes channel frequency and antenna signal when present")
     func radiotapFields() throws {
         // present = Flags(1) | Rate(2) | Channel(3) | Antenna signal(5) = 0x2E.
-        var bytes: [UInt8] = [0x00, 0x00, 0x0D, 0x00, 0x2E, 0x00, 0x00, 0x00]
+        // Header length: 8 (fixed) + 1 (Flags) + 1 (Rate) + 4 (Channel) + 1 (Signal) = 15 (0x0F).
+        var bytes: [UInt8] = [0x00, 0x00, 0x0F, 0x00, 0x2E, 0x00, 0x00, 0x00]
         bytes += [0x10]  // Flags (1 byte)
         bytes += [0x02]  // Rate (1 byte)
         bytes += [0x6C, 0x09, 0x00, 0x00]  // Channel: freq 2412 MHz (0x096C), flags
@@ -202,7 +204,7 @@ struct WirelessTests {
 
         let result = try RadiotapDecoder().decode(Data(bytes))
         let radiotap = try #require(result.layer as? Radiotap)
-        #expect(radiotap.headerLength == 13)
+        #expect(radiotap.headerLength == 15)
         #expect(radiotap.channelFrequency == 2412)
         #expect(radiotap.antennaSignal == -43)
     }

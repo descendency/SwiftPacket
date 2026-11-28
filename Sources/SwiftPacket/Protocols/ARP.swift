@@ -24,6 +24,67 @@ public struct ARP: Layer {
     public var layerContents: Data { contents }
     public var layerPayload: Data { Data() }
 
+    /// Creates an ARP message for packet crafting / serialization.
+    public init(
+        hardwareType: UInt16 = 1,
+        protocolType: UInt16 = 0x0800,
+        operation: Operation,
+        senderMAC: MACAddress,
+        senderIPv4: IPv4Address,
+        targetMAC: MACAddress = .zero,
+        targetIPv4: IPv4Address
+    ) {
+        self.hardwareType = hardwareType
+        self.protocolType = protocolType
+        self.hardwareSize = 6
+        self.protocolSize = 4
+        self.operation = operation.rawValue
+        self.senderHardwareAddress = Data(senderMAC.bytes)
+        self.senderProtocolAddress = Data(senderIPv4.octets)
+        self.targetHardwareAddress = Data(targetMAC.bytes)
+        self.targetProtocolAddress = Data(targetIPv4.octets)
+        self.contents = Data()
+    }
+
+    /// Creates a generic ARP message with arbitrary address byte buffers.
+    public init(
+        hardwareType: UInt16,
+        protocolType: UInt16,
+        operation: UInt16,
+        senderHardwareAddress: Data,
+        senderProtocolAddress: Data,
+        targetHardwareAddress: Data,
+        targetProtocolAddress: Data
+    ) {
+        self.hardwareType = hardwareType
+        self.protocolType = protocolType
+        self.hardwareSize = senderHardwareAddress.count
+        self.protocolSize = senderProtocolAddress.count
+        self.operation = operation
+        self.senderHardwareAddress = senderHardwareAddress
+        self.senderProtocolAddress = senderProtocolAddress
+        self.targetHardwareAddress = targetHardwareAddress
+        self.targetProtocolAddress = targetProtocolAddress
+        self.contents = Data()
+    }
+
+    fileprivate init(
+        hardwareType: UInt16, protocolType: UInt16, hardwareSize: Int, protocolSize: Int,
+        operation: UInt16, senderHardwareAddress: Data, senderProtocolAddress: Data,
+        targetHardwareAddress: Data, targetProtocolAddress: Data, contents: Data
+    ) {
+        self.hardwareType = hardwareType
+        self.protocolType = protocolType
+        self.hardwareSize = hardwareSize
+        self.protocolSize = protocolSize
+        self.operation = operation
+        self.senderHardwareAddress = senderHardwareAddress
+        self.senderProtocolAddress = senderProtocolAddress
+        self.targetHardwareAddress = targetHardwareAddress
+        self.targetProtocolAddress = targetProtocolAddress
+        self.contents = contents
+    }
+
     /// The operation as an enum, when recognized.
     public var op: Operation? { Operation(rawValue: operation) }
 
@@ -43,6 +104,14 @@ public struct ARPDecoder: LayerDecoder {
     public init() {}
 
     public func decode(_ data: Data) throws -> DecodeResult {
+        let (layer, next) = try ARP.decodeValue(data)
+        return DecodeResult(layer: layer, next: next)
+    }
+}
+
+extension ARP {
+    /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
+    static func decodeValue(_ data: Data) throws -> (ARP, NextDecode) {
         var reader = ByteReader(data)
         let hardwareType = try reader.readUInt16()
         let protocolType = try reader.readUInt16()
@@ -67,6 +136,6 @@ public struct ARPDecoder: LayerDecoder {
             targetProtocolAddress: targetProtocol,
             contents: data.prefix(consumed)
         )
-        return DecodeResult(layer: layer, next: .done)
+        return (layer, .done)
     }
 }

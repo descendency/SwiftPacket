@@ -30,10 +30,12 @@ int swiftpacket_afpacket_open(const char *interface_name,
                               int promiscuous,
                               int *hardware_type_out);
 
-/// Joins fanout group `group_id` with hash (flow-affine) load balancing, so
-/// multiple sockets can share one interface's traffic across cores.
+/// Joins fanout group `group_id` with the given `PACKET_FANOUT_*` `mode`
+/// (e.g. PACKET_FANOUT_HASH = 0, PACKET_FANOUT_LB = 1, PACKET_FANOUT_CPU = 2,
+/// PACKET_FANOUT_ROLLOVER = 3, PACKET_FANOUT_RND = 4, PACKET_FANOUT_QM = 5),
+/// so multiple sockets can share one interface's traffic across cores.
 /// Returns 0 on success, -errno on failure.
-int swiftpacket_afpacket_set_fanout(int fd, uint16_t group_id);
+int swiftpacket_afpacket_set_fanout(int fd, uint16_t group_id, uint16_t mode);
 
 /// Attaches a classic-BPF filter. `insns` points to `count` instructions in
 /// libpcap's `struct bpf_insn` layout (u16 code, u8 jt, u8 jf, u32 k), which
@@ -90,7 +92,9 @@ swiftpacket_ring *swiftpacket_ring_setup(int fd,
 ///
 /// On success returns 1 and points `data_out` into the mmap (valid only until
 /// the next call — copy before then), with `capture_length_out` /
-/// `original_length_out` / `timestamp` filled. Returns 0 on timeout, or
+/// `original_length_out` / `timestamp` filled. If the NIC stripped an 802.1Q
+/// VLAN tag in hardware, `*has_vlan_out` is set to 1 with `*vlan_tpid_out` and
+/// `*vlan_tci_out` populated (host byte order). Returns 0 on timeout, or
 /// -errno on error. Block ownership is handed back to the kernel lazily on the
 /// following call, so the returned pointer stays valid across exactly one
 /// consumer step.
@@ -100,6 +104,9 @@ int swiftpacket_ring_next(swiftpacket_ring *ring,
                           uint32_t *capture_length_out,
                           uint32_t *original_length_out,
                           swiftpacket_timestamp *timestamp,
+                          uint16_t *vlan_tpid_out,
+                          uint16_t *vlan_tci_out,
+                          int *has_vlan_out,
                           int timeout_milliseconds);
 
 /// Unmaps and frees the ring. Does not close `fd`.

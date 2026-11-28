@@ -37,7 +37,7 @@ struct CaptureFileTests {
 
         let writer = try CaptureFileWriter(
             url: url, linkType: .ethernet, format: format, timestampPrecision: precision)
-        for packet in Self.samplePackets() { writer.write(packet) }
+        for packet in Self.samplePackets() { try writer.write(packet) }
         writer.close()
 
         let reader = try CaptureFileReader(contentsOf: url)
@@ -77,7 +77,7 @@ struct CaptureFileTests {
         defer { try? FileManager.default.removeItem(at: url) }
 
         let writer = try CaptureFileWriter(url: url, linkType: .ethernet, format: .pcap)
-        for packet in Self.samplePackets() { writer.write(packet) }
+        for packet in Self.samplePackets() { try writer.write(packet) }
         writer.close()
 
         let reader = try PcapFileReader(url: url)  // libpcap-backed
@@ -115,7 +115,7 @@ struct CaptureFileTests {
         defer { try? FileManager.default.removeItem(at: url) }
 
         let writer = try CaptureFileWriter(url: url, linkType: .ethernet, format: .pcapng)
-        writer.write(
+        try writer.write(
             CapturedPacket(
                 data: dnsFrame,
                 info: CaptureInfo(timestamp: Self.base, captureLength: dnsFrame.count, originalLength: dnsFrame.count),
@@ -153,7 +153,7 @@ struct CaptureFileTests {
         let url = Self.temporaryURL("pcap")
         defer { try? FileManager.default.removeItem(at: url) }
         let writer = try CaptureFileWriter(url: url, linkType: .ethernet, format: .pcap)
-        for packet in Self.samplePackets() { writer.write(packet) }
+        for packet in Self.samplePackets() { try writer.write(packet) }
         writer.close()
 
         // Lop off the last 10 bytes: the final record is now incomplete.

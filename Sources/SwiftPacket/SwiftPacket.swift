@@ -4,7 +4,7 @@ import Cpcap
 public enum SwiftPacket {
 
     /// The semantic version of this Swift package.
-    public static let version = "0.1.0"
+    public static let version = "0.3.0"
 
     /// The version string reported by the underlying libpcap, e.g.
     /// `"libpcap version 1.10.4"`.

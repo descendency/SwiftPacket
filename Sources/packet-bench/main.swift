@@ -41,10 +41,10 @@ func time(_ label: String, _ body: () -> Void) -> Double {
     let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start)
     let perPacket = elapsed / Double(iterations)
     let perSecond = 1_000_000_000.0 / perPacket
+    let padded = label.padding(toLength: 16, withPad: " ", startingAt: 0)
     print(
-        String(
-            format: "%-16@ %8.1f ns/packet   %10.0f packets/sec", label as NSString, perPacket,
-            perSecond))
+        "\(padded) \(String(format: "%8.1f", perPacket)) ns/packet   \(String(format: "%10.0f", perSecond)) packets/sec"
+    )
     return perPacket
 }
 

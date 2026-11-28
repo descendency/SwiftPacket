@@ -17,13 +17,51 @@ public struct IPv6: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    /// Creates an IPv6 header for packet crafting / serialization.
+    public init(
+        version: UInt8 = 6,
+        trafficClass: UInt8 = 0,
+        flowLabel: UInt32 = 0,
+        payloadLength: Int = 0,
+        nextHeader: IPProtocol,
+        hopLimit: UInt8 = 64,
+        sourceAddress: IPv6Address,
+        destinationAddress: IPv6Address,
+        payload: Data = Data()
+    ) {
+        self.version = version
+        self.trafficClass = trafficClass
+        self.flowLabel = flowLabel
+        self.payloadLength = payloadLength
+        self.nextHeader = nextHeader
+        self.hopLimit = hopLimit
+        self.sourceAddress = sourceAddress
+        self.destinationAddress = destinationAddress
+        self.payload = payload
+        self.header = Data()
+    }
+
+    fileprivate init(
+        version: UInt8, trafficClass: UInt8, flowLabel: UInt32, payloadLength: Int,
+        nextHeader: IPProtocol, hopLimit: UInt8, sourceAddress: IPv6Address,
+        destinationAddress: IPv6Address, payload: Data, header: Data
+    ) {
+        self.version = version
+        self.trafficClass = trafficClass
+        self.flowLabel = flowLabel
+        self.payloadLength = payloadLength
+        self.nextHeader = nextHeader
+        self.hopLimit = hopLimit
+        self.sourceAddress = sourceAddress
+        self.destinationAddress = destinationAddress
+        self.payload = payload
+        self.header = header
+    }
 }
 
-/// Decodes the fixed IPv6 header.
-///
-/// Extension headers (hop-by-hop, routing, fragment, …) are not chained in this
-/// phase: if ``IPv6/nextHeader`` is not a recognized transport protocol, the
-/// remainder is delivered as an opaque ``Payload``.
+/// Decodes the fixed 40-byte IPv6 header and chains into extension headers
+/// (Hop-by-Hop, Routing, Fragment, Destination Options) and L4 transports.
 public struct IPv6Decoder: LayerDecoder {
     public init() {}
 
@@ -55,7 +93,10 @@ extension IPv6 {
         let base = data.startIndex
         let available = data.count
         let declaredEnd = 40 + payloadLength
-        let end = (payloadLength > 0 && declaredEnd <= available) ? declaredEnd : available
+        // Clamp to declared payload length so trailing link padding is stripped.
+        // Only a jumbogram (payloadLength == 0 with Hop-by-Hop) runs to `available`.
+        let isPossibleJumbogram = (payloadLength == 0 && nextHeader == .hopByHop)
+        let end = (!isPossibleJumbogram && declaredEnd <= available) ? declaredEnd : available
         let payload = data[(base + 40)..<(base + end)]
 
         let layer = IPv6(
@@ -71,7 +112,7 @@ extension IPv6 {
             header: data.prefix(40)
         )
 
-        if payload.isEmpty {
+        if payload.isEmpty || nextHeader == .noNextHeader {
             return (layer, .done)
         }
         return (layer, .next(ipNextLayerType(for: nextHeader), payload))

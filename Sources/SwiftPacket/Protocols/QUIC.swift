@@ -1,0 +1,403 @@
+import Foundation
+
+#if canImport(CryptoKit)
+    import CryptoKit
+#else
+    import Crypto
+#endif
+
+/// A QUIC long-header packet (RFC 9000 / RFC 9001 / RFC 9369).
+///
+/// For QUIC v1 (`0x00000001`) and v2 (`0x6b3343cf`) Initial packets, the
+/// decoder automatically derives the RFC 9001 / RFC 9369 initial keys from the
+/// Destination Connection ID, removes header protection, decrypts the payload,
+/// extracts `CRYPTO` frames, and parses any embedded TLS 1.3 `ClientHello` —
+/// exposing ``serverName``, ``clientHello``, and the QUIC ``ja4`` fingerprint
+/// (`q13d...`).
+public struct QUIC: Layer {
+    public static let layerType = LayerType.quic
+
+    public enum PacketType: String, Sendable, Hashable {
+        case versionNegotiation
+        case initial
+        case zeroRTT
+        case handshake
+        case retry
+    }
+
+    public let packetType: PacketType
+    /// The 32-bit QUIC version (`0x00000001` = v1, `0x6b3343cf` = v2, `0` = Version Negotiation).
+    public let version: UInt32
+    /// Destination Connection ID.
+    public let destinationConnectionID: Data
+    /// Source Connection ID.
+    public let sourceConnectionID: Data
+    /// Initial packet token, if present.
+    public let token: Data
+    /// Parsed TLS 1.3 ClientHello decrypted from an Initial packet's `CRYPTO` frames, if any.
+    public let clientHello: TLSClientHello?
+
+    fileprivate let bytes: Data
+    public var layerContents: Data { bytes }
+    public var layerPayload: Data { Data() }
+
+    /// The SNI hostname from the decrypted ClientHello, if present.
+    public var serverName: String? { clientHello?.serverName }
+
+    /// The QUIC JA4 fingerprint (`q13d...`), if a ClientHello was decrypted.
+    public var ja4: String? { clientHello?.ja4(transport: .quic) }
+}
+
+/// Decodes QUIC long-header packets and decrypts v1/v2 Initial packets to
+/// recover the embedded TLS 1.3 ClientHello.
+public struct QUICDecoder: LayerDecoder {
+    public static let version1: UInt32 = 0x0000_0001
+    public static let version2: UInt32 = 0x6B33_43CF
+
+    // RFC 9001 §5.2 (v1) and RFC 9369 §5 (v2) fixed initial salts.
+    private static let v1InitialSalt = Data([
+        0x38, 0x76, 0x2C, 0xF7, 0xF5, 0x59, 0x34, 0xB3, 0x4D, 0x17,
+        0x9A, 0xE6, 0xA4, 0xC8, 0x0C, 0xAD, 0xCC, 0xBB, 0x7F, 0x0A,
+    ])
+    private static let v2InitialSalt = Data([
+        0x0D, 0xED, 0xE3, 0xDE, 0xF7, 0x00, 0xA6, 0xDB, 0x81, 0x93,
+        0x81, 0xBE, 0x6E, 0x26, 0x9D, 0xCB, 0xF9, 0xBD, 0x2E, 0xD9,
+    ])
+
+    public init() {}
+
+    /// Heuristic check for UDP/443 routing: Long Header form bit (0x80) set and
+    /// a recognized QUIC version (v1, v2, or Version Negotiation with fixed bit
+    /// or version 0).
+    public static func looksLikeQUICLongHeader(_ data: Data) -> Bool {
+        guard data.count >= 7 else { return false }
+        let b = data.startIndex
+        let first = data[b]
+        guard (first & 0x80) != 0 else { return false }
+        let version =
+            UInt32(data[b + 1]) << 24 | UInt32(data[b + 2]) << 16
+            | UInt32(data[b + 3]) << 8 | UInt32(data[b + 4])
+        if version == 0 { return true }  // Version Negotiation
+        guard (first & 0x40) != 0 else { return false }  // Fixed bit must be 1 for v1/v2
+        return version == version1 || version == version2
+    }
+
+    public func decode(_ data: Data) throws -> DecodeResult {
+        var reader = ByteReader(data)
+        let firstByte = try reader.readUInt8()
+        guard (firstByte & 0x80) != 0 else {
+            throw DecodingError.malformed("not a QUIC long-header packet")
+        }
+        let version = try reader.readUInt32()
+        let dcidLen = Int(try reader.readUInt8())
+        guard dcidLen <= 20 else {
+            throw DecodingError.malformed("QUIC DCID length \(dcidLen) > 20")
+        }
+        let dcid = try reader.readBytes(dcidLen)
+        let scidLen = Int(try reader.readUInt8())
+        guard scidLen <= 20 else {
+            throw DecodingError.malformed("QUIC SCID length \(scidLen) > 20")
+        }
+        let scid = try reader.readBytes(scidLen)
+
+        let packetType: QUIC.PacketType
+        if version == 0 {
+            packetType = .versionNegotiation
+        } else {
+            let rawType = (firstByte >> 4) & 0x03
+            if version == Self.version2 {
+                switch rawType {
+                case 0: packetType = .retry
+                case 1: packetType = .initial
+                case 2: packetType = .zeroRTT
+                default: packetType = .handshake
+                }
+            } else {
+                switch rawType {
+                case 0: packetType = .initial
+                case 1: packetType = .zeroRTT
+                case 2: packetType = .handshake
+                default: packetType = .retry
+                }
+            }
+        }
+
+        var token = Data()
+        var clientHello: TLSClientHello?
+
+        if packetType == .initial, (version == Self.version1 || version == Self.version2) {
+            if let tokenLen = Self.readVarInt(&reader),
+                tokenLen <= UInt64(reader.remaining),
+                let tokenBytes = try? reader.readBytes(Int(tokenLen))
+            {
+                token = Data(tokenBytes)
+                if let payloadLen = Self.readVarInt(&reader) {
+                    let pnOffset = reader.bytesRead
+                    let packetEnd = pnOffset + Int(min(payloadLen, UInt64(reader.remaining)))
+                    if packetEnd <= data.count {
+                        clientHello = Self.decryptInitialClientHello(
+                            packet: data[data.startIndex..<(data.startIndex + packetEnd)],
+                            pnOffset: pnOffset,
+                            dcid: dcid,
+                            version: version)
+                    }
+                }
+            }
+        }
+
+        let layer = QUIC(
+            packetType: packetType,
+            version: version,
+            destinationConnectionID: Data(dcid),
+            sourceConnectionID: Data(scid),
+            token: token,
+            clientHello: clientHello,
+            bytes: data)
+        return DecodeResult(layer: layer, next: .done)
+    }
+
+    // MARK: - RFC 9000 §16 Variable-Length Integers
+
+    static func readVarInt(_ reader: inout ByteReader) -> UInt64? {
+        guard let first = try? reader.readUInt8() else { return nil }
+        let prefix = first >> 6
+        var value = UInt64(first & 0x3F)
+        let extraBytes = (1 << prefix) - 1
+        for _ in 0..<extraBytes {
+            guard let byte = try? reader.readUInt8() else { return nil }
+            value = (value << 8) | UInt64(byte)
+        }
+        return value
+    }
+
+    // MARK: - RFC 9001 / RFC 9369 Initial Decryption
+
+    private static func hkdfExpandLabel(
+        prk: HashedAuthenticationCode<SHA256>, label: String, length: Int
+    ) -> Data {
+        let fullLabel = Array(("tls13 " + label).utf8)
+        var info = Data()
+        info.append(UInt8((length >> 8) & 0xFF))
+        info.append(UInt8(length & 0xFF))
+        info.append(UInt8(fullLabel.count))
+        info.append(contentsOf: fullLabel)
+        info.append(0)  // empty context
+        let derived = HKDF<SHA256>.expand(
+            pseudoRandomKey: prk, info: info, outputByteCount: length)
+        return derived.withUnsafeBytes { Data($0) }
+    }
+
+    static func deriveInitialKeys(
+        dcid: Data, version: UInt32
+    ) -> (key: Data, iv: Data, hp: Data) {
+        let salt = (version == version2) ? v2InitialSalt : v1InitialSalt
+        let keyLabel = (version == version2) ? "quicv2 key" : "quic key"
+        let ivLabel = (version == version2) ? "quicv2 iv" : "quic iv"
+        let hpLabel = (version == version2) ? "quicv2 hp" : "quic hp"
+
+        let initialSecret = HKDF<SHA256>.extract(
+            inputKeyMaterial: SymmetricKey(data: dcid), salt: salt)
+        let clientInitialSecret = hkdfExpandLabel(
+            prk: initialSecret, label: "client in", length: 32)
+        // HKDF-Expand-Label uses clientInitialSecret directly as PRK.
+        let key = hkdfExpandLabelRawPRK(prk: clientInitialSecret, label: keyLabel, length: 16)
+        let iv = hkdfExpandLabelRawPRK(prk: clientInitialSecret, label: ivLabel, length: 12)
+        let hp = hkdfExpandLabelRawPRK(prk: clientInitialSecret, label: hpLabel, length: 16)
+        return (key, iv, hp)
+    }
+
+    /// RFC 5869 §2.3 HKDF-Expand (single block, output <= 32 bytes) directly
+    /// from a raw 32-byte PRK, avoiding CryptoKit's opaque PRK constructor gap.
+    private static func hkdfExpandLabelRawPRK(prk: Data, label: String, length: Int) -> Data {
+        let fullLabel = Array(("tls13 " + label).utf8)
+        var info = Data()
+        info.append(UInt8((length >> 8) & 0xFF))
+        info.append(UInt8(length & 0xFF))
+        info.append(UInt8(fullLabel.count))
+        info.append(contentsOf: fullLabel)
+        info.append(0)
+        info.append(1)  // T(1) counter byte
+        let mac = HMAC<SHA256>.authenticationCode(for: info, using: SymmetricKey(data: prk))
+        return Data(mac.prefix(length))
+    }
+
+    private static func decryptInitialClientHello(
+        packet: Data, pnOffset: Int, dcid: Data, version: UInt32
+    ) -> TLSClientHello? {
+        // Need at least 4 bytes for PN + 16 bytes for header-protection sample.
+        guard pnOffset + 20 <= packet.count else { return nil }
+        let (keyBytes, ivBytes, hpKey) = deriveInitialKeys(dcid: dcid, version: version)
+
+        let base = packet.startIndex
+        let sampleStart = base + pnOffset + 4
+        let sample = Array(packet[sampleStart..<(sampleStart + 16)])
+        let mask = AES128Block.encrypt(block: sample, key: Array(hpKey))
+
+        // Remove header protection (RFC 9001 §5.4.1).
+        let unmaskedFirst = packet[base] ^ (mask[0] & 0x0F)
+        let pnLength = Int(unmaskedFirst & 0x03) + 1
+        let ciphertextStart = pnOffset + pnLength
+        // AES-128-GCM tag is 16 bytes.
+        guard ciphertextStart + 16 <= packet.count else { return nil }
+
+        var header = Array(packet[base..<(base + ciphertextStart)])
+        header[0] = unmaskedFirst
+        var packetNumber: UInt64 = 0
+        for i in 0..<pnLength {
+            let unmasked = header[pnOffset + i] ^ mask[1 + i]
+            header[pnOffset + i] = unmasked
+            packetNumber = (packetNumber << 8) | UInt64(unmasked)
+        }
+
+        // Build 12-byte GCM nonce: IV XOR big-endian packet number (RFC 9001 §5.3).
+        var nonceBytes = Array(ivBytes)
+        for i in 0..<8 {
+            nonceBytes[11 - i] ^= UInt8((packetNumber >> (8 * i)) & 0xFF)
+        }
+
+        let payloadStart = base + ciphertextStart
+        let tagStart = packet.endIndex - 16
+        let ciphertext = packet[payloadStart..<tagStart]
+        let tag = packet[tagStart..<packet.endIndex]
+
+        guard let nonce = try? AES.GCM.Nonce(data: nonceBytes),
+            let sealedBox = try? AES.GCM.SealedBox(
+                nonce: nonce, ciphertext: ciphertext, tag: tag),
+            let plaintext = try? AES.GCM.open(
+                sealedBox, using: SymmetricKey(data: keyBytes), authenticating: Data(header))
+        else { return nil }
+
+        guard let cryptoStream = extractCryptoStream(from: plaintext) else { return nil }
+        return parseClientHelloFromCrypto(cryptoStream)
+    }
+
+    /// Walks decrypted QUIC frames and extracts contiguous CRYPTO frame bytes
+    /// starting at offset 0.
+    private static func extractCryptoStream(from plaintext: Data) -> Data? {
+        var reader = ByteReader(plaintext)
+        var chunks: [(offset: Int, data: Data)] = []
+
+        while !reader.isAtEnd {
+            guard let frameType = readVarInt(&reader) else { break }
+            switch frameType {
+            case 0x00, 0x01:  // PADDING, PING
+                continue
+            case 0x06:  // CRYPTO
+                guard let offset = readVarInt(&reader),
+                    let length = readVarInt(&reader),
+                    offset <= 65_536, length <= UInt64(reader.remaining),
+                    let bytes = try? reader.readBytes(Int(length))
+                else { break }
+                chunks.append((Int(offset), Data(bytes)))
+            default:
+                // Stop scanning on other frames (ACK, CONNECTION_CLOSE, etc.)
+                // because their lengths vary; we already keep any CRYPTO seen.
+                break
+            }
+        }
+        guard !chunks.isEmpty else { return nil }
+        chunks.sort { $0.offset < $1.offset }
+        var stream = Data()
+        for chunk in chunks {
+            if chunk.offset == stream.count {
+                stream.append(chunk.data)
+            } else if chunk.offset < stream.count {
+                let overlap = stream.count - chunk.offset
+                if overlap < chunk.data.count {
+                    stream.append(chunk.data.dropFirst(overlap))
+                }
+            } else {
+                break  // gap in CRYPTO stream
+            }
+        }
+        return stream.isEmpty ? nil : stream
+    }
+
+    private static func parseClientHelloFromCrypto(_ crypto: Data) -> TLSClientHello? {
+        var reader = ByteReader(crypto)
+        guard let msgType = try? reader.readUInt8(), msgType == 1,  // ClientHello
+            let length = try? reader.readUInt24(),
+            let body = try? reader.readBytes(Int(length))
+        else { return nil }
+        return TLSDecoder.parseClientHello(body)
+    }
+}
+
+// MARK: - Minimal AES-128 single-block encryption (FIPS 197) for QUIC header protection
+
+/// Single-block AES-128 encryption used exclusively to compute the 16-byte
+/// QUIC header-protection mask (`AES-ECB(hp_key, sample)`), since Apple
+/// CryptoKit / swift-crypto do not expose raw AES-ECB.
+enum AES128Block {
+    private static let sbox: [UInt8] = [
+        0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
+        0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
+        0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
+        0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
+        0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
+        0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
+        0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
+        0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
+        0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
+        0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
+        0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+        0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
+        0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
+        0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
+        0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
+        0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+    ]
+
+    private static let rcon: [UInt8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36]
+
+    private static func xtime(_ x: UInt8) -> UInt8 {
+        let shifted = x << 1
+        return (x & 0x80) != 0 ? (shifted ^ 0x1B) : shifted
+    }
+
+    static func encrypt(block: [UInt8], key: [UInt8]) -> [UInt8] {
+        // Key expansion: 11 round keys × 16 bytes = 176 bytes.
+        var rk = [UInt8](repeating: 0, count: 176)
+        for i in 0..<16 { rk[i] = key[i] }
+        for round in 1...10 {
+            let prev = (round - 1) * 16
+            let cur = round * 16
+            rk[cur] = rk[prev] ^ sbox[Int(rk[prev + 13])] ^ rcon[round - 1]
+            rk[cur + 1] = rk[prev + 1] ^ sbox[Int(rk[prev + 14])]
+            rk[cur + 2] = rk[prev + 2] ^ sbox[Int(rk[prev + 15])]
+            rk[cur + 3] = rk[prev + 3] ^ sbox[Int(rk[prev + 12])]
+            for j in 4..<16 {
+                rk[cur + j] = rk[prev + j] ^ rk[cur + j - 4]
+            }
+        }
+
+        var s = block
+        // Initial AddRoundKey.
+        for i in 0..<16 { s[i] ^= rk[i] }
+
+        for round in 1...10 {
+            // SubBytes.
+            for i in 0..<16 { s[i] = sbox[Int(s[i])] }
+            // ShiftRows (column-major state).
+            let t1 = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t1
+            let t2 = s[2]; let t6 = s[6]; s[2] = s[10]; s[6] = s[14]; s[10] = t2; s[14] = t6
+            let t15 = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t15
+
+            if round < 10 {
+                // MixColumns.
+                for c in 0..<4 {
+                    let i = c * 4
+                    let a0 = s[i], a1 = s[i + 1], a2 = s[i + 2], a3 = s[i + 3]
+                    let u = a0 ^ a1 ^ a2 ^ a3
+                    s[i] = a0 ^ u ^ xtime(a0 ^ a1)
+                    s[i + 1] = a1 ^ u ^ xtime(a1 ^ a2)
+                    s[i + 2] = a2 ^ u ^ xtime(a2 ^ a3)
+                    s[i + 3] = a3 ^ u ^ xtime(a3 ^ a0)
+                }
+            }
+            let base = round * 16
+            for i in 0..<16 { s[i] ^= rk[base + i] }
+        }
+        return s
+    }
+}
