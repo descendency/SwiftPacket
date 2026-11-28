@@ -31,6 +31,137 @@ public struct NDPOption: Sendable, Hashable {
         guard type == 3 else { return nil }
         return NDPPrefixInformation(value)
     }
+
+    /// The redirected packet bytes, for a Redirected Header option (type 4, RFC 4861 §4.6.3).
+    public var redirectedHeader: Data? {
+        guard type == 4, value.count > 6 else { return nil }
+        // First 6 bytes of option value are reserved (bytes 2..7 of option).
+        return Data(value.dropFirst(6))
+    }
+
+    /// The decoded Route Information option (type 24, RFC 4191 §2.3).
+    public var routeInformation: NDPRouteInformation? {
+        guard type == 24 else { return nil }
+        return NDPRouteInformation(value)
+    }
+
+    /// The decoded Recursive DNS Server option (type 25, RFC 8106 §5.1).
+    public var rdnss: NDPRDNSS? {
+        guard type == 25 else { return nil }
+        return NDPRDNSS(value)
+    }
+
+    /// The decoded DNS Search List option (type 31, RFC 8106 §5.2).
+    public var dnssl: NDPDNSSL? {
+        guard type == 31 else { return nil }
+        return NDPDNSSL(value)
+    }
+}
+
+/// An NDP Route Information Option (type 24, RFC 4191 §2.3).
+public struct NDPRouteInformation: Sendable, Hashable {
+    public let prefixLength: UInt8
+    /// Route preference: `+1` (high), `0` (medium), `-1` (low).
+    public let preference: Int8
+    public let routeLifetime: UInt32
+    /// Zero-padded 128-bit route prefix.
+    public let prefix: IPv6Address
+
+    init?(_ value: Data) {
+        var reader = ByteReader(value)
+        guard let prefixLength = try? reader.readUInt8(),
+            prefixLength <= 128,
+            let flags = try? reader.readUInt8(),
+            let lifetime = try? reader.readUInt32()
+        else { return nil }
+        let prfBits = (flags >> 3) & 0x03
+        let pref: Int8
+        switch prfBits {
+        case 0b01: pref = 1   // High
+        case 0b00: pref = 0   // Medium
+        case 0b11: pref = -1  // Low
+        default: pref = 0     // Reserved (0b10)
+        }
+        // Prefix bytes occupy 0, 8, or 16 bytes depending on option length.
+        let rawPrefix = reader.readRemaining()
+        var padded = [UInt8](repeating: 0, count: 16)
+        for (i, byte) in rawPrefix.prefix(16).enumerated() {
+            padded[i] = byte
+        }
+        guard let addr = IPv6Address(padded) else { return nil }
+        self.prefixLength = prefixLength
+        self.preference = pref
+        self.routeLifetime = lifetime
+        self.prefix = addr
+    }
+}
+
+/// An NDP Recursive DNS Server (RDNSS) Option (type 25, RFC 8106 §5.1).
+public struct NDPRDNSS: Sendable, Hashable {
+    public let lifetime: UInt32
+    public let servers: [IPv6Address]
+
+    init?(_ value: Data) {
+        // value layout: reserved(2) + lifetime(4) + 1..N IPv6 addresses (16 bytes each)
+        var reader = ByteReader(value)
+        guard (try? reader.skip(2)) != nil,
+            let lifetime = try? reader.readUInt32(),
+            reader.remaining >= 16
+        else { return nil }
+        var servers: [IPv6Address] = []
+        while reader.remaining >= 16 {
+            guard let addr = try? reader.readIPv6Address() else { break }
+            servers.append(addr)
+        }
+        guard !servers.isEmpty else { return nil }
+        self.lifetime = lifetime
+        self.servers = servers
+    }
+}
+
+/// An NDP DNS Search List (DNSSL) Option (type 31, RFC 8106 §5.2).
+public struct NDPDNSSL: Sendable, Hashable {
+    public let lifetime: UInt32
+    /// Decoded domain search suffixes (e.g. `["example.com", "corp.local"]`).
+    public let domains: [String]
+
+    init?(_ value: Data) {
+        // value layout: reserved(2) + lifetime(4) + RFC 1035 label-encoded domains + 0-padding
+        var reader = ByteReader(value)
+        guard (try? reader.skip(2)) != nil,
+            let lifetime = try? reader.readUInt32()
+        else { return nil }
+        var domains: [String] = []
+        while !reader.isAtEnd {
+            var labels: [String] = []
+            var sawEnd = false
+            while !reader.isAtEnd {
+                guard let len = try? reader.readUInt8() else { break }
+                if len == 0 {
+                    sawEnd = true
+                    break
+                }
+                // Compression pointers (top 2 bits set) are forbidden in DNSSL.
+                guard (len & 0xC0) == 0,
+                    let labelBytes = try? reader.readBytes(Int(len))
+                else {
+                    sawEnd = false
+                    break
+                }
+                labels.append(String(decoding: labelBytes, as: UTF8.self))
+            }
+            if !labels.isEmpty && sawEnd {
+                domains.append(labels.joined(separator: "."))
+            } else if labels.isEmpty && sawEnd {
+                // Zero-byte padding at end of option.
+                continue
+            } else {
+                break
+            }
+        }
+        self.lifetime = lifetime
+        self.domains = domains
+    }
 }
 
 /// The prefix-information option of a Router Advertisement (RFC 4861 §4.6.2).
@@ -79,6 +210,36 @@ public struct NDPRouterAdvertisement: Sendable {
     /// The router's link-layer (MAC) address, if advertised.
     public var sourceLinkLayerAddress: MACAddress? {
         options.first { $0.type == 1 }?.linkLayerAddress
+    }
+    /// Route Information options (type 24, RFC 4191).
+    public var routes: [NDPRouteInformation] {
+        options.compactMap(\.routeInformation)
+    }
+    /// Recursive DNS Server options (type 25, RFC 8106).
+    public var rdnss: [NDPRDNSS] {
+        options.compactMap(\.rdnss)
+    }
+    /// DNS Search List options (type 31, RFC 8106).
+    public var dnssl: [NDPDNSSL] {
+        options.compactMap(\.dnssl)
+    }
+}
+
+/// An NDP Redirect message (ICMPv6 type 137, RFC 4861 §4.5).
+public struct NDPRedirect: Sendable {
+    /// Better first-hop target address on the link.
+    public let targetAddress: IPv6Address
+    /// Original destination address being redirected.
+    public let destinationAddress: IPv6Address
+    public let options: [NDPOption]
+
+    /// Target link-layer address (option type 2), if present.
+    public var targetLinkLayerAddress: MACAddress? {
+        options.first { $0.type == 2 }?.linkLayerAddress
+    }
+    /// Redirected original packet bytes (option type 4), if present.
+    public var redirectedHeader: Data? {
+        options.compactMap(\.redirectedHeader).first
     }
 }
 
@@ -151,6 +312,20 @@ extension ICMPv6 {
     /// The decoded Neighbor Advertisement, if this is one (type 136).
     public var neighborAdvertisement: NDPNeighborMessage? {
         neighborMessage(advertisement: true, type: 136)
+    }
+
+    /// The decoded NDP Redirect message, if this is one (type 137, RFC 4861 §4.5).
+    public var redirect: NDPRedirect? {
+        guard type == 137 else { return nil }
+        var reader = ByteReader(payload)
+        guard (try? reader.skip(4)) != nil,  // reserved
+            let target = try? reader.readIPv6Address(),
+            let destination = try? reader.readIPv6Address()
+        else { return nil }
+        return NDPRedirect(
+            targetAddress: target,
+            destinationAddress: destination,
+            options: ndpOptions)
     }
 
     private func neighborMessage(advertisement: Bool, type expected: UInt8) -> NDPNeighborMessage? {

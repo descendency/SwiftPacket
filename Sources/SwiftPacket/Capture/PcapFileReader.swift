@@ -18,7 +18,7 @@ public final class PcapFileReader: PacketSource, Sendable {
         guard let handle = opened else {
             throw PcapError(message: message.isEmpty ? "pcap_open_offline failed" : message)
         }
-        self.engine = PcapEngine(handle: handle)
+        self.engine = PcapEngine(handle: handle, isLive: false)
     }
 
     /// Opens the `.pcap` file at `url` (must be a file URL).
@@ -28,6 +28,21 @@ public final class PcapFileReader: PacketSource, Sendable {
 
     public func packets() -> PacketSequence {
         engine.makeSequence()
+    }
+
+    /// A single-pass async sequence yielding batches of up to `maxCount`
+    /// packets per `pcap_dispatch` call.
+    public func packetBatches(maxCount: Int = 64) -> PacketBatchSequence {
+        engine.makeBatchSequence(maxCount: maxCount)
+    }
+
+    /// Reads the next packet from the file and lends a zero-copy
+    /// ``BorrowedPacketView`` directly over libpcap's buffer for the duration
+    /// of `body`. Returns `nil` at EOF or cancellation.
+    public func withNextBorrowedPacket<R: Sendable>(
+        _ body: @Sendable @escaping (borrowing BorrowedPacketView) throws -> R
+    ) async throws -> R? {
+        try await engine.withNextBorrowedPacket(body)
     }
 
     /// Installs a BPF filter so only matching packets are read from the file.

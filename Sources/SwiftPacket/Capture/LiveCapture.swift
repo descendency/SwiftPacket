@@ -25,11 +25,27 @@ public final class LiveCapture: PacketSource, Sendable {
     /// - Throws: ``PcapError`` if the interface cannot be opened or activated.
     public init(interface: String, config: CaptureConfig = .default) throws {
         let handle = try Self.open(interface: interface, config: config)
-        self.engine = PcapEngine(handle: handle)
+        self.engine = PcapEngine(handle: handle, isLive: true)
     }
 
     public func packets() -> PacketSequence {
         engine.makeSequence()
+    }
+
+    /// A single-pass async sequence yielding batches of up to `maxCount`
+    /// packets per `pcap_dispatch` call, amortizing scheduling and continuation
+    /// overhead on high-rate interfaces.
+    public func packetBatches(maxCount: Int = 64) -> PacketBatchSequence {
+        engine.makeBatchSequence(maxCount: maxCount)
+    }
+
+    /// Reads the next packet and lends a zero-copy ``BorrowedPacketView``
+    /// directly over libpcap's receive buffer for the duration of `body`.
+    /// Returns `nil` when stopped or cancelled.
+    public func withNextBorrowedPacket<R: Sendable>(
+        _ body: @Sendable @escaping (borrowing BorrowedPacketView) throws -> R
+    ) async throws -> R? {
+        try await engine.withNextBorrowedPacket(body)
     }
 
     /// Installs a BPF filter (for example `"tcp port 443"`) in the kernel, so

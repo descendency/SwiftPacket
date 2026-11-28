@@ -30,6 +30,9 @@ extension LinkType {
     public static let ieee80211Radio = LinkType(rawValue: Int32(DLT_IEEE802_11_RADIO))
     /// Linux "cooked" capture (`DLT_LINUX_SLL`), written by `tcpdump -i any`.
     public static let linuxSLL = LinkType(rawValue: Int32(DLT_LINUX_SLL))
+    /// Linux "cooked" capture v2 (`DLT_LINUX_SLL2`, value 276), written by
+    /// modern `tcpdump -i any` with 32-bit interface indices.
+    public static let linuxSLL2 = LinkType(rawValue: 276)
     /// BSD/macOS packet-filter logging (`DLT_PFLOG`), from `pflog0`.
     public static let pflog = LinkType(rawValue: Int32(DLT_PFLOG))
 }

@@ -6,14 +6,54 @@ import Foundation
     import Crypto
 #endif
 
+/// One decrypted QUIC `CRYPTO` frame (type `0x06`) carrying a slice of the
+/// TLS 1.3 handshake byte stream at `offset`.
+///
+/// Exposed independently of complete ClientHello parsing so downstream
+/// reassemblers (such as SwiftFlow) can reassemble multi-datagram ClientHellos
+/// (e.g. hybrid post-quantum `X25519MLKEM768` key shares) without duplicating
+/// HKDF, AES-GCM, or header-protection logic.
+public struct QUICCryptoFragment: Sendable, Hashable {
+    public let offset: Int
+    public let data: Data
+
+    public init(offset: Int, data: Data) {
+        self.offset = offset
+        self.data = data
+    }
+}
+
+/// The result of decrypting a QUIC v1/v2 Client or Server Initial packet.
+///
+/// Note on negotiated ALPN in QUIC: per RFC 9001 §4.1.3, the server sends its
+/// `TLSServerHello` (negotiated cipher suite, version, `key_share`) in the
+/// Server Initial packet, whereas TLS `EncryptedExtensions` (which carries
+/// negotiated ALPN) is sent in a **Handshake** packet encrypted under the
+/// ECDHE-derived `SERVER_HANDSHAKE_TRAFFIC_SECRET` (decryptable offline via
+/// ``SSLKeyLog`` / ``TLS13TrafficKeys``).
+public struct QUICDecryptedInitial: Sendable {
+    public let packetNumber: UInt64
+    public let plaintext: Data
+    public let cryptoFragments: [QUICCryptoFragment]
+    public let clientHello: TLSClientHello?
+    public let serverHello: TLSServerHello?
+
+    /// QUIC JA4 fingerprint (`q13d...`), when a ClientHello was recovered.
+    public var ja4: String? { clientHello?.ja4(transport: .quic) }
+
+    /// QUIC JA4S fingerprint (`q13...`), when a ServerHello was recovered.
+    public var ja4s: String? { serverHello?.ja4s(transport: .quic) }
+}
+
 /// A QUIC long-header packet (RFC 9000 / RFC 9001 / RFC 9369).
 ///
 /// For QUIC v1 (`0x00000001`) and v2 (`0x6b3343cf`) Initial packets, the
 /// decoder automatically derives the RFC 9001 / RFC 9369 initial keys from the
 /// Destination Connection ID, removes header protection, decrypts the payload,
-/// extracts `CRYPTO` frames, and parses any embedded TLS 1.3 `ClientHello` —
-/// exposing ``serverName``, ``clientHello``, and the QUIC ``ja4`` fingerprint
-/// (`q13d...`).
+/// exposes all decrypted ``cryptoFragments`` (even if a ClientHello spans
+/// multiple datagrams), and parses any complete embedded TLS 1.3 `ClientHello` —
+/// exposing ``serverName``, ``clientHello``, ``quicTransportParameters``, ``cyu``,
+/// and the QUIC ``ja4`` fingerprint (`q13d...`).
 public struct QUIC: Layer {
     public static let layerType = LayerType.quic
 
@@ -34,6 +74,9 @@ public struct QUIC: Layer {
     public let sourceConnectionID: Data
     /// Initial packet token, if present.
     public let token: Data
+    /// Decrypted `CRYPTO` frame fragments from an Initial packet, preserved
+    /// even when ``clientHello`` is `nil` (e.g. split across UDP datagrams).
+    public let cryptoFragments: [QUICCryptoFragment]
     /// Parsed TLS 1.3 ClientHello decrypted from an Initial packet's `CRYPTO` frames, if any.
     public let clientHello: TLSClientHello?
 
@@ -46,6 +89,37 @@ public struct QUIC: Layer {
 
     /// The QUIC JA4 fingerprint (`q13d...`), if a ClientHello was decrypted.
     public var ja4: String? { clientHello?.ja4(transport: .quic) }
+
+    /// Decoded QUIC transport parameters (TLS extension `0x0039`), if present.
+    public var quicTransportParameters: QUICTransportParameters? {
+        clientHello?.quicTransportParameters
+    }
+
+    /// CYU fingerprint hash derived from QUIC version + ordered transport parameter IDs.
+    public var cyu: String? {
+        clientHello?.quicTransportParameters?.cyu(version: version)
+    }
+
+    /// Human-readable QUIC version name (`"QUIC v1"`, `"QUIC v2"`,
+    /// `"Version Negotiation"`, or lowercase hex).
+    public var versionName: String {
+        switch version {
+        case QUICDecoder.version1: return "QUIC v1"
+        case QUICDecoder.version2: return "QUIC v2"
+        case 0: return "Version Negotiation"
+        default: return String(format: "0x%08x", version)
+        }
+    }
+
+    /// Lowercase hex encoding of ``destinationConnectionID``.
+    public var destinationConnectionIDHex: String {
+        destinationConnectionID.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Lowercase hex encoding of ``sourceConnectionID``.
+    public var sourceConnectionIDHex: String {
+        sourceConnectionID.map { String(format: "%02x", $0) }.joined()
+    }
 }
 
 /// Decodes QUIC long-header packets and decrypts v1/v2 Initial packets to
@@ -123,6 +197,7 @@ public struct QUICDecoder: LayerDecoder {
         }
 
         var token = Data()
+        var cryptoFragments: [QUICCryptoFragment] = []
         var clientHello: TLSClientHello?
 
         if packetType == .initial, (version == Self.version1 || version == Self.version2) {
@@ -134,12 +209,16 @@ public struct QUICDecoder: LayerDecoder {
                 if let payloadLen = Self.readVarInt(&reader) {
                     let pnOffset = reader.bytesRead
                     let packetEnd = pnOffset + Int(min(payloadLen, UInt64(reader.remaining)))
-                    if packetEnd <= data.count {
-                        clientHello = Self.decryptInitialClientHello(
+                    if packetEnd <= data.count,
+                        let decrypted = Self.decryptInitial(
                             packet: data[data.startIndex..<(data.startIndex + packetEnd)],
                             pnOffset: pnOffset,
-                            dcid: dcid,
-                            version: version)
+                            dcid: Data(dcid),
+                            version: version,
+                            isClient: true)
+                    {
+                        cryptoFragments = decrypted.cryptoFragments
+                        clientHello = decrypted.clientHello
                     }
                 }
             }
@@ -151,6 +230,7 @@ public struct QUICDecoder: LayerDecoder {
             destinationConnectionID: Data(dcid),
             sourceConnectionID: Data(scid),
             token: token,
+            cryptoFragments: cryptoFragments,
             clientHello: clientHello,
             bytes: data)
         return DecodeResult(layer: layer, next: .done)
@@ -187,23 +267,73 @@ public struct QUICDecoder: LayerDecoder {
         return derived.withUnsafeBytes { Data($0) }
     }
 
-    static func deriveInitialKeys(
-        dcid: Data, version: UInt32
+    /// Derives RFC 9001 / RFC 9369 Initial packet keys (`key`, `iv`, `hp`) from
+    /// the client's original Destination Connection ID.
+    ///
+    /// - Parameters:
+    ///   - dcid: Client's original Destination Connection ID.
+    ///   - version: QUIC version (`version1` or `version2`).
+    ///   - isClient: `true` for `"client in"` keys; `false` for `"server in"` keys.
+    public static func deriveInitialKeys(
+        dcid: Data, version: UInt32, isClient: Bool = true
     ) -> (key: Data, iv: Data, hp: Data) {
         let salt = (version == version2) ? v2InitialSalt : v1InitialSalt
         let keyLabel = (version == version2) ? "quicv2 key" : "quic key"
         let ivLabel = (version == version2) ? "quicv2 iv" : "quic iv"
         let hpLabel = (version == version2) ? "quicv2 hp" : "quic hp"
+        let directionLabel = isClient ? "client in" : "server in"
 
         let initialSecret = HKDF<SHA256>.extract(
             inputKeyMaterial: SymmetricKey(data: dcid), salt: salt)
-        let clientInitialSecret = hkdfExpandLabel(
-            prk: initialSecret, label: "client in", length: 32)
-        // HKDF-Expand-Label uses clientInitialSecret directly as PRK.
-        let key = hkdfExpandLabelRawPRK(prk: clientInitialSecret, label: keyLabel, length: 16)
-        let iv = hkdfExpandLabelRawPRK(prk: clientInitialSecret, label: ivLabel, length: 12)
-        let hp = hkdfExpandLabelRawPRK(prk: clientInitialSecret, label: hpLabel, length: 16)
+        let directionSecret = hkdfExpandLabel(
+            prk: initialSecret, label: directionLabel, length: 32)
+        let key = hkdfExpandLabelRawPRK(prk: directionSecret, label: keyLabel, length: 16)
+        let iv = hkdfExpandLabelRawPRK(prk: directionSecret, label: ivLabel, length: 12)
+        let hp = hkdfExpandLabelRawPRK(prk: directionSecret, label: hpLabel, length: 16)
         return (key, iv, hp)
+    }
+
+    /// Decrypts a QUIC v1/v2 Server Initial packet using the client's original
+    /// Destination Connection ID (`clientDCID`), recovering decrypted `CRYPTO`
+    /// fragments, `TLSServerHello`, and QUIC JA4S (`q13...`).
+    ///
+    /// Supports coalesced UDP datagrams: only the leading Initial packet is
+    /// decrypted using its declared `Length` field.
+    public static func decryptServerInitial(
+        packet: Data,
+        clientDCID: Data,
+        version expectedVersion: UInt32? = nil
+    ) -> QUICDecryptedInitial? {
+        var reader = ByteReader(packet)
+        guard let firstByte = try? reader.readUInt8(), (firstByte & 0xC0) == 0xC0,
+            let version = try? reader.readUInt32(),
+            version == version1 || version == version2
+        else { return nil }
+        if let expectedVersion, version != expectedVersion { return nil }
+
+        let rawType = (firstByte >> 4) & 0x03
+        let isInitial = (version == version2) ? (rawType == 1) : (rawType == 0)
+        guard isInitial else { return nil }
+
+        guard let dcidLen = try? reader.readUInt8(), dcidLen <= 20,
+            (try? reader.skip(Int(dcidLen))) != nil,
+            let scidLen = try? reader.readUInt8(), scidLen <= 20,
+            (try? reader.skip(Int(scidLen))) != nil,
+            let tokenLen = readVarInt(&reader), tokenLen <= UInt64(reader.remaining),
+            (try? reader.skip(Int(tokenLen))) != nil,
+            let payloadLen = readVarInt(&reader)
+        else { return nil }
+
+        let pnOffset = reader.bytesRead
+        let packetEnd = pnOffset + Int(min(payloadLen, UInt64(reader.remaining)))
+        guard packetEnd <= packet.count else { return nil }
+
+        return decryptInitial(
+            packet: packet[packet.startIndex..<(packet.startIndex + packetEnd)],
+            pnOffset: pnOffset,
+            dcid: clientDCID,
+            version: version,
+            isClient: false)
     }
 
     /// RFC 5869 §2.3 HKDF-Expand (single block, output <= 32 bytes) directly
@@ -221,12 +351,13 @@ public struct QUICDecoder: LayerDecoder {
         return Data(mac.prefix(length))
     }
 
-    private static func decryptInitialClientHello(
-        packet: Data, pnOffset: Int, dcid: Data, version: UInt32
-    ) -> TLSClientHello? {
+    private static func decryptInitial(
+        packet: Data, pnOffset: Int, dcid: Data, version: UInt32, isClient: Bool
+    ) -> QUICDecryptedInitial? {
         // Need at least 4 bytes for PN + 16 bytes for header-protection sample.
         guard pnOffset + 20 <= packet.count else { return nil }
-        let (keyBytes, ivBytes, hpKey) = deriveInitialKeys(dcid: dcid, version: version)
+        let (keyBytes, ivBytes, hpKey) = deriveInitialKeys(
+            dcid: dcid, version: version, isClient: isClient)
 
         let base = packet.startIndex
         let sampleStart = base + pnOffset + 4
@@ -267,38 +398,85 @@ public struct QUICDecoder: LayerDecoder {
                 sealedBox, using: SymmetricKey(data: keyBytes), authenticating: Data(header))
         else { return nil }
 
-        guard let cryptoStream = extractCryptoStream(from: plaintext) else { return nil }
-        return parseClientHelloFromCrypto(cryptoStream)
+        let fragments = extractCryptoFragments(from: plaintext)
+        let stream = assembleContiguousCrypto(from: fragments)
+        let clientHello = isClient ? stream.flatMap(parseClientHelloFromCrypto) : nil
+        let serverHello = !isClient ? stream.flatMap(parseServerHelloFromCrypto) : nil
+
+        return QUICDecryptedInitial(
+            packetNumber: packetNumber,
+            plaintext: plaintext,
+            cryptoFragments: fragments,
+            clientHello: clientHello,
+            serverHello: serverHello)
     }
 
-    /// Walks decrypted QUIC frames and extracts contiguous CRYPTO frame bytes
-    /// starting at offset 0.
-    private static func extractCryptoStream(from plaintext: Data) -> Data? {
+    /// Walks decrypted QUIC Initial frames and extracts all `CRYPTO` (`0x06`)
+    /// frame fragments, accurately skipping `PADDING` (`0x00`), `PING` (`0x01`),
+    /// `ACK` / `ACK_ECN` (`0x02`/`0x03`), and `CONNECTION_CLOSE` (`0x1c`/`0x1d`)
+    /// frames, and halting cleanly on any unknown frame type.
+    static func extractCryptoFragments(from plaintext: Data) -> [QUICCryptoFragment] {
         var reader = ByteReader(plaintext)
-        var chunks: [(offset: Int, data: Data)] = []
+        var fragments: [QUICCryptoFragment] = []
 
-        while !reader.isAtEnd {
-            guard let frameType = readVarInt(&reader) else { break }
+        frameLoop: while !reader.isAtEnd {
+            guard let frameType = readVarInt(&reader) else { break frameLoop }
             switch frameType {
             case 0x00, 0x01:  // PADDING, PING
                 continue
-            case 0x06:  // CRYPTO
+            case 0x02, 0x03:  // ACK / ACK_ECN (RFC 9000 §19.3)
+                guard readVarInt(&reader) != nil,  // Largest Acknowledged
+                    readVarInt(&reader) != nil,  // ACK Delay
+                    let ackRangeCount = readVarInt(&reader),
+                    ackRangeCount <= 4096,
+                    readVarInt(&reader) != nil  // First ACK Range
+                else { break frameLoop }
+                for _ in 0..<ackRangeCount {
+                    guard readVarInt(&reader) != nil,  // Gap
+                        readVarInt(&reader) != nil  // ACK Range Length
+                    else { break frameLoop }
+                }
+                if frameType == 0x03 {
+                    // ECN Counts: ECT(0), ECT(1), ECN-CE
+                    guard readVarInt(&reader) != nil,
+                        readVarInt(&reader) != nil,
+                        readVarInt(&reader) != nil
+                    else { break frameLoop }
+                }
+            case 0x06:  // CRYPTO (RFC 9000 §19.6)
                 guard let offset = readVarInt(&reader),
                     let length = readVarInt(&reader),
                     offset <= 65_536, length <= UInt64(reader.remaining),
                     let bytes = try? reader.readBytes(Int(length))
-                else { break }
-                chunks.append((Int(offset), Data(bytes)))
+                else { break frameLoop }
+                fragments.append(QUICCryptoFragment(offset: Int(offset), data: Data(bytes)))
+            case 0x1C:  // CONNECTION_CLOSE (transport, RFC 9000 §19.19)
+                guard readVarInt(&reader) != nil,  // Error Code
+                    readVarInt(&reader) != nil,  // Frame Type
+                    let reasonLen = readVarInt(&reader),
+                    reasonLen <= UInt64(reader.remaining),
+                    (try? reader.skip(Int(reasonLen))) != nil
+                else { break frameLoop }
+            case 0x1D:  // CONNECTION_CLOSE (application, RFC 9000 §19.19)
+                guard readVarInt(&reader) != nil,  // Error Code
+                    let reasonLen = readVarInt(&reader),
+                    reasonLen <= UInt64(reader.remaining),
+                    (try? reader.skip(Int(reasonLen))) != nil
+                else { break frameLoop }
             default:
-                // Stop scanning on other frames (ACK, CONNECTION_CLOSE, etc.)
-                // because their lengths vary; we already keep any CRYPTO seen.
-                break
+                // Unknown or unsupported frame type: cannot determine length,
+                // so stop scanning the entire frame loop immediately.
+                break frameLoop
             }
         }
-        guard !chunks.isEmpty else { return nil }
-        chunks.sort { $0.offset < $1.offset }
+        return fragments
+    }
+
+    private static func assembleContiguousCrypto(from fragments: [QUICCryptoFragment]) -> Data? {
+        guard !fragments.isEmpty else { return nil }
+        let sorted = fragments.sorted { $0.offset < $1.offset }
         var stream = Data()
-        for chunk in chunks {
+        for chunk in sorted {
             if chunk.offset == stream.count {
                 stream.append(chunk.data)
             } else if chunk.offset < stream.count {
@@ -319,7 +497,27 @@ public struct QUICDecoder: LayerDecoder {
             let length = try? reader.readUInt24(),
             let body = try? reader.readBytes(Int(length))
         else { return nil }
-        return TLSDecoder.parseClientHello(body)
+        return TLSClientHello.parse(body)
+    }
+
+    private static func parseServerHelloFromCrypto(_ crypto: Data) -> TLSServerHello? {
+        var reader = ByteReader(crypto)
+        var serverHello: TLSServerHello?
+        while reader.remaining >= 4 {
+            guard let msgType = try? reader.readUInt8(),
+                let length = try? reader.readUInt24(),
+                length <= reader.remaining,
+                let body = try? reader.readBytes(Int(length))
+            else { break }
+            if msgType == 2 {
+                if serverHello == nil || serverHello?.isHelloRetryRequest == true {
+                    if let parsed = TLSServerHello.parse(body) {
+                        serverHello = parsed
+                    }
+                }
+            }
+        }
+        return serverHello
     }
 }
 

@@ -51,9 +51,13 @@ public struct IPProtocol: RawRepresentable, Hashable, Sendable {
     public static let icmp = IPProtocol(rawValue: 1)
     public static let igmp = IPProtocol(rawValue: 2)
     public static let ipv4 = IPProtocol(rawValue: 4)
+    /// IPv4-in-IP encapsulation (IANA protocol 4, RFC 2003).
+    public static let ipv4Encap = IPProtocol(rawValue: 4)
     public static let tcp = IPProtocol(rawValue: 6)
     public static let udp = IPProtocol(rawValue: 17)
     public static let ipv6 = IPProtocol(rawValue: 41)
+    /// IPv6-in-IP encapsulation / 6in4 (IANA protocol 41, RFC 4213).
+    public static let ipv6Encap = IPProtocol(rawValue: 41)
     public static let routing = IPProtocol(rawValue: 43)
     public static let fragment = IPProtocol(rawValue: 44)
     public static let gre = IPProtocol(rawValue: 47)
@@ -222,4 +226,6 @@ extension LayerType {
     public static let geneve = LayerType(id: 55, name: "Geneve", category: .network)
     public static let l2tp = LayerType(id: 56, name: "L2TP", category: .network)
     public static let rudp = LayerType(id: 57, name: "RUDP", category: .transport)
+    public static let dtls = LayerType(id: 58, name: "DTLS", category: .application)
+    public static let linuxSLL2 = LayerType(id: 59, name: "LinuxSLL2", category: .link)
 }

@@ -127,6 +127,25 @@ public struct DHCPv4: Layer {
         var reader = ByteReader(value)
         return try? reader.readUInt32()
     }
+    /// Ordered DHCPv4 option codes present in this packet (useful for OS fingerprinting).
+    public var optionSequence: [UInt8] {
+        options.map(\.code)
+    }
+    /// The DHCPv4 Parameter Request List (option 55) option codes in wire order.
+    public var parameterRequestList: [UInt8] {
+        guard let raw = option(55) else { return [] }
+        return Array(raw)
+    }
+    /// The Vendor Class Identifier (option 60) as UTF-8, if present.
+    public var vendorClassIdentifier: String? {
+        option(60).map { String(decoding: $0, as: UTF8.self) }
+    }
+    /// Fingerbank-format DHCPv4 fingerprint: comma-separated decimal option 55
+    /// Parameter Request List (e.g. `"1,3,6,15,28,51,58,59"`), or `""` when
+    /// option 55 is absent.
+    public var fingerprint: String {
+        parameterRequestList.map(String.init).joined(separator: ",")
+    }
 }
 
 /// Decodes a DHCPv4/BOOTP message.
@@ -243,6 +262,41 @@ public struct DHCPv6: Layer {
         case 13: return "RELAY-REPL"
         default: return "type-\(messageType)"
         }
+    }
+
+    /// Ordered DHCPv6 option codes present in this packet.
+    public var optionSequence: [UInt16] {
+        options.map(\.code)
+    }
+
+    /// Requested option codes from `OPTION_ORO` (option 6, RFC 8415 §21.7) in wire order.
+    public var optionRequestList: [UInt16] {
+        guard let raw = option(6), raw.count >= 2 else { return [] }
+        var result: [UInt16] = []
+        result.reserveCapacity(raw.count / 2)
+        let base = raw.startIndex
+        var offset = 0
+        while offset + 2 <= raw.count {
+            result.append(UInt16(raw[base + offset]) << 8 | UInt16(raw[base + offset + 1]))
+            offset += 2
+        }
+        return result
+    }
+
+    /// The IANA Private Enterprise Number from `OPTION_VENDOR_CLASS` (option 16), if present.
+    public var vendorClassEnterpriseNumber: UInt32? {
+        guard let raw = option(16), raw.count >= 4 else { return nil }
+        let base = raw.startIndex
+        return UInt32(raw[base]) << 24 | UInt32(raw[base + 1]) << 16
+            | UInt32(raw[base + 2]) << 8 | UInt32(raw[base + 3])
+    }
+
+    /// Compact DHCPv6 client fingerprint (`<msgType>:<optionSequence>:<oro>`)
+    /// combining message type, ordered option codes, and option 6 ORO list.
+    public var fingerprint: String {
+        let optStr = optionSequence.map(String.init).joined(separator: ",")
+        let oroStr = optionRequestList.map(String.init).joined(separator: ",")
+        return "\(messageType):\(optStr):\(oroStr)"
     }
 }
 

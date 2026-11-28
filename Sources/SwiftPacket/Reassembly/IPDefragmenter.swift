@@ -136,6 +136,104 @@ public actor IPDefragmenter {
     /// The number of incomplete datagrams currently buffered.
     public var pendingCount: Int { datagrams.count }
 
+    /// Fast, zero-allocation byte-level pre-check returning `false` when
+    /// `captured` is guaranteed *not* to be an IPv4 or IPv6 fragment.
+    ///
+    /// Pipelines processing high-volume streams can use this to bypass both
+    /// full decoding and actor hops for the common unfragmented case:
+    /// `if IPDefragmenter.mayBeFragment(pkt) { ... }`.
+    ///
+    /// Conservatively returns `true` for stacked VLANs/MPLS/PPPoE/tunnels,
+    /// IPv6 extension headers, and unrecognized link types so no fragment is
+    /// ever missed.
+    public nonisolated static func mayBeFragment(_ captured: CapturedPacket) -> Bool {
+        let data = captured.data
+        let base = data.startIndex
+        let count = data.count
+
+        let ipOffset: Int
+        let etherType: UInt16
+
+        switch captured.linkType {
+        case .ethernet:
+            guard count >= 14 else { return false }
+            var off = 12
+            var et = UInt16(data[base + off]) << 8 | UInt16(data[base + off + 1])
+            off += 2
+            if et == 0x8100 {
+                guard count >= off + 4 else { return false }
+                et = UInt16(data[base + off + 2]) << 8 | UInt16(data[base + off + 3])
+                off += 4
+            }
+            ipOffset = off
+            etherType = et
+
+        case .linuxSLL:
+            guard count >= 16 else { return false }
+            etherType = UInt16(data[base + 14]) << 8 | UInt16(data[base + 15])
+            ipOffset = 16
+
+        case .linuxSLL2:
+            guard count >= 20 else { return false }
+            etherType = UInt16(data[base]) << 8 | UInt16(data[base + 1])
+            ipOffset = 20
+
+        case .null, .loop:
+            guard count >= 4 else { return false }
+            let af =
+                UInt32(data[base]) | UInt32(data[base + 1]) << 8
+                | UInt32(data[base + 2]) << 16 | UInt32(data[base + 3]) << 24
+            let afBE =
+                UInt32(data[base]) << 24 | UInt32(data[base + 1]) << 16
+                | UInt32(data[base + 2]) << 8 | UInt32(data[base + 3])
+            ipOffset = 4
+            if af == 2 || afBE == 2 {
+                etherType = 0x0800
+            } else if af == 24 || af == 28 || af == 30 || afBE == 24 || afBE == 28 || afBE == 30 {
+                etherType = 0x86DD
+            } else {
+                return false
+            }
+
+        case .raw:
+            guard count >= 1 else { return false }
+            let version = data[base] >> 4
+            ipOffset = 0
+            if version == 4 {
+                etherType = 0x0800
+            } else if version == 6 {
+                etherType = 0x86DD
+            } else {
+                return false
+            }
+
+        default:
+            return true
+        }
+
+        switch etherType {
+        case 0x0800:  // IPv4: flags+offset at bytes 6–7
+            guard count >= ipOffset + 20 else { return false }
+            let frag =
+                UInt16(data[base + ipOffset + 6]) << 8 | UInt16(data[base + ipOffset + 7])
+            return (frag & 0x3FFF) != 0
+        case 0x86DD:  // IPv6: next-header at byte 6
+            guard count >= ipOffset + 40 else { return false }
+            let nextHeader = data[base + ipOffset + 6]
+            switch nextHeader {
+            case 6, 17, 58, 59, 132:  // TCP, UDP, ICMPv6, NoNextHeader, SCTP
+                return false
+            default:
+                return true  // possible extension header chain or tunnel
+            }
+        case 0x8100, 0x88A8, 0x8847, 0x8848, 0x8864:
+            // Stacked VLAN / QinQ / MPLS / PPPoE — let full decode inspect.
+            return true
+        default:
+            return false  // non-IP (ARP, LLDP, EAPOL, …)
+        }
+    }
+
     /// The reassembly outcome, independent of how the result is wrapped.
     private enum CoreResult {
         case notFragment

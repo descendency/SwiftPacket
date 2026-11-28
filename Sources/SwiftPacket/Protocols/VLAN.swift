@@ -46,13 +46,9 @@ public struct Dot1Q: Layer {
         self.payload = payload
         self.header = header
     }
-}
 
-/// Decodes a 4-byte 802.1Q tag and chains to the tagged payload's decoder.
-public struct Dot1QDecoder: LayerDecoder {
-    public init() {}
-
-    public func decode(_ data: Data) throws -> DecodeResult {
+    /// Concrete, non-boxing decode for ``StackDecoder``'s fast path.
+    static func decodeValue(_ data: Data) throws -> (Dot1Q, NextDecode) {
         var reader = ByteReader(data)
         let tci = try reader.readUInt16()
         let etherType = EtherType(rawValue: try reader.readUInt16())
@@ -68,10 +64,20 @@ public struct Dot1QDecoder: LayerDecoder {
         )
 
         if payload.isEmpty {
-            return DecodeResult(layer: layer, next: .done)
+            return (layer, .done)
         }
         let next: LayerType = etherType.rawValue < 1536 ? .llc : etherNextLayerType(for: etherType)
-        return DecodeResult(layer: layer, next: .next(next, payload))
+        return (layer, .next(next, payload))
+    }
+}
+
+/// Decodes a 4-byte 802.1Q tag and chains to the tagged payload's decoder.
+public struct Dot1QDecoder: LayerDecoder {
+    public init() {}
+
+    public func decode(_ data: Data) throws -> DecodeResult {
+        let (layer, next) = try Dot1Q.decodeValue(data)
+        return DecodeResult(layer: layer, next: next)
     }
 }
 

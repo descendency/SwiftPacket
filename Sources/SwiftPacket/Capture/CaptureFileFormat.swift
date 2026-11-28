@@ -38,6 +38,86 @@ public struct PcapNGDecryptionSecrets: Sendable, Hashable {
     }
 }
 
+/// An Interface Description Block (IDB, block type `0x00000001`) from a pcapng file.
+public struct PcapNGInterfaceDescription: Sendable, Hashable {
+    /// Zero-based interface index within its pcapng section.
+    public let id: UInt32
+    /// Link-layer header type (`DLT_*`).
+    public let linkType: LinkType
+    /// Snapshot length in bytes (`snaplen`).
+    public let snapshotLength: UInt32
+    /// Optional interface name (`if_name`, option 2).
+    public let name: String?
+    /// Optional human-readable interface description (`if_description`, option 3).
+    public let description: String?
+    /// Optional capturing operating system name (`if_os`, option 12).
+    public let os: String?
+    /// Timestamp resolution in seconds per tick (`if_tsresol`, option 9; default `1e-6`).
+    public let timestampResolutionSeconds: Double
+
+    public init(
+        id: UInt32,
+        linkType: LinkType,
+        snapshotLength: UInt32,
+        name: String? = nil,
+        description: String? = nil,
+        os: String? = nil,
+        timestampResolutionSeconds: Double = 1e-6
+    ) {
+        self.id = id
+        self.linkType = linkType
+        self.snapshotLength = snapshotLength
+        self.name = name
+        self.description = description
+        self.os = os
+        self.timestampResolutionSeconds = timestampResolutionSeconds
+    }
+}
+
+/// An Interface Statistics Block (ISB, block type `0x00000005`) from a pcapng file.
+public struct PcapNGInterfaceStatistics: Sendable, Hashable {
+    /// Interface ID to which these statistics apply.
+    public let interfaceID: UInt32
+    /// Timestamp when the statistics snapshot was recorded.
+    public let timestamp: Date
+    /// Packets received by the interface (`isb_ifrecv`, option 4).
+    public let received: UInt64?
+    /// Packets dropped by the interface (`isb_ifdrop`, option 5).
+    public let dropped: UInt64?
+    /// Packets accepted by the capture filter (`isb_filteraccept`, option 6).
+    public let filterAccepted: UInt64?
+    /// Packets dropped by the operating system (`isb_osdrop`, option 7).
+    public let osDropped: UInt64?
+    /// Packets delivered to the user application (`isb_usrdeliv`, option 8).
+    public let deliveredToUser: UInt64?
+
+    public init(
+        interfaceID: UInt32,
+        timestamp: Date,
+        received: UInt64? = nil,
+        dropped: UInt64? = nil,
+        filterAccepted: UInt64? = nil,
+        osDropped: UInt64? = nil,
+        deliveredToUser: UInt64? = nil
+    ) {
+        self.interfaceID = interfaceID
+        self.timestamp = timestamp
+        self.received = received
+        self.dropped = dropped
+        self.filterAccepted = filterAccepted
+        self.osDropped = osDropped
+        self.deliveredToUser = deliveredToUser
+    }
+}
+
+/// Complete non-packet metadata scanned from a pcapng capture file.
+public struct PcapNGMetadata: Sendable, Hashable {
+    public let interfaceDescriptions: [PcapNGInterfaceDescription]
+    public let interfaceStatistics: [PcapNGInterfaceStatistics]
+    public let nameRecords: [PcapNGNameRecord]
+    public let decryptionSecrets: [PcapNGDecryptionSecrets]
+}
+
 /// An error reading a capture file.
 public enum CaptureFileError: Error, Sendable, Equatable {
     /// The bytes are neither classic pcap nor pcapng.
@@ -322,12 +402,45 @@ struct CaptureFileCursor: Sendable {
     private static func parseEnhancedPacket(
         _ reader: inout EndianReader, bodyLength: Int, interfaces: [Interface]
     ) -> CapturedPacket? {
+        let bodyStart = reader.offset
         guard bodyLength >= 20,
             let interfaceID = reader.u32(), let tsHigh = reader.u32(), let tsLow = reader.u32(),
             let capturedLength = reader.u32(), let originalLength = reader.u32(),
             Int(capturedLength) <= bodyLength - 20,
             let payload = reader.bytes(Int(capturedLength))
         else { return nil }
+
+        // Skip 32-bit alignment padding after packet data, then parse optional EPB options.
+        let padding = (4 - Int(capturedLength) % 4) % 4
+        var comment: String?
+        var direction: PacketDirection?
+        if reader.skip(padding) {
+            let consumed = reader.offset - bodyStart
+            if consumed < bodyLength {
+                for option in parseOptions(&reader, available: bodyLength - consumed) {
+                    switch option.code {
+                    case 1:  // opt_comment
+                        let text = String(decoding: option.value, as: UTF8.self)
+                        if let existing = comment {
+                            comment = existing + "\n" + text
+                        } else {
+                            comment = text
+                        }
+                    case 2 where option.value.count >= 4:  // epb_flags
+                        var flagReader = EndianReader(option.value, bigEndian: reader.bigEndian)
+                        if let flags = flagReader.u32() {
+                            switch flags & 0x03 {
+                            case 1: direction = .inbound
+                            case 2: direction = .outbound
+                            default: break
+                            }
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+        }
 
         let interface = interfaces.indices.contains(Int(interfaceID))
             ? interfaces[Int(interfaceID)] : interfaces.first
@@ -339,7 +452,10 @@ struct CaptureFileCursor: Sendable {
             info: CaptureInfo(
                 timestamp: Date(timeIntervalSince1970: seconds),
                 captureLength: Int(capturedLength),
-                originalLength: Int(originalLength)),
+                originalLength: Int(originalLength),
+                interfaceID: interfaceID,
+                comment: comment,
+                direction: direction),
             linkType: interface?.linkType ?? LinkType(rawValue: 1))
     }
 
@@ -426,20 +542,121 @@ struct CaptureFileCursor: Sendable {
         return names
     }
 
-    /// Scans a pcapng buffer for all Name Resolution Blocks and Decryption
-    /// Secrets Blocks, skipping packet bodies in O(blocks) time.
-    static func scanPcapNGMetadata(data: Data) throws -> (
-        nameRecords: [PcapNGNameRecord], decryptionSecrets: [PcapNGDecryptionSecrets]
-    ) {
+    private static func parseInterfaceDescription(
+        _ reader: inout EndianReader, bodyLength: Int, id: UInt32
+    ) -> PcapNGInterfaceDescription? {
+        guard bodyLength >= 8 else { return nil }
+        let bodyStart = reader.offset
+        guard let linkTypeValue = reader.u16(),
+            reader.u16() != nil,  // reserved
+            let snapLen = reader.u32()
+        else { return nil }
+
+        var name: String?
+        var desc: String?
+        var os: String?
+        var tickSeconds = 1e-6
+
+        let consumed = reader.offset - bodyStart
+        for option in parseOptions(&reader, available: bodyLength - consumed) {
+            switch option.code {
+            case 2:  // if_name
+                name = String(decoding: option.value, as: UTF8.self)
+            case 3:  // if_description
+                desc = String(decoding: option.value, as: UTF8.self)
+            case 9:  // if_tsresol
+                if let first = option.value.first {
+                    tickSeconds = (first & 0x80 != 0)
+                        ? pow(2.0, -Double(first & 0x7F))
+                        : pow(10.0, -Double(first))
+                }
+            case 12:  // if_os
+                os = String(decoding: option.value, as: UTF8.self)
+            default:
+                break
+            }
+        }
+        return PcapNGInterfaceDescription(
+            id: id,
+            linkType: LinkType(rawValue: Int32(truncatingIfNeeded: linkTypeValue)),
+            snapshotLength: snapLen,
+            name: name,
+            description: desc,
+            os: os,
+            timestampResolutionSeconds: tickSeconds)
+    }
+
+    private static func readUInt64Option(_ data: Data, bigEndian: Bool) -> UInt64? {
+        guard data.count >= 8 else { return nil }
+        var r = EndianReader(data, bigEndian: bigEndian)
+        guard let w0 = r.u32(), let w1 = r.u32() else { return nil }
+        return bigEndian
+            ? (UInt64(w0) << 32 | UInt64(w1))
+            : (UInt64(w1) << 32 | UInt64(w0))
+    }
+
+    private static func parseInterfaceStatistics(
+        _ reader: inout EndianReader, bodyLength: Int, tickSecondsByID: [UInt32: Double]
+    ) -> PcapNGInterfaceStatistics? {
+        guard bodyLength >= 12 else { return nil }
+        let bodyStart = reader.offset
+        guard let interfaceID = reader.u32(),
+            let tsHigh = reader.u32(),
+            let tsLow = reader.u32()
+        else { return nil }
+
+        let ticks = UInt64(tsHigh) << 32 | UInt64(tsLow)
+        let tickSeconds = tickSecondsByID[interfaceID] ?? 1e-6
+        let timestamp = Date(timeIntervalSince1970: Double(ticks) * tickSeconds)
+
+        var received: UInt64?
+        var dropped: UInt64?
+        var filterAccepted: UInt64?
+        var osDropped: UInt64?
+        var deliveredToUser: UInt64?
+
+        let consumed = reader.offset - bodyStart
+        for option in parseOptions(&reader, available: bodyLength - consumed) {
+            switch option.code {
+            case 4: received = readUInt64Option(option.value, bigEndian: reader.bigEndian)
+            case 5: dropped = readUInt64Option(option.value, bigEndian: reader.bigEndian)
+            case 6: filterAccepted = readUInt64Option(option.value, bigEndian: reader.bigEndian)
+            case 7: osDropped = readUInt64Option(option.value, bigEndian: reader.bigEndian)
+            case 8: deliveredToUser = readUInt64Option(option.value, bigEndian: reader.bigEndian)
+            default: break
+            }
+        }
+
+        return PcapNGInterfaceStatistics(
+            interfaceID: interfaceID,
+            timestamp: timestamp,
+            received: received,
+            dropped: dropped,
+            filterAccepted: filterAccepted,
+            osDropped: osDropped,
+            deliveredToUser: deliveredToUser)
+    }
+
+    /// Scans a pcapng buffer for all IDBs, ISBs, NRBs, and DSBs, skipping packet
+    /// bodies in O(blocks) time.
+    static func scanPcapNGFullMetadata(data: Data) throws -> PcapNGMetadata {
         guard let detected = CaptureFile.detectFormat(data) else {
             throw CaptureFileError.unrecognizedFormat
         }
-        guard detected == .pcapng else { return ([], []) }
+        guard detected == .pcapng else {
+            return PcapNGMetadata(
+                interfaceDescriptions: [], interfaceStatistics: [],
+                nameRecords: [], decryptionSecrets: [])
+        }
         guard data.count >= 12 else { throw CaptureFileError.truncatedHeader }
         let initialEndian = try sectionEndianness(data: data, shbOffset: 0)
         var r = EndianReader(data, bigEndian: initialEndian)
+        var interfaceDescriptions: [PcapNGInterfaceDescription] = []
+        var interfaceStatistics: [PcapNGInterfaceStatistics] = []
         var nameRecords: [PcapNGNameRecord] = []
         var secrets: [PcapNGDecryptionSecrets] = []
+        var sectionInterfaceCount: UInt32 = 0
+        var tickSecondsByID: [UInt32: Double] = [:]
 
         while r.remaining >= 12 {
             let blockStart = r.offset
@@ -460,8 +677,25 @@ struct CaptureFileCursor: Sendable {
             let nextBlock = blockStart + Int(blockTotalLength)
 
             switch blockType {
+            case 0x0A0D_0D0A:  // SHB resets per-section interface ID counter
+                sectionInterfaceCount = 0
+                tickSecondsByID.removeAll(keepingCapacity: true)
+            case 0x0000_0001:  // Interface Description Block
+                if let idb = parseInterfaceDescription(
+                    &r, bodyLength: bodyLength, id: sectionInterfaceCount)
+                {
+                    interfaceDescriptions.append(idb)
+                    tickSecondsByID[idb.id] = idb.timestampResolutionSeconds
+                    sectionInterfaceCount += 1
+                }
             case 0x0000_0004:  // Name Resolution Block
                 nameRecords.append(contentsOf: parseNameResolution(&r, bodyLength: bodyLength))
+            case 0x0000_0005:  // Interface Statistics Block
+                if let isb = parseInterfaceStatistics(
+                    &r, bodyLength: bodyLength, tickSecondsByID: tickSecondsByID)
+                {
+                    interfaceStatistics.append(isb)
+                }
             case 0x0000_000A:  // Decryption Secrets Block
                 if let dsb = parseDecryptionSecrets(&r, bodyLength: bodyLength) {
                     secrets.append(dsb)
@@ -471,7 +705,20 @@ struct CaptureFileCursor: Sendable {
             }
             r.seek(to: nextBlock)
         }
-        return (nameRecords, secrets)
+        return PcapNGMetadata(
+            interfaceDescriptions: interfaceDescriptions,
+            interfaceStatistics: interfaceStatistics,
+            nameRecords: nameRecords,
+            decryptionSecrets: secrets)
+    }
+
+    /// Scans a pcapng buffer for all Name Resolution Blocks and Decryption
+    /// Secrets Blocks, skipping packet bodies in O(blocks) time.
+    static func scanPcapNGMetadata(data: Data) throws -> (
+        nameRecords: [PcapNGNameRecord], decryptionSecrets: [PcapNGDecryptionSecrets]
+    ) {
+        let full = try scanPcapNGFullMetadata(data: data)
+        return (full.nameRecords, full.decryptionSecrets)
     }
 
     /// Parses an options list (code/length/value, 4-byte-padded, terminated by
@@ -519,6 +766,15 @@ public enum CaptureFile {
         }
     }
 
+    /// Detects the container format of the file at `url` by reading only its
+    /// first 4 magic bytes (without mapping or loading the file).
+    public static func detectFormat(contentsOf url: URL) throws -> CaptureFileFormat? {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let magic = try handle.read(upToCount: 4) ?? Data()
+        return detectFormat(magic)
+    }
+
     /// Reads every packet from the file at `url` (memory-mapped).
     public static func read(contentsOf url: URL) throws -> [CapturedPacket] {
         try read(Data(contentsOf: url, options: .mappedIfSafe))
@@ -541,6 +797,13 @@ public enum CaptureFile {
         nameRecords: [PcapNGNameRecord], decryptionSecrets: [PcapNGDecryptionSecrets]
     ) {
         try CaptureFileCursor.scanPcapNGMetadata(data: data)
+    }
+
+    /// Extracts all pcapng metadata blocks (Interface Description Blocks,
+    /// Interface Statistics Blocks, Name Resolution Blocks, and Decryption
+    /// Secrets Blocks) from `data` in O(blocks) time.
+    public static func readPcapNGFullMetadata(_ data: Data) throws -> PcapNGMetadata {
+        try CaptureFileCursor.scanPcapNGFullMetadata(data: data)
     }
 }
 

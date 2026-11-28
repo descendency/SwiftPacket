@@ -19,10 +19,10 @@ private func sha256Prefix12(_ string: String) -> String {
 
 private func ja4Version(_ version: UInt16) -> String {
     switch version {
-    case 0x0304: return "13"
-    case 0x0303: return "12"
+    case 0x0304, 0xFEFC: return "13"
+    case 0x0303, 0xFEFD: return "12"
     case 0x0302: return "11"
-    case 0x0301: return "10"
+    case 0x0301, 0xFEFF: return "10"
     case 0x0300: return "s3"
     default: return "00"
     }
@@ -72,8 +72,14 @@ extension TLSClientHello {
         let ciphers = cipherSuites.filter { !isGREASE($0) }
         let extensions = extensionTypes.filter { !isGREASE($0) }
 
-        // Section a.
-        let version = supportedVersions.filter { !isGREASE($0) }.max() ?? legacyVersion
+        // Section a: DTLS wire versions count downward (0xFEFF=1.0, 0xFEFD=1.2, 0xFEFC=1.3).
+        let cleanVersions = supportedVersions.filter { !isGREASE($0) }
+        let version: UInt16
+        if transport == .dtls {
+            version = cleanVersions.min() ?? legacyVersion
+        } else {
+            version = cleanVersions.max() ?? legacyVersion
+        }
         let sni = serverName != nil ? "d" : "i"
         let cipherCount = String(format: "%02d", min(ciphers.count, 99))
         let extCount = String(format: "%02d", min(extensions.count, 99))
@@ -150,6 +156,78 @@ extension SSHKEXInit {
                 macAlgorithmsServerToClient.joined(separator: ","),
                 compressionAlgorithmsServerToClient.joined(separator: ","),
             ].joined(separator: ";"))
+    }
+}
+
+/// Computes Corelight Community ID v1 flow hashes (`1:<base64(SHA1)>`) from raw
+/// 5-tuple inputs — a pure function of address bytes, protocol, and ports/ICMP
+/// type+code so consumers working with neutral address types (like SwiftFlow)
+/// can hash flows without building a `Packet`.
+public enum CommunityID {
+    /// Maps an ICMPv4 or ICMPv6 message `(type, code)` to its Community ID v1
+    /// port-slot equivalents per the Corelight spec.
+    ///
+    /// Paired request/reply types return `(type, counterpart, isOneWay: false)`
+    /// so both directions fold to one ID; unpaired types return
+    /// `(type, code, isOneWay: true)`.
+    public static func icmpPortEquivalents(
+        type: UInt8, code: UInt8, isICMPv6: Bool
+    ) -> (source: UInt16, destination: UInt16, isOneWay: Bool) {
+        if let counterpart = isICMPv6 ? icmpv6Equivalent(type) : icmpv4Equivalent(type) {
+            return (UInt16(type), UInt16(counterpart), false)
+        }
+        return (UInt16(type), UInt16(code), true)
+    }
+
+    /// Computes a Community ID v1 flow hash, or `nil` if `sourceIP` and
+    /// `destinationIP` are not the same valid IP address family (both 4 bytes
+    /// for IPv4 or both 16 bytes for IPv6).
+    ///
+    /// - Parameters:
+    ///   - proto: IP protocol number. TCP (6), UDP (17), and SCTP (132) hash
+    ///     ports when provided; ICMP (1) and ICMPv6 (58) fold `icmpType` /
+    ///     `icmpCode` via ``icmpPortEquivalents(type:code:isICMPv6:)``; other
+    ///     protocols hash the portless form.
+    ///   - sourceIP: Raw network-order source IP bytes (4 or 16).
+    ///   - destinationIP: Raw network-order destination IP bytes (4 or 16).
+    ///   - sourcePort: Optional transport source port.
+    ///   - destinationPort: Optional transport destination port.
+    ///   - icmpType: Optional ICMP/ICMPv6 message type.
+    ///   - icmpCode: Optional ICMP/ICMPv6 message code (defaults to 0 when `icmpType` is set).
+    ///   - seed: Community ID seed (default `0`).
+    public static func compute(
+        proto: IPProtocol,
+        sourceIP: [UInt8],
+        destinationIP: [UInt8],
+        sourcePort: UInt16? = nil,
+        destinationPort: UInt16? = nil,
+        icmpType: UInt8? = nil,
+        icmpCode: UInt8? = nil,
+        seed: UInt16 = 0
+    ) -> String? {
+        guard (sourceIP.count == 4 || sourceIP.count == 16),
+            sourceIP.count == destinationIP.count
+        else { return nil }
+
+        if (proto == .icmp || proto == .icmpv6), let icmpType {
+            let folded = icmpPortEquivalents(
+                type: icmpType, code: icmpCode ?? 0, isICMPv6: proto == .icmpv6)
+            return computeCommunityID(
+                sourceIP: sourceIP, destinationIP: destinationIP, proto: proto,
+                port1: folded.source, port2: folded.destination,
+                oneWay: folded.isOneWay, seed: seed)
+        }
+
+        let portBearing: Set<IPProtocol> = [.tcp, .udp, .sctp]
+        if portBearing.contains(proto), let sourcePort, let destinationPort {
+            return computeCommunityID(
+                sourceIP: sourceIP, destinationIP: destinationIP, proto: proto,
+                port1: sourcePort, port2: destinationPort, oneWay: false, seed: seed)
+        }
+
+        return computeCommunityID(
+            sourceIP: sourceIP, destinationIP: destinationIP, proto: proto,
+            port1: nil, port2: nil, oneWay: false, seed: seed)
     }
 }
 
@@ -299,5 +377,236 @@ extension Packet {
 
         guard let connectionKey else { return nil }
         return connectionKey.communityID(proto: proto, seed: seed)
+    }
+}
+
+// MARK: - JA4T / JA4TS (TCP SYN / SYN-ACK Fingerprints — SP-20)
+
+extension TCP {
+    /// FoxIO JA4T TCP SYN fingerprint: `<window>_<option_kinds>_<mss>_<wscale>`.
+    ///
+    /// Pure function of the TCP header (intended for SYN segments). Missing
+    /// options, MSS, or window scale render as `"00"`.
+    public var ja4t: String {
+        let opts = parsedOptions
+        let optStr = opts.isEmpty ? "00" : opts.map { String($0.kind) }.joined(separator: "-")
+        let mssStr = mss.map(String.init) ?? "00"
+        let wsStr = windowScale.map(String.init) ?? "00"
+        return "\(window)_\(optStr)_\(mssStr)_\(wsStr)"
+    }
+
+    /// FoxIO JA4TS TCP SYN-ACK fingerprint: `<window>_<option_kinds>_<mss>_<wscale>`.
+    ///
+    /// Pure function of the TCP SYN-ACK header (same structural format as ``ja4t``).
+    public var ja4ts: String {
+        ja4t
+    }
+}
+
+// MARK: - JA4X (X.509 Certificate Fingerprint — SP-21)
+
+private func derOIDHex(_ dottedOID: String) -> String? {
+    let arcs = dottedOID.split(separator: ".").compactMap { UInt64($0) }
+    guard arcs.count >= 2, arcs[0] <= 2 else { return nil }
+    guard arcs[0] == 2 || arcs[1] < 40 else { return nil }
+    var bytes: [UInt8] = []
+    func appendVLQ(_ value: UInt64) {
+        var chunks: [UInt8] = [UInt8(value & 0x7F)]
+        var v = value >> 7
+        while v > 0 {
+            chunks.append(UInt8((v & 0x7F) | 0x80))
+            v >>= 7
+        }
+        bytes.append(contentsOf: chunks.reversed())
+    }
+    appendVLQ(arcs[0] * 40 + arcs[1])
+    for arc in arcs.dropFirst(2) {
+        appendVLQ(arc)
+    }
+    return bytes.map { String(format: "%02x", $0) }.joined()
+}
+
+private func ja4xHashOIDs(_ oids: [String]) -> String {
+    let hexList = oids.compactMap(derOIDHex)
+    guard !hexList.isEmpty else { return "000000000000" }
+    return sha256Prefix12(hexList.joined(separator: ","))
+}
+
+extension X509Certificate {
+    /// FoxIO JA4X X.509 certificate fingerprint:
+    /// `<issuer_rdn_oids_hash>_<subject_rdn_oids_hash>_<extension_oids_hash>`.
+    ///
+    /// Each section is the first 12 hex characters of the SHA-256 of the
+    /// comma-joined DER-encoded OID hex strings (in wire order), or
+    /// `"000000000000"` when that list is empty.
+    public var ja4x: String {
+        let issuerHash = ja4xHashOIDs(issuer.attributes.map(\.oid))
+        let subjectHash = ja4xHashOIDs(subject.attributes.map(\.oid))
+        let extHash = ja4xHashOIDs(extensionOIDs)
+        return "\(issuerHash)_\(subjectHash)_\(extHash)"
+    }
+}
+
+// MARK: - JA4H (HTTP Client Fingerprint — SP-22)
+
+extension HTTPMessage {
+    /// FoxIO JA4H HTTP client fingerprint (`<a>_<b>_<c>_<d>`), or `nil` for
+    /// HTTP responses.
+    ///
+    /// Follows the FoxIO JA4H specification:
+    /// - `a`: `<method2><version2><c|n><r|n><headerCount2><lang4>`
+    /// - `b`: 12-char SHA-256 of comma-joined header names (excluding `Cookie`
+    ///   and `Referer`), in wire order by default (pass `sortHeaders: true` if
+    ///   a sorted-header variant is desired).
+    /// - `c`: 12-char SHA-256 of comma-joined sorted cookie names.
+    /// - `d`: 12-char SHA-256 of comma-joined sorted `name=value` cookie pairs.
+    public var ja4h: String? {
+        ja4h(sortHeaders: false)
+    }
+
+    /// Computes JA4H for an HTTP request message, optionally sorting header names
+    /// in section `b`. Returns `nil` for responses.
+    public func ja4h(sortHeaders: Bool) -> String? {
+        guard case let .request(method, _, version) = kind else { return nil }
+
+        // Method: first 2 ASCII characters lowercased, padded with '0' if < 2.
+        let lowerMethod = method.lowercased()
+        let method2: String
+        if lowerMethod.count >= 2 {
+            method2 = String(lowerMethod.prefix(2))
+        } else {
+            method2 = lowerMethod + String(repeating: "0", count: 2 - lowerMethod.count)
+        }
+
+        // HTTP version digits: "HTTP/1.1" -> "11", "HTTP/1.0" -> "10", "HTTP/2" -> "20", etc.
+        let ver2: String
+        if version.hasPrefix("HTTP/") {
+            let suffix = version.dropFirst(5)
+            switch suffix {
+            case "1.1": ver2 = "11"
+            case "1.0": ver2 = "10"
+            case "2", "2.0": ver2 = "20"
+            case "3", "3.0": ver2 = "30"
+            case "0.9": ver2 = "09"
+            default: ver2 = "00"
+            }
+        } else {
+            ver2 = "00"
+        }
+
+        var hasCookie = false
+        var hasReferer = false
+        var countedHeaderNames: [String] = []
+        var cookieEntries: [(name: String, pair: String)] = []
+
+        for h in headers {
+            if h.name.caseInsensitiveCompare("Cookie") == .orderedSame {
+                hasCookie = true
+                for rawPair in h.value.split(separator: ";") {
+                    let trimmed = rawPair.trimmingCharacters(in: .whitespaces)
+                    guard !trimmed.isEmpty else { continue }
+                    if let eq = trimmed.firstIndex(of: "=") {
+                        let cName = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+                        let cVal = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(
+                            in: .whitespaces)
+                        if !cName.isEmpty {
+                            cookieEntries.append((name: cName, pair: "\(cName)=\(cVal)"))
+                        }
+                    } else {
+                        cookieEntries.append((name: trimmed, pair: trimmed))
+                    }
+                }
+            } else if h.name.caseInsensitiveCompare("Referer") == .orderedSame {
+                hasReferer = true
+            } else {
+                countedHeaderNames.append(h.name)
+            }
+        }
+
+        let cookieFlag = hasCookie ? "c" : "n"
+        let refererFlag = hasReferer ? "r" : "n"
+        let headerCount2 = String(format: "%02d", min(countedHeaderNames.count, 99))
+
+        // Primary Accept-Language: first 4 lowercased ASCII alphanumerics, padded with '0'.
+        let lang4: String
+        if let rawLang = header("Accept-Language") {
+            let primary = rawLang.split(whereSeparator: { $0 == "," || $0 == ";" }).first ?? ""
+            let alnum = primary.lowercased().filter { ch in
+                guard let a = ch.asciiValue else { return false }
+                return (0x30...0x39).contains(a) || (0x61...0x7A).contains(a)
+            }
+            if alnum.count >= 4 {
+                lang4 = String(alnum.prefix(4))
+            } else {
+                lang4 = alnum + String(repeating: "0", count: 4 - alnum.count)
+            }
+        } else {
+            lang4 = "0000"
+        }
+
+        let a = "\(method2)\(ver2)\(cookieFlag)\(refererFlag)\(headerCount2)\(lang4)"
+
+        let bNames = sortHeaders ? countedHeaderNames.sorted() : countedHeaderNames
+        let b =
+            bNames.isEmpty
+            ? "000000000000"
+            : sha256Prefix12(bNames.joined(separator: ","))
+
+        let c: String
+        let d: String
+        if cookieEntries.isEmpty {
+            c = "000000000000"
+            d = "000000000000"
+        } else {
+            let sortedNames = cookieEntries.map(\.name).sorted()
+            let sortedPairs = cookieEntries.map(\.pair).sorted()
+            c = sha256Prefix12(sortedNames.joined(separator: ","))
+            d = sha256Prefix12(sortedPairs.joined(separator: ","))
+        }
+
+        return "\(a)_\(b)_\(c)_\(d)"
+    }
+}
+
+// MARK: - JA4SSH Stateless Primitives (SP-23)
+
+/// Stateless FoxIO JA4SSH formatting and mode-calculation primitives.
+///
+/// Multi-packet session windowing (e.g., 200-packet sampling intervals) belongs
+/// in the stateful flow engine (such as SwiftFlow); SwiftPacket supplies the
+/// canonical mode and formatting helpers.
+public enum JA4SSH {
+    /// Computes the statistical mode of non-zero SSH TCP payload lengths,
+    /// breaking ties toward the smaller length per the FoxIO JA4SSH spec.
+    /// Returns `0` when `lengths` contains no positive values.
+    public static func mode(of lengths: [Int]) -> Int {
+        var counts: [Int: Int] = [:]
+        for length in lengths where length > 0 {
+            counts[length, default: 0] += 1
+        }
+        var bestLen = 0
+        var bestCount = 0
+        for (len, count) in counts {
+            if count > bestCount || (count == bestCount && len < bestLen) {
+                bestCount = count
+                bestLen = len
+            }
+        }
+        return bestLen
+    }
+
+    /// Formats a FoxIO JA4SSH fingerprint string:
+    /// `c<clientMode>s<serverMode>_c<clientPackets>s<serverPackets>_c<clientAckPackets>s<serverAckPackets>`.
+    public static func fingerprint(
+        clientModePacketLength: Int,
+        serverModePacketLength: Int,
+        clientPackets: Int,
+        serverPackets: Int,
+        clientAckPackets: Int,
+        serverAckPackets: Int
+    ) -> String {
+        "c\(max(0, clientModePacketLength))s\(max(0, serverModePacketLength))"
+            + "_c\(max(0, clientPackets))s\(max(0, serverPackets))"
+            + "_c\(max(0, clientAckPackets))s\(max(0, serverAckPackets))"
     }
 }

@@ -97,3 +97,64 @@ public final class BPFProgram: @unchecked Sendable {
         }
     }
 }
+
+/// Evaluates a single tcpdump BPF filter expression across packets with
+/// different link types (such as multi-interface `.pcapng` files mixing
+/// Ethernet, Linux SLL, and Raw IP).
+///
+/// Validates syntax eagerly on `initialLinkType` at initialization, then lazily
+/// compiles and caches one ``BPFProgram`` per distinct ``LinkType`` observed.
+/// Thread-safe and `Sendable`.
+public final class MultiLinkBPFProgram: @unchecked Sendable {
+    public let expression: String
+    private let snapshotLength: Int32
+    private let optimize: Bool
+    private let lock = NSLock()
+    private var cache: [LinkType: BPFProgram]
+
+    /// Compiles `expression` against `initialLinkType` (default `.ethernet`) to
+    /// validate syntax immediately.
+    /// - Throws: ``PcapError`` if `expression` is invalid for `initialLinkType`.
+    public init(
+        _ expression: String,
+        initialLinkType: LinkType = .ethernet,
+        snapshotLength: Int32 = 262_144,
+        optimize: Bool = true
+    ) throws {
+        self.expression = expression
+        self.snapshotLength = snapshotLength
+        self.optimize = optimize
+        let initial = try BPFProgram(
+            expression, linkType: initialLinkType, snapshotLength: snapshotLength,
+            optimize: optimize)
+        self.cache = [initialLinkType: initial]
+    }
+
+    /// Returns whether `packet` matches the filter, compiling and caching a
+    /// ``BPFProgram`` for `packet.linkType` on first encounter.
+    /// - Throws: ``PcapError`` if the expression cannot be compiled for `packet.linkType`.
+    public func matches(_ packet: CapturedPacket) throws -> Bool {
+        let program = try program(for: packet.linkType)
+        return program.matches(packet)
+    }
+
+    /// Returns the cached ``BPFProgram`` for `linkType`, compiling one if needed.
+    public func program(for linkType: LinkType) throws -> BPFProgram {
+        lock.lock()
+        if let cached = cache[linkType] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let compiled = try BPFProgram(
+            expression, linkType: linkType, snapshotLength: snapshotLength, optimize: optimize)
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = cache[linkType] {
+            return existing
+        }
+        cache[linkType] = compiled
+        return compiled
+    }
+}

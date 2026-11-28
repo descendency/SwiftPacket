@@ -18,57 +18,110 @@ public struct Endpoint: Hashable, Sendable, CustomStringConvertible {
         }
     }
 
-    public let kind: Kind
+    /// Inline fixed-width storage so standard MAC/IPv4/IPv6/port endpoints
+    /// never allocate on the heap. Arbitrary-length custom endpoints fall back
+    /// to `.other`.
+    private enum Storage: Hashable, Sendable {
+        case mac(MACAddress)
+        case ipv4(IPv4Address)
+        case ipv6(IPv6Address)
+        case port(UInt16)
+        case other(Kind, [UInt8])
+    }
+
+    private let storage: Storage
+
+    public var kind: Kind {
+        switch storage {
+        case .mac: return .mac
+        case .ipv4: return .ipv4
+        case .ipv6: return .ipv6
+        case .port: return .port
+        case let .other(k, _): return k
+        }
+    }
+
     /// The raw address/port bytes, big-endian (network order) for ports.
-    public let bytes: [UInt8]
+    public var bytes: [UInt8] {
+        switch storage {
+        case let .mac(m): return m.bytes
+        case let .ipv4(v4): return v4.octets
+        case let .ipv6(v6): return v6.bytes
+        case let .port(p): return [UInt8(p >> 8), UInt8(p & 0xFF)]
+        case let .other(_, b): return b
+        }
+    }
 
     public init(kind: Kind, bytes: [UInt8]) {
-        self.kind = kind
-        self.bytes = bytes
+        switch kind {
+        case .mac where bytes.count == 6:
+            self.storage = .mac(MACAddress(bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]))
+        case .ipv4 where bytes.count == 4:
+            self.storage = .ipv4(IPv4Address(bytes[0], bytes[1], bytes[2], bytes[3]))
+        case .ipv6 where bytes.count == 16:
+            self.storage = .ipv6(IPv6Address(bytes)!)
+        case .port where bytes.count == 2:
+            self.storage = .port(UInt16(bytes[0]) << 8 | UInt16(bytes[1]))
+        default:
+            self.storage = .other(kind, bytes)
+        }
     }
 
     public init(_ mac: MACAddress) {
-        self.init(kind: .mac, bytes: mac.bytes)
+        self.storage = .mac(mac)
     }
 
     public init(_ address: IPv4Address) {
-        self.init(kind: .ipv4, bytes: address.octets)
+        self.storage = .ipv4(address)
     }
 
     public init(_ address: IPv6Address) {
-        self.init(kind: .ipv6, bytes: address.bytes)
+        self.storage = .ipv6(address)
     }
 
     /// A transport-port endpoint.
     public init(port: UInt16) {
-        self.init(kind: .port, bytes: [UInt8(port >> 8), UInt8(port & 0xFF)])
+        self.storage = .port(port)
     }
 
     /// The port value, for a `.port` endpoint.
     public var port: UInt16? {
-        guard kind == .port, bytes.count == 2 else { return nil }
-        return UInt16(bytes[0]) << 8 | UInt16(bytes[1])
+        if case let .port(p) = storage { return p }
+        return nil
     }
 
     /// Byte-lexicographic ordering (kind, then length, then bytes), used to
-    /// canonicalize flows into a direction-insensitive form.
+    /// canonicalize flows into a direction-insensitive form without allocating
+    /// for standard inline endpoints.
     static func precedes(_ lhs: Endpoint, _ rhs: Endpoint) -> Bool {
         if lhs.kind != rhs.kind { return lhs.kind < rhs.kind }
-        if lhs.bytes.count != rhs.bytes.count { return lhs.bytes.count < rhs.bytes.count }
-        for (left, right) in zip(lhs.bytes, rhs.bytes) where left != right { return left < right }
-        return false
+        switch (lhs.storage, rhs.storage) {
+        case let (.mac(a), .mac(b)): return a < b
+        case let (.ipv4(a), .ipv4(b)): return a < b
+        case let (.ipv6(a), .ipv6(b)): return a < b
+        case let (.port(a), .port(b)): return a < b
+        default:
+            let lb = lhs.bytes
+            let rb = rhs.bytes
+            if lb.count != rb.count { return lb.count < rb.count }
+            for (left, right) in zip(lb, rb) where left != right { return left < right }
+            return false
+        }
     }
 
     public var description: String {
-        switch kind {
-        case .mac:
-            return MACAddress(bytes)?.description ?? bytes.map { String(format: "%02x", $0) }.joined(separator: ":")
-        case .ipv4:
-            return IPv4Address(Data(bytes))?.description ?? "?"
-        case .ipv6:
-            return IPv6Address(Data(bytes))?.description ?? "?"
-        case .port:
-            return port.map(String.init) ?? "?"
+        switch storage {
+        case let .mac(m): return m.description
+        case let .ipv4(v4): return v4.description
+        case let .ipv6(v6): return v6.description
+        case let .port(p): return String(p)
+        case let .other(k, b):
+            switch k {
+            case .mac:
+                return b.map { String(format: "%02x", $0) }.joined(separator: ":")
+            case .ipv4, .ipv6, .port:
+                return "?"
+            }
         }
     }
 }

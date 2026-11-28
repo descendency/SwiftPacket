@@ -23,13 +23,14 @@ struct ASN1Element: Sendable {
     /// The complete element as encoded, identifier and length octets included.
     let raw: Data
 
-    // Universal tag numbers used by X.509.
+    // Universal tag numbers used by X.509, Kerberos, and LDAP.
     static let tagBoolean: UInt64 = 1
     static let tagInteger: UInt64 = 2
     static let tagBitString: UInt64 = 3
     static let tagOctetString: UInt64 = 4
     static let tagNull: UInt64 = 5
     static let tagObjectIdentifier: UInt64 = 6
+    static let tagEnumerated: UInt64 = 10
     static let tagUTF8String: UInt64 = 12
     static let tagSequence: UInt64 = 16
     static let tagSet: UInt64 = 17
@@ -38,11 +39,17 @@ struct ASN1Element: Sendable {
     static let tagIA5String: UInt64 = 22
     static let tagUTCTime: UInt64 = 23
     static let tagGeneralizedTime: UInt64 = 24
+    static let tagGeneralString: UInt64 = 27
     static let tagBMPString: UInt64 = 30
 
     /// Whether this is a universal-class element with the given tag.
     func isUniversal(_ tag: UInt64) -> Bool {
         elementClass == .universal && tagNumber == tag
+    }
+
+    /// Whether this is an application-class element with the given tag.
+    func isApplication(_ tag: UInt64) -> Bool {
+        elementClass == .application && tagNumber == tag
     }
 
     /// Whether this is a context-specific element with the given tag ([n]).
@@ -183,11 +190,24 @@ extension ASN1Element {
         return components.map(String.init).joined(separator: ".")
     }
 
-    /// The value of any of the ASN.1 string types X.509 names use.
+    /// Signed two's-complement value of an INTEGER or ENUMERATED element.
+    var signedIntValue: Int64? {
+        guard isUniversal(Self.tagInteger) || isUniversal(Self.tagEnumerated),
+            !content.isEmpty, content.count <= 8
+        else { return nil }
+        let first = content[content.startIndex]
+        var value: Int64 = (first & 0x80) != 0 ? -1 : 0
+        for byte in content {
+            value = (value << 8) | Int64(byte)
+        }
+        return value
+    }
+
+    /// The value of any of the ASN.1 string types X.509/Kerberos/LDAP use.
     var stringValue: String? {
         guard elementClass == .universal else { return nil }
         switch tagNumber {
-        case Self.tagUTF8String, Self.tagIA5String, Self.tagPrintableString:
+        case Self.tagUTF8String, Self.tagIA5String, Self.tagPrintableString, Self.tagGeneralString:
             return String(decoding: content, as: UTF8.self)
         case Self.tagTeletexString:
             // Approximated as Latin-1, which covers practically all real use.

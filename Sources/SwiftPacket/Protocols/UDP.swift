@@ -65,7 +65,8 @@ public struct UDPDecoder: LayerDecoder {
         case (_, 6081): return .geneve
         case (1701, _), (_, 1701): return .l2tp
         case (443, _), (_, 443):
-            return QUICDecoder.looksLikeQUICLongHeader(payload) ? .quic : .payload
+            if QUICDecoder.looksLikeQUICLongHeader(payload) { return .quic }
+            return DTLSDecoder.looksLikeDTLSRecord(payload) ? .dtls : .payload
         case (51820, _), (_, 51820): return .wireGuard
         case (1812, _), (_, 1812), (1813, _), (_, 1813): return .radius
         case (5060, _), (_, 5060): return .sip
@@ -74,7 +75,8 @@ public struct UDPDecoder: LayerDecoder {
         case (_, 514): return .syslog
         case (_, 2055): return .netflow
         case (_, 6343): return .sflow
-        default: return .payload
+        default:
+            return DTLSDecoder.looksLikeDTLSRecord(payload) ? .dtls : .payload
         }
     }
 

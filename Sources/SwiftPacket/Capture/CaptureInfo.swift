@@ -1,8 +1,17 @@
 import Cpcap
 import Foundation
 
+/// Packet direction reported by capture metadata (such as pcapng Enhanced
+/// Packet Block `epb_flags`).
+public enum PacketDirection: Sendable, Hashable {
+    /// Packet was received by the capturing interface.
+    case inbound
+    /// Packet was transmitted by the capturing interface.
+    case outbound
+}
+
 /// Metadata describing a single captured packet, mirroring libpcap's
-/// `struct pcap_pkthdr`.
+/// `struct pcap_pkthdr` plus optional pcapng Enhanced Packet Block metadata.
 public struct CaptureInfo: Hashable, Sendable {
     /// The time the packet was captured.
     public let timestamp: Date
@@ -16,10 +25,32 @@ public struct CaptureInfo: Hashable, Sendable {
     /// snapshot-length truncation.
     public let originalLength: Int
 
-    public init(timestamp: Date, captureLength: Int, originalLength: Int) {
+    /// PcapNG interface ID (`epb.interface_id`), when read from a pcapng
+    /// Enhanced Packet Block; `nil` for classic pcap or live libpcap captures.
+    public let interfaceID: UInt32?
+
+    /// Optional per-packet comment (`opt_comment`, code 1) from a pcapng
+    /// Enhanced Packet Block.
+    public let comment: String?
+
+    /// Optional packet direction (`epb_flags`, code 2) from a pcapng Enhanced
+    /// Packet Block.
+    public let direction: PacketDirection?
+
+    public init(
+        timestamp: Date,
+        captureLength: Int,
+        originalLength: Int,
+        interfaceID: UInt32? = nil,
+        comment: String? = nil,
+        direction: PacketDirection? = nil
+    ) {
         self.timestamp = timestamp
         self.captureLength = captureLength
         self.originalLength = originalLength
+        self.interfaceID = interfaceID
+        self.comment = comment
+        self.direction = direction
     }
 }
 

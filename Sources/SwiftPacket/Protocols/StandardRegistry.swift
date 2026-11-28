@@ -44,6 +44,7 @@ extension DecoderRegistry {
         registry.register(.lldp, decoder: LLDPDecoder())
         registry.register(.eapol, decoder: EAPOLDecoder())
         registry.register(.linuxSLL, decoder: LinuxSLLDecoder())
+        registry.register(.linuxSLL2, decoder: LinuxSLL2Decoder())
         registry.register(.pflog, decoder: PFLogDecoder())
 
         // Tunnels.
@@ -91,12 +92,14 @@ extension DecoderRegistry {
         registry.register(.geneve, decoder: GeneveDecoder())
         registry.register(.l2tp, decoder: L2TPDecoder())
         registry.register(.rudp, decoder: RUDPDecoder())
+        registry.register(.dtls, decoder: DTLSDecoder())
 
         registry.mapLink(.ethernet, to: .ethernet)
         registry.mapLink(.null, to: .loopback)
         registry.mapLink(.loop, to: .loopback)
         registry.mapLink(.raw, to: .rawIP)
         registry.mapLink(.linuxSLL, to: .linuxSLL)
+        registry.mapLink(.linuxSLL2, to: .linuxSLL2)
         registry.mapLink(.pflog, to: .pflog)
         registry.mapLink(.ieee80211, to: .dot11)
         registry.mapLink(.ieee80211Radio, to: .radiotap)

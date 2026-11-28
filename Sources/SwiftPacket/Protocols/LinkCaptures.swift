@@ -19,13 +19,9 @@ public struct LinuxSLL: Layer {
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
-}
 
-/// Decodes the 16-byte Linux SLL header.
-public struct LinuxSLLDecoder: LayerDecoder {
-    public init() {}
-
-    public func decode(_ data: Data) throws -> DecodeResult {
+    /// Concrete, non-boxing decode for ``StackDecoder``'s fast path.
+    static func decodeValue(_ data: Data) throws -> (LinuxSLL, NextDecode) {
         var reader = ByteReader(data)
         let packetType = try reader.readUInt16()
         let hardwareType = try reader.readUInt16()
@@ -44,10 +40,79 @@ public struct LinuxSLLDecoder: LayerDecoder {
         )
 
         if payload.isEmpty {
-            return DecodeResult(layer: layer, next: .done)
+            return (layer, .done)
         }
-        return DecodeResult(
-            layer: layer, next: .next(etherNextLayerType(for: protocolType), payload))
+        return (layer, .next(etherNextLayerType(for: protocolType), payload))
+    }
+}
+
+/// Decodes the 16-byte Linux SLL header.
+public struct LinuxSLLDecoder: LayerDecoder {
+    public init() {}
+
+    public func decode(_ data: Data) throws -> DecodeResult {
+        let (layer, next) = try LinuxSLL.decodeValue(data)
+        return DecodeResult(layer: layer, next: next)
+    }
+}
+
+/// A Linux "cooked" v2 capture header (`DLT_LINUX_SLL2`, 20 bytes) — what
+/// modern `tcpdump -i any` writes on Linux, adding a 32-bit interface index.
+public struct LinuxSLL2: Layer {
+    public static let layerType = LayerType.linuxSLL2
+
+    /// The EtherType of the payload (big-endian bytes 0..1).
+    public let protocolType: EtherType
+    /// The 1-based Linux interface index (`if_nametoindex`, bytes 4..7).
+    public let interfaceIndex: UInt32
+    /// The ARPHRD_* hardware type (1 = Ethernet, bytes 8..9).
+    public let hardwareType: UInt16
+    /// 0 = to us, 1 = broadcast, 2 = multicast, 3 = to another host, 4 = sent by us.
+    public let packetType: UInt8
+    /// The link-layer address, trimmed to its declared length (up to 8 bytes).
+    public let address: Data
+    public let payload: Data
+
+    fileprivate let header: Data
+    public var layerContents: Data { header }
+    public var layerPayload: Data { payload }
+
+    /// Concrete, non-boxing decode for ``StackDecoder``'s fast path.
+    static func decodeValue(_ data: Data) throws -> (LinuxSLL2, NextDecode) {
+        var reader = ByteReader(data)
+        let protocolType = EtherType(rawValue: try reader.readUInt16())
+        _ = try reader.readUInt16()  // reserved (MBZ)
+        let interfaceIndex = try reader.readUInt32()
+        let hardwareType = try reader.readUInt16()
+        let packetType = try reader.readUInt8()
+        let addressLength = Int(try reader.readUInt8())
+        let addressField = try reader.readBytes(8)
+
+        let payload = reader.readRemaining()
+        let layer = LinuxSLL2(
+            protocolType: protocolType,
+            interfaceIndex: interfaceIndex,
+            hardwareType: hardwareType,
+            packetType: packetType,
+            address: addressField.prefix(min(addressLength, 8)),
+            payload: payload,
+            header: data.prefix(20)
+        )
+
+        if payload.isEmpty {
+            return (layer, .done)
+        }
+        return (layer, .next(etherNextLayerType(for: protocolType), payload))
+    }
+}
+
+/// Decodes the 20-byte Linux SLL2 header (`DLT_LINUX_SLL2`).
+public struct LinuxSLL2Decoder: LayerDecoder {
+    public init() {}
+
+    public func decode(_ data: Data) throws -> DecodeResult {
+        let (layer, next) = try LinuxSLL2.decodeValue(data)
+        return DecodeResult(layer: layer, next: next)
     }
 }
 

@@ -38,6 +38,21 @@ public final class CaptureFileReader: PacketSource, Sendable {
         (try? CaptureFile.read(data)) ?? []
     }
 
+    /// All Interface Description Blocks (IDB) present in a pcapng file,
+    /// including `if_name`, `if_description`, `if_os`, and `if_tsresol`
+    /// (empty for classic `.pcap`).
+    public var interfaceDescriptions: [PcapNGInterfaceDescription] {
+        guard format == .pcapng else { return [] }
+        return (try? CaptureFile.readPcapNGFullMetadata(data).interfaceDescriptions) ?? []
+    }
+
+    /// All Interface Statistics Blocks (ISB) present in a pcapng file
+    /// (empty for classic `.pcap`).
+    public var interfaceStatistics: [PcapNGInterfaceStatistics] {
+        guard format == .pcapng else { return [] }
+        return (try? CaptureFile.readPcapNGFullMetadata(data).interfaceStatistics) ?? []
+    }
+
     /// All Name Resolution Block (NRB) host records present in a pcapng file
     /// (empty for classic `.pcap`).
     public var nameRecords: [PcapNGNameRecord] {

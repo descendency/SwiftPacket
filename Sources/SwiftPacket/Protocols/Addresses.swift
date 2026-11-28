@@ -1,19 +1,55 @@
 import Foundation
 
-/// A 48-bit IEEE 802 MAC address.
-public struct MACAddress: Hashable, Sendable, CustomStringConvertible {
-    /// The six address bytes, most-significant first.
-    public let bytes: [UInt8]
+/// A 48-bit IEEE 802 MAC address stored inline with zero heap allocation.
+public struct MACAddress: Hashable, Comparable, Sendable, CustomStringConvertible {
+    private let b0: UInt8
+    private let b1: UInt8
+    private let b2: UInt8
+    private let b3: UInt8
+    private let b4: UInt8
+    private let b5: UInt8
+
+    /// Creates an address directly from six inline octets, most-significant first.
+    public init(_ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8, _ b4: UInt8, _ b5: UInt8) {
+        self.b0 = b0
+        self.b1 = b1
+        self.b2 = b2
+        self.b3 = b3
+        self.b4 = b4
+        self.b5 = b5
+    }
+
+    /// Creates an address from a 48-bit big-endian integer (low 48 bits).
+    public init(rawValue: UInt64) {
+        self.b0 = UInt8((rawValue >> 40) & 0xFF)
+        self.b1 = UInt8((rawValue >> 32) & 0xFF)
+        self.b2 = UInt8((rawValue >> 24) & 0xFF)
+        self.b3 = UInt8((rawValue >> 16) & 0xFF)
+        self.b4 = UInt8((rawValue >> 8) & 0xFF)
+        self.b5 = UInt8(rawValue & 0xFF)
+    }
 
     /// Creates an address from exactly six bytes, or `nil` otherwise.
     public init?(_ bytes: [UInt8]) {
         guard bytes.count == 6 else { return nil }
-        self.bytes = bytes
+        self.b0 = bytes[0]
+        self.b1 = bytes[1]
+        self.b2 = bytes[2]
+        self.b3 = bytes[3]
+        self.b4 = bytes[4]
+        self.b5 = bytes[5]
     }
 
     /// Creates an address from exactly six bytes of `data`, or `nil` otherwise.
     public init?(_ data: Data) {
-        self.init(Array(data))
+        guard data.count == 6 else { return nil }
+        let base = data.startIndex
+        self.b0 = data[base]
+        self.b1 = data[base + 1]
+        self.b2 = data[base + 2]
+        self.b3 = data[base + 3]
+        self.b4 = data[base + 4]
+        self.b5 = data[base + 5]
     }
 
     /// Parses a colon- or hyphen-separated MAC address such as
@@ -30,42 +66,66 @@ public struct MACAddress: Hashable, Sendable, CustomStringConvertible {
         }
         let parts = string.split(separator: separator, omittingEmptySubsequences: false)
         guard parts.count == 6 else { return nil }
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(6)
-        for part in parts {
+        var octets: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0)
+        for (idx, part) in parts.enumerated() {
             guard part.count == 2,
                 part.allSatisfy({ $0.isASCII && $0.isHexDigit }),
                 let octet = UInt8(part, radix: 16)
             else { return nil }
-            bytes.append(octet)
+            switch idx {
+            case 0: octets.0 = octet
+            case 1: octets.1 = octet
+            case 2: octets.2 = octet
+            case 3: octets.3 = octet
+            case 4: octets.4 = octet
+            default: octets.5 = octet
+            }
         }
-        self.bytes = bytes
+        self.b0 = octets.0
+        self.b1 = octets.1
+        self.b2 = octets.2
+        self.b3 = octets.3
+        self.b4 = octets.4
+        self.b5 = octets.5
+    }
+
+    /// The six address bytes, most-significant first.
+    public var bytes: [UInt8] { [b0, b1, b2, b3, b4, b5] }
+
+    /// The address packed into the low 48 bits of a `UInt64`, big-endian.
+    public var rawValue: UInt64 {
+        UInt64(b0) << 40 | UInt64(b1) << 32 | UInt64(b2) << 24
+            | UInt64(b3) << 16 | UInt64(b4) << 8 | UInt64(b5)
     }
 
     /// The broadcast address `ff:ff:ff:ff:ff:ff`.
-    public static let broadcast = MACAddress([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])!
+    public static let broadcast = MACAddress(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
 
     /// The all-zeros address `00:00:00:00:00:00`.
-    public static let zero = MACAddress([0, 0, 0, 0, 0, 0])!
+    public static let zero = MACAddress(0, 0, 0, 0, 0, 0)
 
     /// Whether this is the broadcast address (`ff:ff:ff:ff:ff:ff`).
     public var isBroadcast: Bool { self == .broadcast }
 
     /// Whether the I/G (multicast) bit is set (least-significant bit of the
     /// first octet). Note that broadcast is also multicast per IEEE 802.
-    public var isMulticast: Bool { (bytes[0] & 0x01) != 0 }
+    public var isMulticast: Bool { (b0 & 0x01) != 0 }
 
     /// Whether the U/L (locally administered) bit is set (second-least-significant
     /// bit of the first octet).
-    public var isLocallyAdministered: Bool { (bytes[0] & 0x02) != 0 }
+    public var isLocallyAdministered: Bool { (b0 & 0x02) != 0 }
+
+    public static func < (lhs: MACAddress, rhs: MACAddress) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
 
     public var description: String {
-        bytes.map { String(format: "%02x", $0) }.joined(separator: ":")
+        String(format: "%02x:%02x:%02x:%02x:%02x:%02x", b0, b1, b2, b3, b4, b5)
     }
 }
 
-/// A 32-bit IPv4 address.
-public struct IPv4Address: Hashable, Sendable, CustomStringConvertible {
+/// A 32-bit IPv4 address stored inline as a `UInt32`.
+public struct IPv4Address: Hashable, Comparable, Sendable, CustomStringConvertible {
     /// The address as a host-order integer, first octet in the most-significant byte.
     public let rawValue: UInt32
 
@@ -81,9 +141,10 @@ public struct IPv4Address: Hashable, Sendable, CustomStringConvertible {
     /// Creates an address from exactly four bytes of `data`, or `nil` otherwise.
     public init?(_ data: Data) {
         guard data.count == 4 else { return nil }
-        var value: UInt32 = 0
-        for byte in data { value = value << 8 | UInt32(byte) }
-        self.rawValue = value
+        let b = data.startIndex
+        self.rawValue =
+            UInt32(data[b]) << 24 | UInt32(data[b + 1]) << 16
+            | UInt32(data[b + 2]) << 8 | UInt32(data[b + 3])
     }
 
     /// The four octets, most-significant first.
@@ -141,8 +202,16 @@ public struct IPv4Address: Hashable, Sendable, CustomStringConvertible {
         self.rawValue = value
     }
 
+    public static func < (lhs: IPv4Address, rhs: IPv4Address) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
     public var description: String {
-        octets.map(String.init).joined(separator: ".")
+        let a = (rawValue >> 24) & 0xFF
+        let b = (rawValue >> 16) & 0xFF
+        let c = (rawValue >> 8) & 0xFF
+        let d = rawValue & 0xFF
+        return "\(a).\(b).\(c).\(d)"
     }
 }
 
@@ -183,41 +252,77 @@ public struct IPv4Prefix: Hashable, Sendable, CustomStringConvertible {
     public var description: String { "\(networkAddress)/\(prefixLength)" }
 }
 
-/// A 128-bit IPv6 address.
-public struct IPv6Address: Hashable, Sendable, CustomStringConvertible {
-    /// The sixteen address bytes, most-significant first.
-    public let bytes: [UInt8]
+/// A 128-bit IPv6 address stored inline as two big-endian `UInt64` words with
+/// zero heap allocation.
+public struct IPv6Address: Hashable, Comparable, Sendable, CustomStringConvertible {
+    /// The upper 64 bits (network prefix half, bytes 0..7 in big-endian bit order).
+    public let high: UInt64
+    /// The lower 64 bits (interface identifier half, bytes 8..15 in big-endian bit order).
+    public let low: UInt64
+
+    /// Creates an address directly from two big-endian 64-bit halves.
+    public init(high: UInt64, low: UInt64) {
+        self.high = high
+        self.low = low
+    }
 
     /// Creates an address from exactly sixteen bytes, or `nil` otherwise.
     public init?(_ bytes: [UInt8]) {
         guard bytes.count == 16 else { return nil }
-        self.bytes = bytes
+        var hi: UInt64 = 0
+        var lo: UInt64 = 0
+        for i in 0..<8 { hi = (hi << 8) | UInt64(bytes[i]) }
+        for i in 8..<16 { lo = (lo << 8) | UInt64(bytes[i]) }
+        self.high = hi
+        self.low = lo
     }
 
     /// Creates an address from exactly sixteen bytes of `data`, or `nil` otherwise.
     public init?(_ data: Data) {
         guard data.count == 16 else { return nil }
-        self.bytes = Array(data)
+        let base = data.startIndex
+        var hi: UInt64 = 0
+        var lo: UInt64 = 0
+        for i in 0..<8 { hi = (hi << 8) | UInt64(data[base + i]) }
+        for i in 8..<16 { lo = (lo << 8) | UInt64(data[base + i]) }
+        self.high = hi
+        self.low = lo
+    }
+
+    /// The sixteen address bytes, most-significant first.
+    public var bytes: [UInt8] {
+        [
+            UInt8((high >> 56) & 0xFF), UInt8((high >> 48) & 0xFF),
+            UInt8((high >> 40) & 0xFF), UInt8((high >> 32) & 0xFF),
+            UInt8((high >> 24) & 0xFF), UInt8((high >> 16) & 0xFF),
+            UInt8((high >> 8) & 0xFF), UInt8(high & 0xFF),
+            UInt8((low >> 56) & 0xFF), UInt8((low >> 48) & 0xFF),
+            UInt8((low >> 40) & 0xFF), UInt8((low >> 32) & 0xFF),
+            UInt8((low >> 24) & 0xFF), UInt8((low >> 16) & 0xFF),
+            UInt8((low >> 8) & 0xFF), UInt8(low & 0xFF),
+        ]
     }
 
     /// The unspecified address `::`.
-    public static let any = IPv6Address([UInt8](repeating: 0, count: 16))!
+    public static let any = IPv6Address(high: 0, low: 0)
     /// The loopback address `::1`.
-    public static let loopback = IPv6Address([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])!
+    public static let loopback = IPv6Address(high: 0, low: 1)
 
     /// Whether this is `::`.
-    public var isUnspecified: Bool { bytes.allSatisfy { $0 == 0 } }
+    public var isUnspecified: Bool { high == 0 && low == 0 }
     /// Whether this is `::1`.
-    public var isLoopback: Bool { self == .loopback }
+    public var isLoopback: Bool { high == 0 && low == 1 }
     /// Whether this falls in link-local `fe80::/10`.
-    public var isLinkLocal: Bool { bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 }
+    public var isLinkLocal: Bool { (high & 0xFFC0_0000_0000_0000) == 0xFE80_0000_0000_0000 }
     /// Whether this falls in unique-local `fc00::/7` (RFC 4193).
-    public var isUniqueLocal: Bool { (bytes[0] & 0xFE) == 0xFC }
+    public var isUniqueLocal: Bool { (high & 0xFE00_0000_0000_0000) == 0xFC00_0000_0000_0000 }
     /// Whether this falls in multicast `ff00::/8`.
-    public var isMulticast: Bool { bytes[0] == 0xFF }
+    public var isMulticast: Bool { (high >> 56) == 0xFF }
     /// Whether this is an IPv4-mapped address (`::ffff:0:0/96`).
-    public var isIPv4Mapped: Bool {
-        bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
+    public var isIPv4Mapped: Bool { high == 0 && (low >> 32) == 0x0000_FFFF }
+
+    public static func < (lhs: IPv6Address, rhs: IPv6Address) -> Bool {
+        lhs.high != rhs.high ? lhs.high < rhs.high : lhs.low < rhs.low
     }
 
     /// Parses a textual IPv6 address such as `"2001:db8::1"` — including `::`
@@ -238,9 +343,8 @@ public struct IPv6Address: Hashable, Sendable, CustomStringConvertible {
                     guard allowTrailingIPv4, index == tokens.count - 1,
                         let v4 = IPv4Address(string: String(token))
                     else { return nil }
-                    let octets = v4.octets
-                    result.append(UInt16(octets[0]) << 8 | UInt16(octets[1]))
-                    result.append(UInt16(octets[2]) << 8 | UInt16(octets[3]))
+                    result.append(UInt16((v4.rawValue >> 16) & 0xFFFF))
+                    result.append(UInt16(v4.rawValue & 0xFFFF))
                 } else {
                     guard token.count >= 1, token.count <= 4,
                         token.allSatisfy({ $0.isASCII && $0.isHexDigit }),
@@ -266,23 +370,23 @@ public struct IPv6Address: Hashable, Sendable, CustomStringConvertible {
         }
         guard allGroups.count == 8 else { return nil }
 
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(16)
-        for group in allGroups {
-            bytes.append(UInt8(group >> 8))
-            bytes.append(UInt8(group & 0xFF))
-        }
-        self.bytes = bytes
+        self.high =
+            UInt64(allGroups[0]) << 48 | UInt64(allGroups[1]) << 32
+            | UInt64(allGroups[2]) << 16 | UInt64(allGroups[3])
+        self.low =
+            UInt64(allGroups[4]) << 48 | UInt64(allGroups[5]) << 32
+            | UInt64(allGroups[6]) << 16 | UInt64(allGroups[7])
     }
 
     /// The address formatted per RFC 5952, compressing the longest run of zero
     /// groups to `::`.
     public var description: String {
-        var groups = [UInt16]()
-        groups.reserveCapacity(8)
-        for index in stride(from: 0, to: 16, by: 2) {
-            groups.append(UInt16(bytes[index]) << 8 | UInt16(bytes[index + 1]))
-        }
+        let groups: [UInt16] = [
+            UInt16((high >> 48) & 0xFFFF), UInt16((high >> 32) & 0xFFFF),
+            UInt16((high >> 16) & 0xFFFF), UInt16(high & 0xFFFF),
+            UInt16((low >> 48) & 0xFFFF), UInt16((low >> 32) & 0xFFFF),
+            UInt16((low >> 16) & 0xFFFF), UInt16(low & 0xFFFF),
+        ]
 
         // Locate the longest run of consecutive zero groups (length >= 2).
         var bestStart = -1
@@ -315,17 +419,24 @@ public struct IPv6Address: Hashable, Sendable, CustomStringConvertible {
     }
 }
 
-/// An IPv6 CIDR prefix such as `2001:db8::/32`.
+/// An IPv6 CIDR prefix such as `2001:db8::/32` with zero-allocation bitwise
+/// membership checks.
 public struct IPv6Prefix: Hashable, Sendable, CustomStringConvertible {
     /// The canonical masked network address.
     public let networkAddress: IPv6Address
     /// Prefix length in bits (`0...128`).
     public let prefixLength: UInt8
 
+    private let maskHigh: UInt64
+    private let maskLow: UInt64
+
     public init?(address: IPv6Address, prefixLength: UInt8) {
         guard prefixLength <= 128 else { return nil }
         self.prefixLength = prefixLength
-        self.networkAddress = IPv6Address(Self.masked(address.bytes, bits: Int(prefixLength)))!
+        let (mHi, mLo) = Self.masks(for: prefixLength)
+        self.maskHigh = mHi
+        self.maskLow = mLo
+        self.networkAddress = IPv6Address(high: address.high & mHi, low: address.low & mLo)
     }
 
     public init?(string: String) {
@@ -338,45 +449,51 @@ public struct IPv6Prefix: Hashable, Sendable, CustomStringConvertible {
         self.init(address: address, prefixLength: length)
     }
 
-    /// Whether `address` falls within this prefix.
+    /// Whether `address` falls within this prefix (zero heap allocations).
     public func contains(_ address: IPv6Address) -> Bool {
-        Self.masked(address.bytes, bits: Int(prefixLength)) == networkAddress.bytes
+        (address.high & maskHigh) == networkAddress.high
+            && (address.low & maskLow) == networkAddress.low
     }
 
-    private static func masked(_ bytes: [UInt8], bits: Int) -> [UInt8] {
-        var result = [UInt8](repeating: 0, count: 16)
-        let fullBytes = bits / 8
-        let remainingBits = bits % 8
-        for i in 0..<fullBytes { result[i] = bytes[i] }
-        if remainingBits > 0, fullBytes < 16 {
-            let mask: UInt8 = 0xFF << (8 - remainingBits)
-            result[fullBytes] = bytes[fullBytes] & mask
+    private static func masks(for bits: UInt8) -> (UInt64, UInt64) {
+        switch bits {
+        case 0:
+            return (0, 0)
+        case 1..<64:
+            return (UInt64.max << (64 - bits), 0)
+        case 64:
+            return (UInt64.max, 0)
+        case 65..<128:
+            return (UInt64.max, UInt64.max << (128 - bits))
+        default:
+            return (UInt64.max, UInt64.max)
         }
-        return result
     }
 
     public var description: String { "\(networkAddress)/\(prefixLength)" }
 }
 
 extension ByteReader {
-    /// Reads a six-byte MAC address.
+    /// Reads a six-byte MAC address inline with zero heap allocations.
     mutating func readMACAddress() throws -> MACAddress {
-        guard let mac = MACAddress(try readBytes(6)) else {
-            throw DecodingError.malformed("MAC address")
-        }
-        return mac
+        let b0 = try readUInt8()
+        let b1 = try readUInt8()
+        let b2 = try readUInt8()
+        let b3 = try readUInt8()
+        let b4 = try readUInt8()
+        let b5 = try readUInt8()
+        return MACAddress(b0, b1, b2, b3, b4, b5)
     }
 
-    /// Reads a four-byte IPv4 address.
+    /// Reads a four-byte IPv4 address inline with zero heap allocations.
     mutating func readIPv4Address() throws -> IPv4Address {
         IPv4Address(rawValue: try readUInt32())
     }
 
-    /// Reads a sixteen-byte IPv6 address.
+    /// Reads a sixteen-byte IPv6 address inline with zero heap allocations.
     mutating func readIPv6Address() throws -> IPv6Address {
-        guard let ip = IPv6Address(try readBytes(16)) else {
-            throw DecodingError.malformed("IPv6 address")
-        }
-        return ip
+        let high = try readUInt64()
+        let low = try readUInt64()
+        return IPv6Address(high: high, low: low)
     }
 }

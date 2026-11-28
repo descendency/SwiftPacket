@@ -27,6 +27,10 @@ public struct TLSRecord: Sendable {
     public var isApplicationData: Bool { contentType == 23 }
     public var isAlert: Bool { contentType == 21 }
     public var isChangeCipherSpec: Bool { contentType == 20 }
+    /// Whether the entire declared fragment was present in the input buffer.
+    public var isComplete: Bool { fragment.count == declaredLength }
+    /// Total on-wire byte length of this record (5-byte header + ``declaredLength``).
+    public var wireLength: Int { 5 + declaredLength }
 }
 
 /// A parsed TLS alert record (content type 21, RFC 8446 §6).
@@ -67,6 +71,201 @@ public struct TLSAlert: Sendable, Hashable {
     }
 }
 
+/// Standalone lookup for standard TLS/DTLS protocol version names.
+public enum TLSVersion {
+    /// Human-readable name for a 16-bit TLS/DTLS protocol version
+    /// (`0x0300`…`0x0304`, DTLS `0xFEFF`/`0xFEFD`/`0xFEFC`), falling back to
+    /// uppercase hex (`"0xXXXX"`).
+    public static func name(for version: UInt16) -> String {
+        switch version {
+        case 0x0300: return "SSL 3.0"
+        case 0x0301: return "TLS 1.0"
+        case 0x0302: return "TLS 1.1"
+        case 0x0303: return "TLS 1.2"
+        case 0x0304: return "TLS 1.3"
+        case 0xFEFF: return "DTLS 1.0"
+        case 0xFEFD: return "DTLS 1.2"
+        case 0xFEFC: return "DTLS 1.3"
+        default: return String(format: "0x%04X", version)
+        }
+    }
+}
+
+/// Standalone lookup for standard IANA TLS cipher-suite names.
+public enum TLSCipherSuite {
+    /// Human-readable name for common TLS 1.3 and TLS 1.2 IANA cipher suites,
+    /// falling back to uppercase hex (`"0xXXXX"`).
+    public static func name(for suite: UInt16) -> String {
+        switch suite {
+        case 0x1301: return "TLS_AES_128_GCM_SHA256"
+        case 0x1302: return "TLS_AES_256_GCM_SHA384"
+        case 0x1303: return "TLS_CHACHA20_POLY1305_SHA256"
+        case 0x1304: return "TLS_AES_128_CCM_SHA256"
+        case 0x1305: return "TLS_AES_128_CCM_8_SHA256"
+        case 0x002F: return "TLS_RSA_WITH_AES_128_CBC_SHA"
+        case 0x0035: return "TLS_RSA_WITH_AES_256_CBC_SHA"
+        case 0x003C: return "TLS_RSA_WITH_AES_128_CBC_SHA256"
+        case 0x003D: return "TLS_RSA_WITH_AES_256_CBC_SHA256"
+        case 0x009C: return "TLS_RSA_WITH_AES_128_GCM_SHA256"
+        case 0x009D: return "TLS_RSA_WITH_AES_256_GCM_SHA384"
+        case 0x009E: return "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256"
+        case 0x009F: return "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384"
+        case 0xC009: return "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"
+        case 0xC00A: return "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA"
+        case 0xC013: return "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"
+        case 0xC014: return "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA"
+        case 0xC023: return "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"
+        case 0xC024: return "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384"
+        case 0xC027: return "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"
+        case 0xC028: return "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384"
+        case 0xC02B: return "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+        case 0xC02C: return "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+        case 0xC02F: return "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+        case 0xC030: return "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+        case 0xCCA8: return "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+        case 0xCCA9: return "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
+        case 0xCCAA: return "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+        default: return String(format: "0x%04X", suite)
+        }
+    }
+}
+
+/// Decoded QUIC transport parameters carried in TLS extension `0x0039`
+/// (RFC 9001 §8.2 / RFC 9000 §18.2), exposing structured fields and ordered
+/// parameter IDs for QUIC client fingerprinting (such as CYU).
+public struct QUICTransportParameters: Sendable, Hashable {
+    /// One raw `(id, value)` transport parameter entry.
+    public struct RawParameter: Sendable, Hashable {
+        public let id: UInt64
+        public let value: Data
+
+        public init(id: UInt64, value: Data) {
+            self.id = id
+            self.value = value
+        }
+    }
+
+    /// Parameter IDs in wire order (input to CYU fingerprinting).
+    public let parameterIDs: [UInt64]
+    public let originalDestinationConnectionID: Data?
+    public let maxIdleTimeout: UInt64?
+    public let maxUDPPayloadSize: UInt64?
+    public let initialMaxData: UInt64?
+    public let initialMaxStreamDataBidiLocal: UInt64?
+    public let initialMaxStreamDataBidiRemote: UInt64?
+    public let initialMaxStreamDataUni: UInt64?
+    public let initialMaxStreamsBidi: UInt64?
+    public let initialMaxStreamsUni: UInt64?
+    public let ackDelayExponent: UInt64?
+    public let maxAckDelay: UInt64?
+    public let disableActiveMigration: Bool
+    public let activeConnectionIDLimit: UInt64?
+    public let initialSourceConnectionID: Data?
+    public let retrySourceConnectionID: Data?
+    public let rawParameters: [RawParameter]
+
+    /// Parses RFC 9000 §18.2 QUIC transport parameters from the body of TLS
+    /// extension `0x0039` (or draft `0xFFA5`).
+    public static func parse(_ data: Data) -> QUICTransportParameters {
+        var reader = ByteReader(data)
+        var ids: [UInt64] = []
+        var raw: [RawParameter] = []
+        var origDCID: Data?
+        var maxIdle: UInt64?
+        var maxUDP: UInt64?
+        var maxData: UInt64?
+        var maxBidiLocal: UInt64?
+        var maxBidiRemote: UInt64?
+        var maxUni: UInt64?
+        var maxStreamsBidi: UInt64?
+        var maxStreamsUni: UInt64?
+        var ackDelayExp: UInt64?
+        var maxAckDelay: UInt64?
+        var disableMigration = false
+        var activeCIDLimit: UInt64?
+        var initSCID: Data?
+        var retrySCID: Data?
+
+        func readVarInt(_ r: inout ByteReader) -> UInt64? {
+            guard let first = try? r.readUInt8() else { return nil }
+            let prefix = first >> 6
+            let length = 1 << prefix
+            var value = UInt64(first & 0x3F)
+            for _ in 1..<length {
+                guard let b = try? r.readUInt8() else { return nil }
+                value = (value << 8) | UInt64(b)
+            }
+            return value
+        }
+
+        func varIntValue(_ slice: Data) -> UInt64? {
+            var r = ByteReader(slice)
+            return readVarInt(&r)
+        }
+
+        while !reader.isAtEnd {
+            guard let id = readVarInt(&reader),
+                let len = readVarInt(&reader),
+                len <= UInt64(reader.remaining),
+                let value = try? reader.readBytes(Int(len))
+            else { break }
+            let valData = Data(value)
+            ids.append(id)
+            raw.append(RawParameter(id: id, value: valData))
+
+            switch id {
+            case 0x00: origDCID = valData
+            case 0x01: maxIdle = varIntValue(valData)
+            case 0x03: maxUDP = varIntValue(valData)
+            case 0x04: maxData = varIntValue(valData)
+            case 0x05: maxBidiLocal = varIntValue(valData)
+            case 0x06: maxBidiRemote = varIntValue(valData)
+            case 0x07: maxUni = varIntValue(valData)
+            case 0x08: maxStreamsBidi = varIntValue(valData)
+            case 0x09: maxStreamsUni = varIntValue(valData)
+            case 0x0A: ackDelayExp = varIntValue(valData)
+            case 0x0B: maxAckDelay = varIntValue(valData)
+            case 0x0C: disableMigration = true
+            case 0x0E: activeCIDLimit = varIntValue(valData)
+            case 0x0F: initSCID = valData
+            case 0x10: retrySCID = valData
+            default: break
+            }
+        }
+
+        return QUICTransportParameters(
+            parameterIDs: ids,
+            originalDestinationConnectionID: origDCID,
+            maxIdleTimeout: maxIdle,
+            maxUDPPayloadSize: maxUDP,
+            initialMaxData: maxData,
+            initialMaxStreamDataBidiLocal: maxBidiLocal,
+            initialMaxStreamDataBidiRemote: maxBidiRemote,
+            initialMaxStreamDataUni: maxUni,
+            initialMaxStreamsBidi: maxStreamsBidi,
+            initialMaxStreamsUni: maxStreamsUni,
+            ackDelayExponent: ackDelayExp,
+            maxAckDelay: maxAckDelay,
+            disableActiveMigration: disableMigration,
+            activeConnectionIDLimit: activeCIDLimit,
+            initialSourceConnectionID: initSCID,
+            retrySourceConnectionID: retrySCID,
+            rawParameters: raw)
+    }
+
+    /// Raw CYU fingerprint string (`"<version>,<param_id_1>-<param_id_2>-..."`)
+    /// combining the QUIC version and ordered transport parameter IDs.
+    public func cyuString(version: UInt32) -> String {
+        let idList = parameterIDs.map { String($0, radix: 16) }.joined(separator: "-")
+        return "\(version),\(idList)"
+    }
+
+    /// MD5 CYU fingerprint hash for this QUIC client's transport parameters.
+    public func cyu(version: UInt32) -> String {
+        md5Hex(cyuString(version: version))
+    }
+}
+
 /// A parsed TLS ClientHello, with the fields a network monitor wants: SNI,
 /// ALPN, and the JA3/JA4 ingredients.
 public struct TLSClientHello: Sendable {
@@ -91,6 +290,19 @@ public struct TLSClientHello: Sendable {
     public let signatureAlgorithms: [UInt16]
     /// Named groups offered in the TLS 1.3 `key_share` extension (51).
     public let keyShareGroups: [UInt16]
+    /// Decoded QUIC transport parameters from extension `0x0039` (RFC 9001), if present.
+    public let quicTransportParameters: QUICTransportParameters?
+
+    /// Parses a raw TLS/DTLS ClientHello handshake body (everything after the
+    /// 4-byte TLS handshake header or 12-byte DTLS handshake header).
+    ///
+    /// - Parameters:
+    ///   - body: The ClientHello body starting at `legacy_version`.
+    ///   - isDTLS: Set `true` for DTLS ClientHellos, which include a variable-length
+    ///     `cookie` vector immediately after `legacy_session_id`.
+    public static func parse(_ body: Data, isDTLS: Bool = false) -> TLSClientHello? {
+        TLSDecoder.parseClientHello(body, isDTLS: isDTLS)
+    }
 
     /// The JA3 fingerprint input string
     /// (`version,ciphers,extensions,groups,pointFormats`, GREASE excluded).
@@ -104,6 +316,12 @@ public struct TLSClientHello: Sendable {
 
     /// The JA3 fingerprint: the MD5 of ``ja3String``, as lowercase hex.
     public var ja3: String { md5Hex(ja3String) }
+
+    /// Human-readable name of the highest offered version (or ``legacyVersion``).
+    public var versionName: String {
+        let best = supportedVersions.filter { !isGREASE($0) }.max() ?? legacyVersion
+        return TLS.versionName(for: best)
+    }
 }
 
 /// A parsed TLS ServerHello (or TLS 1.3 HelloRetryRequest).
@@ -129,6 +347,14 @@ public struct TLSServerHello: Sendable {
     public let supportedVersion: UInt16?
     /// The selected key_share group (extension 51), when present (TLS 1.3).
     public let keyShareGroup: UInt16?
+    /// Decoded QUIC transport parameters from extension `0x0039` (if present).
+    public let quicTransportParameters: QUICTransportParameters?
+
+    /// Parses a raw TLS/DTLS ServerHello handshake body (everything after the
+    /// handshake message header, starting at `legacy_version`).
+    public static func parse(_ body: Data) -> TLSServerHello? {
+        TLSDecoder.parseServerHello(body)
+    }
 
     /// Whether this ServerHello is actually a TLS 1.3 HelloRetryRequest (RFC 8446 §4.1.3).
     public var isHelloRetryRequest: Bool { random == Self.helloRetryRequestRandom }
@@ -136,6 +362,12 @@ public struct TLSServerHello: Sendable {
     /// The version actually negotiated: the supported_versions extension when
     /// present, the legacy field otherwise.
     public var negotiatedVersion: UInt16 { supportedVersion ?? legacyVersion }
+
+    /// Human-readable name of ``negotiatedVersion`` (e.g. `"TLS 1.3"`).
+    public var negotiatedVersionName: String { TLS.versionName(for: negotiatedVersion) }
+
+    /// Human-readable name of ``cipherSuite`` (e.g. `"TLS_AES_128_GCM_SHA256"`).
+    public var cipherSuiteName: String { TLS.cipherSuiteName(for: cipherSuite) }
 
     /// The JA3S fingerprint input string (`version,cipher,extensions`).
     public var ja3sString: String {
@@ -176,6 +408,21 @@ public struct TLS: Layer {
 
     /// The server name (SNI) from the ClientHello, if this is one.
     public var serverName: String? { clientHello?.serverName }
+
+    /// Total bytes consumed from the input buffer by the parsed TLS records.
+    public var consumedBytes: Int { bytes.count }
+
+    /// Human-readable name for a 16-bit TLS protocol version (`0x0300`…`0x0304`),
+    /// falling back to uppercase hex (`"0xXXXX"`). Delegates to ``TLSVersion/name(for:)``.
+    public static func versionName(for version: UInt16) -> String {
+        TLSVersion.name(for: version)
+    }
+
+    /// Human-readable name for common TLS 1.3 and TLS 1.2 IANA cipher suites,
+    /// falling back to uppercase hex (`"0xXXXX"`). Delegates to ``TLSCipherSuite/name(for:)``.
+    public static func cipherSuiteName(for suite: UInt16) -> String {
+        TLSCipherSuite.name(for: suite)
+    }
 }
 
 /// Decodes TLS records from a TCP payload — or, via ``parse(_:)``, from a
@@ -271,7 +518,14 @@ public struct TLSDecoder: LayerDecoder {
             let body = try handshake.readBytes(length)
             switch messageType {
             case 1: clientHello = clientHello ?? Self.parseClientHello(body)
-            case 2: serverHello = serverHello ?? Self.parseServerHello(body)
+            case 2:
+                // Prefer a real ServerHello over an earlier HelloRetryRequest
+                // when both appear in the same stream buffer.
+                if serverHello == nil || serverHello?.isHelloRetryRequest == true {
+                    if let parsed = Self.parseServerHello(body) {
+                        serverHello = parsed
+                    }
+                }
             case 11:
                 if certificateDERs.isEmpty {
                     certificateDERs = Self.parseCertificateMessage(body)
@@ -312,9 +566,16 @@ public struct TLSDecoder: LayerDecoder {
         return (version, random, sessionID)
     }
 
-    static func parseClientHello(_ body: Data) -> TLSClientHello? {
+    static func parseClientHello(_ body: Data, isDTLS: Bool = false) -> TLSClientHello? {
         var reader = ByteReader(body)
         guard let prefix = parseHelloPrefix(&reader) else { return nil }
+
+        // DTLS ClientHello inserts `opaque cookie<0..2^8-1>` after session_id.
+        if isDTLS {
+            guard let cookieLen = try? reader.readUInt8(),
+                (try? reader.skip(Int(cookieLen))) != nil
+            else { return nil }
+        }
 
         guard
             let cipherSuitesLength = try? reader.readUInt16(),
@@ -337,6 +598,7 @@ public struct TLSDecoder: LayerDecoder {
         var supportedVersions: [UInt16] = []
         var signatureAlgorithms: [UInt16] = []
         var keyShareGroups: [UInt16] = []
+        var quicTransportParams: QUICTransportParameters?
 
         for (type, content) in parseExtensions(&reader) {
             extensionTypes.append(type)
@@ -398,6 +660,8 @@ public struct TLSDecoder: LayerDecoder {
                         keyShareGroups.append(group)
                     }
                 }
+            case 0x0039, 0xFFA5:  // quic_transport_parameters (RFC 9001 / legacy draft)
+                quicTransportParams = QUICTransportParameters.parse(content)
             default:
                 break
             }
@@ -416,7 +680,8 @@ public struct TLSDecoder: LayerDecoder {
             ecPointFormats: ecPointFormats,
             supportedVersions: supportedVersions,
             signatureAlgorithms: signatureAlgorithms,
-            keyShareGroups: keyShareGroups
+            keyShareGroups: keyShareGroups,
+            quicTransportParameters: quicTransportParams
         )
     }
 
@@ -431,6 +696,7 @@ public struct TLSDecoder: LayerDecoder {
         var alpnProtocol: String?
         var supportedVersion: UInt16?
         var keyShareGroup: UInt16?
+        var quicTransportParams: QUICTransportParameters?
 
         for (type, content) in parseExtensions(&reader) {
             extensionTypes.append(type)
@@ -451,6 +717,8 @@ public struct TLSDecoder: LayerDecoder {
                 supportedVersion = try? ext.readUInt16()
             case 51:  // key_share (server form): group(2) [+ key_exchange_len(2) + bytes]
                 keyShareGroup = try? ext.readUInt16()
+            case 0x0039, 0xFFA5:
+                quicTransportParams = QUICTransportParameters.parse(content)
             default:
                 break
             }
@@ -465,7 +733,8 @@ public struct TLSDecoder: LayerDecoder {
             extensionTypes: extensionTypes,
             alpnProtocol: alpnProtocol,
             supportedVersion: supportedVersion,
-            keyShareGroup: keyShareGroup
+            keyShareGroup: keyShareGroup,
+            quicTransportParameters: quicTransportParams
         )
     }
 

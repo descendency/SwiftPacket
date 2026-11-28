@@ -1,5 +1,36 @@
 import Foundation
 
+/// One parsed TCP header option (RFC 9293 §3.1).
+public struct TCPOption: Sendable, Hashable {
+    /// Option kind (1 = NOP, 2 = MSS, 3 = Window Scale, 4 = SACK Permitted,
+    /// 8 = Timestamps, …).
+    public let kind: UInt8
+    /// Option value bytes (excluding the kind and length bytes; empty for NOP).
+    public let data: Data
+
+    public init(kind: UInt8, data: Data = Data()) {
+        self.kind = kind
+        self.data = data
+    }
+}
+
+/// The nine TCP control flag bits in wire header order (bit 0 = FIN … bit 8 = NS),
+/// so `rawValue` equals the low 9 bits of the TCP data-offset/flags word.
+public struct TCPFlags: OptionSet, Hashable, Sendable {
+    public let rawValue: UInt16
+    public init(rawValue: UInt16) { self.rawValue = rawValue }
+
+    public static let fin = TCPFlags(rawValue: 1 << 0)
+    public static let syn = TCPFlags(rawValue: 1 << 1)
+    public static let rst = TCPFlags(rawValue: 1 << 2)
+    public static let psh = TCPFlags(rawValue: 1 << 3)
+    public static let ack = TCPFlags(rawValue: 1 << 4)
+    public static let urg = TCPFlags(rawValue: 1 << 5)
+    public static let ece = TCPFlags(rawValue: 1 << 6)
+    public static let cwr = TCPFlags(rawValue: 1 << 7)
+    public static let ns = TCPFlags(rawValue: 1 << 8)
+}
+
 /// A TCP segment header (RFC 9293).
 public struct TCP: Layer {
     public static let layerType = LayerType.tcp
@@ -16,20 +47,69 @@ public struct TCP: Layer {
     public let options: Data
     public let payload: Data
 
-    // Flags.
-    public let ns: Bool
-    public let cwr: Bool
-    public let ece: Bool
-    public let urg: Bool
-    public let ack: Bool
-    public let psh: Bool
-    public let rst: Bool
-    public let syn: Bool
-    public let fin: Bool
+    /// All nine TCP control flags as a compact wire-order option set.
+    public let flags: TCPFlags
+
+    // Individual flag accessors.
+    public var ns: Bool { flags.contains(.ns) }
+    public var cwr: Bool { flags.contains(.cwr) }
+    public var ece: Bool { flags.contains(.ece) }
+    public var urg: Bool { flags.contains(.urg) }
+    public var ack: Bool { flags.contains(.ack) }
+    public var psh: Bool { flags.contains(.psh) }
+    public var rst: Bool { flags.contains(.rst) }
+    public var syn: Bool { flags.contains(.syn) }
+    public var fin: Bool { flags.contains(.fin) }
 
     fileprivate let header: Data
     public var layerContents: Data { header }
     public var layerPayload: Data { payload }
+
+    /// Parsed TCP header options (RFC 9293 §3.1) in wire order up to End-of-Options (kind 0).
+    /// Malformed or truncated trailing options terminate parsing without trapping.
+    public var parsedOptions: [TCPOption] {
+        var result: [TCPOption] = []
+        let base = options.startIndex
+        let count = options.count
+        var offset = 0
+        while offset < count {
+            let kind = options[base + offset]
+            if kind == 0 {
+                // EOL: marks end of option list; remaining bytes are padding.
+                break
+            }
+            if kind == 1 {
+                // NOP: 1-byte option with no length or data.
+                result.append(TCPOption(kind: 1, data: Data()))
+                offset += 1
+                continue
+            }
+            guard offset + 1 < count else { break }
+            let length = Int(options[base + offset + 1])
+            guard length >= 2, offset + length <= count else { break }
+            let value = options[(base + offset + 2)..<(base + offset + length)]
+            result.append(TCPOption(kind: kind, data: value))
+            offset += length
+        }
+        return result
+    }
+
+    /// Maximum Segment Size (TCP option kind 2), if present and 2 bytes long.
+    public var mss: UInt16? {
+        guard let opt = parsedOptions.first(where: { $0.kind == 2 }), opt.data.count == 2 else {
+            return nil
+        }
+        let b = opt.data.startIndex
+        return UInt16(opt.data[b]) << 8 | UInt16(opt.data[b + 1])
+    }
+
+    /// Window Scale shift count (TCP option kind 3), if present and 1 byte long.
+    public var windowScale: UInt8? {
+        guard let opt = parsedOptions.first(where: { $0.kind == 3 }), opt.data.count == 1 else {
+            return nil
+        }
+        return opt.data.first
+    }
 
     /// Creates a TCP header for packet crafting / serialization.
     public init(
@@ -53,33 +133,64 @@ public struct TCP: Layer {
         syn: Bool = false,
         fin: Bool = false
     ) {
-        self.sourcePort = sourcePort
-        self.destinationPort = destinationPort
-        self.sequenceNumber = sequenceNumber
-        self.acknowledgmentNumber = acknowledgmentNumber
-        self.headerLength = headerLength ?? (20 + options.count)
-        self.window = window
-        self.checksum = checksum
-        self.urgentPointer = urgentPointer
-        self.options = options
-        self.payload = payload
-        self.ns = ns
-        self.cwr = cwr
-        self.ece = ece
-        self.urg = urg
-        self.ack = ack
-        self.psh = psh
-        self.rst = rst
-        self.syn = syn
-        self.fin = fin
-        self.header = Data()
+        var flagSet: TCPFlags = []
+        if ns { flagSet.insert(.ns) }
+        if cwr { flagSet.insert(.cwr) }
+        if ece { flagSet.insert(.ece) }
+        if urg { flagSet.insert(.urg) }
+        if ack { flagSet.insert(.ack) }
+        if psh { flagSet.insert(.psh) }
+        if rst { flagSet.insert(.rst) }
+        if syn { flagSet.insert(.syn) }
+        if fin { flagSet.insert(.fin) }
+        self.init(
+            sourcePort: sourcePort,
+            destinationPort: destinationPort,
+            sequenceNumber: sequenceNumber,
+            acknowledgmentNumber: acknowledgmentNumber,
+            headerLength: headerLength ?? (20 + options.count),
+            window: window,
+            checksum: checksum,
+            urgentPointer: urgentPointer,
+            options: options,
+            payload: payload,
+            flags: flagSet,
+            header: Data())
+    }
+
+    /// Creates a TCP header using a ``TCPFlags`` bitmask.
+    public init(
+        sourcePort: UInt16,
+        destinationPort: UInt16,
+        sequenceNumber: UInt32 = 0,
+        acknowledgmentNumber: UInt32 = 0,
+        headerLength: Int? = nil,
+        window: UInt16 = 65535,
+        checksum: UInt16 = 0,
+        urgentPointer: UInt16 = 0,
+        options: Data = Data(),
+        payload: Data = Data(),
+        flags: TCPFlags
+    ) {
+        self.init(
+            sourcePort: sourcePort,
+            destinationPort: destinationPort,
+            sequenceNumber: sequenceNumber,
+            acknowledgmentNumber: acknowledgmentNumber,
+            headerLength: headerLength ?? (20 + options.count),
+            window: window,
+            checksum: checksum,
+            urgentPointer: urgentPointer,
+            options: options,
+            payload: payload,
+            flags: flags,
+            header: Data())
     }
 
     fileprivate init(
         sourcePort: UInt16, destinationPort: UInt16, sequenceNumber: UInt32,
         acknowledgmentNumber: UInt32, headerLength: Int, window: UInt16, checksum: UInt16,
-        urgentPointer: UInt16, options: Data, payload: Data, ns: Bool, cwr: Bool, ece: Bool,
-        urg: Bool, ack: Bool, psh: Bool, rst: Bool, syn: Bool, fin: Bool, header: Data
+        urgentPointer: UInt16, options: Data, payload: Data, flags: TCPFlags, header: Data
     ) {
         self.sourcePort = sourcePort
         self.destinationPort = destinationPort
@@ -91,15 +202,7 @@ public struct TCP: Layer {
         self.urgentPointer = urgentPointer
         self.options = options
         self.payload = payload
-        self.ns = ns
-        self.cwr = cwr
-        self.ece = ece
-        self.urg = urg
-        self.ack = ack
-        self.psh = psh
-        self.rst = rst
-        self.syn = syn
-        self.fin = fin
+        self.flags = flags
         self.header = header
     }
 }
@@ -155,15 +258,7 @@ extension TCP {
             urgentPointer: urgentPointer,
             options: options,
             payload: payload,
-            ns: offsetAndFlags & 0x0100 != 0,
-            cwr: offsetAndFlags & 0x0080 != 0,
-            ece: offsetAndFlags & 0x0040 != 0,
-            urg: offsetAndFlags & 0x0020 != 0,
-            ack: offsetAndFlags & 0x0010 != 0,
-            psh: offsetAndFlags & 0x0008 != 0,
-            rst: offsetAndFlags & 0x0004 != 0,
-            syn: offsetAndFlags & 0x0002 != 0,
-            fin: offsetAndFlags & 0x0001 != 0,
+            flags: TCPFlags(rawValue: offsetAndFlags & 0x01FF),
             header: data.prefix(headerLength)
         )
 

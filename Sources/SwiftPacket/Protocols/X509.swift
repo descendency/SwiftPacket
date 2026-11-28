@@ -139,6 +139,9 @@ public struct X509Certificate: Sendable {
     public let subjectKeyIdentifier: Data?
     /// Authority Key Identifier keyIdentifier octets (OID `2.5.29.35`), if present.
     public let authorityKeyIdentifier: Data?
+    /// All X.509 v3 extension OIDs in encoded wire order (including extensions
+    /// not otherwise parsed), used by JA4X fingerprinting.
+    public let extensionOIDs: [String]
     /// Whether the certificate is self-issued (issuer equals subject).
     public var isSelfIssued: Bool { issuer == subject }
 
@@ -160,10 +163,22 @@ public struct X509Certificate: Sendable {
         Self.hex(Data(SHA256.hash(data: der)))
     }
 
+    /// The SHA-256 digest in colon-separated hex (`aa:bb:cc:…`), matching
+    /// OpenSSL and Suricata formatting.
+    public var sha256FingerprintColonSeparated: String {
+        Data(SHA256.hash(data: der)).map { String(format: "%02x", $0) }.joined(separator: ":")
+    }
+
     /// The SHA-1 digest of the DER encoding, as lowercase hex. Provided for
     /// interoperability with tools that key on SHA-1 fingerprints.
     public var sha1Fingerprint: String {
         Self.hex(Data(Insecure.SHA1.hash(data: der)))
+    }
+
+    /// The SHA-1 digest in colon-separated hex (`aa:bb:cc:…`), matching
+    /// Suricata's `tls.cert_fingerprint` buffer format.
+    public var sha1FingerprintColonSeparated: String {
+        Data(Insecure.SHA1.hash(data: der)).map { String(format: "%02x", $0) }.joined(separator: ":")
     }
 
     /// Whether `date` falls within the certificate's validity window.
@@ -295,6 +310,7 @@ extension X509Certificate {
         var extendedKeyUsage: [String] = []
         var subjectKeyID: Data?
         var authorityKeyID: Data?
+        var extensionOIDs: [String] = []
 
         while let trailing = fields.next() {
             guard trailing.isContextSpecific(3),
@@ -308,6 +324,7 @@ extension X509Certificate {
                     let value = extParts.last,
                     value.isUniversal(ASN1Element.tagOctetString)
                 else { continue }
+                extensionOIDs.append(oid)
                 switch oid {
                 case "2.5.29.14":  // subjectKeyIdentifier ::= OCTET STRING
                     if let elem = try? ASN1Element.parse(value.content),
@@ -360,6 +377,7 @@ extension X509Certificate {
         self.extendedKeyUsage = extendedKeyUsage
         self.subjectKeyIdentifier = subjectKeyID
         self.authorityKeyIdentifier = authorityKeyID
+        self.extensionOIDs = extensionOIDs
 
         self.der = certificate.raw
     }

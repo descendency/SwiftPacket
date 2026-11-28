@@ -12,8 +12,25 @@ import Foundation
 public struct DecodedStack: Sendable {
     public var ethernet: Ethernet?
     public var loopback: Loopback?
+    /// Outermost 802.1Q / 802.1ad VLAN tag (non-boxing fast slot).
+    public var vlan: Dot1Q?
+    /// Inner 802.1Q VLAN tag for Q-in-Q frames (non-boxing fast slot).
+    /// Any third or deeper stacked VLAN tag is preserved in ``overflow``.
+    public var innerVLAN: Dot1Q?
+    /// Linux cooked capture v1 (`DLT_LINUX_SLL`) fast slot.
+    public var linuxSLL: LinuxSLL?
+    /// Linux cooked capture v2 (`DLT_LINUX_SLL2`) fast slot.
+    public var linuxSLL2: LinuxSLL2?
+    /// Innermost IPv4 header (or the only IPv4 header for non-tunneled traffic).
     public var ipv4: IPv4?
+    /// Innermost IPv6 header (or the only IPv6 header for non-tunneled traffic).
     public var ipv6: IPv6?
+    /// Outermost tunnel IPv4 header when an encapsulated inner IP packet was
+    /// decoded (GRE, VXLAN, Geneve, L2TP, GTPv1, IP-in-IP, 6in4, etc.).
+    public var outerIPv4: IPv4?
+    /// Outermost tunnel IPv6 header when an encapsulated inner IP packet was
+    /// decoded.
+    public var outerIPv6: IPv6?
     public var arp: ARP?
     public var tcp: TCP?
     public var udp: UDP?
@@ -43,8 +60,14 @@ public struct DecodedStack: Sendable {
     public mutating func reset() {
         ethernet = nil
         loopback = nil
+        vlan = nil
+        innerVLAN = nil
+        linuxSLL = nil
+        linuxSLL2 = nil
         ipv4 = nil
         ipv6 = nil
+        outerIPv4 = nil
+        outerIPv6 = nil
         arp = nil
         tcp = nil
         udp = nil
@@ -62,13 +85,63 @@ public struct DecodedStack: Sendable {
         layerTypes.append(type)
     }
 
-    mutating func noteIPv4() {
+    mutating func noteVLAN(_ tag: Dot1Q) {
+        if vlan == nil {
+            vlan = tag
+        } else if innerVLAN == nil {
+            innerVLAN = tag
+        } else {
+            overflow.append(tag)
+        }
+    }
+
+    mutating func noteIPv4(_ layer: IPv4) {
+        if lastIPVersion != 0 {
+            // Entering an encapsulated inner IP packet (VXLAN, Geneve, GRE,
+            // L2TP, GTPv1, IP-in-IP, 4in6): preserve the outermost tunnel IP
+            // header, clear outer tunnel L4 slots so transportFlow /
+            // isTransportChecksumValid never pair an outer tunnel header
+            // (e.g. VXLAN UDP 4789) with inner IP addresses, and clear any
+            // outer IPv6 slot.
+            if outerIPv4 == nil && outerIPv6 == nil {
+                if lastIPVersion == 4 {
+                    outerIPv4 = ipv4
+                } else if lastIPVersion == 6 {
+                    outerIPv6 = ipv6
+                }
+            }
+            if lastIPVersion == 6 {
+                ipv6 = nil
+            }
+            tcp = nil
+            udp = nil
+            icmpv4 = nil
+            icmpv6 = nil
+        }
+        ipv4 = layer
         lastIPVersion = 4
     }
 
-    mutating func noteIPv6(_ nextHeader: IPProtocol) {
+    mutating func noteIPv6(_ layer: IPv6) {
+        if lastIPVersion != 0 {
+            if outerIPv4 == nil && outerIPv6 == nil {
+                if lastIPVersion == 4 {
+                    outerIPv4 = ipv4
+                } else if lastIPVersion == 6 {
+                    outerIPv6 = ipv6
+                }
+            }
+            if lastIPVersion == 4 {
+                ipv4 = nil
+            }
+            tcp = nil
+            udp = nil
+            icmpv4 = nil
+            icmpv6 = nil
+        }
+        ipv6 = layer
         lastIPVersion = 6
-        resolvedIPv6Protocol = nextHeader
+        resolvedIPv6Protocol = layer.nextHeader
     }
 
     mutating func noteExtensionNextHeader(_ nextHeader: IPProtocol) {
@@ -77,14 +150,120 @@ public struct DecodedStack: Sendable {
         }
     }
 
+    /// All decoded 802.1Q / 802.1ad VLAN tags in outermost-to-innermost order.
+    public var vlans: [Dot1Q] {
+        var result: [Dot1Q] = []
+        if let vlan { result.append(vlan) }
+        if let innerVLAN { result.append(innerVLAN) }
+        for candidate in overflow {
+            if let extra = candidate as? Dot1Q { result.append(extra) }
+        }
+        return result
+    }
+
+    /// Whether an outer tunnel IP header was retained alongside an inner IP packet.
+    public var isTunneled: Bool { outerIPv4 != nil || outerIPv6 != nil }
+
+    /// The outer tunnel network flow (source → destination IP), if tunneled.
+    public var outerNetworkFlow: Flow? {
+        if let outerIPv4 {
+            return Flow(
+                source: Endpoint(outerIPv4.sourceAddress),
+                destination: Endpoint(outerIPv4.destinationAddress))
+        }
+        if let outerIPv6 {
+            return Flow(
+                source: Endpoint(outerIPv6.sourceAddress),
+                destination: Endpoint(outerIPv6.destinationAddress))
+        }
+        return nil
+    }
+
+    /// IPv4 TTL or IPv6 hop limit of the outer tunnel IP header, if tunneled.
+    public var outerIPTTL: UInt8? {
+        outerIPv4?.ttl ?? outerIPv6?.hopLimit
+    }
+
+    /// Whether the outer tunnel IPv4 header checksum is valid, or `nil` if not
+    /// tunneled over IPv4.
+    public var isOuterNetworkChecksumValid: Bool? {
+        outerIPv4?.isChecksumValid
+    }
+
     /// A compact one-line summary, e.g. `"Ethernet | IPv4 | TCP"`.
     public var summary: String {
         layerTypes.map(\.name).joined(separator: " | ")
     }
 
+    /// The innermost (highest) decoded layer type, if any.
+    public var topLayerType: LayerType? { layerTypes.last }
+
     /// Whether a layer of the given type was decoded.
     public func contains(_ type: LayerType) -> Bool {
         layerTypes.contains(type)
+    }
+
+    /// Returns the decoded layer of the requested type, checking concrete fast
+    /// slots first and ``overflow`` second (matching ``Packet/layer(_:)``).
+    public func layer<L: Layer>(_ type: L.Type) -> L? {
+        switch L.layerType.id {
+        case LayerType.ethernet.id:
+            if let match = ethernet as? L { return match }
+        case LayerType.loopback.id:
+            if let match = loopback as? L { return match }
+        case LayerType.vlan.id:
+            if let match = vlan as? L { return match }
+        case LayerType.linuxSLL.id:
+            if let match = linuxSLL as? L { return match }
+        case LayerType.linuxSLL2.id:
+            if let match = linuxSLL2 as? L { return match }
+        case LayerType.ipv4.id:
+            if let match = ipv4 as? L { return match }
+            if let match = outerIPv4 as? L { return match }
+        case LayerType.ipv6.id:
+            if let match = ipv6 as? L { return match }
+            if let match = outerIPv6 as? L { return match }
+        case LayerType.arp.id:
+            if let match = arp as? L { return match }
+        case LayerType.tcp.id:
+            if let match = tcp as? L { return match }
+        case LayerType.udp.id:
+            if let match = udp as? L { return match }
+        case LayerType.icmpv4.id:
+            if let match = icmpv4 as? L { return match }
+        case LayerType.icmpv6.id:
+            if let match = icmpv6 as? L { return match }
+        case LayerType.payload.id:
+            if let match = payload as? L { return match }
+        case LayerType.decodeFailure.id:
+            if let match = decodeFailure as? L { return match }
+        default:
+            break
+        }
+        for candidate in overflow {
+            if let match = candidate as? L { return match }
+        }
+        return nil
+    }
+
+    /// IPv4 TTL or IPv6 hop limit from the innermost IP layer.
+    public var ipTTL: UInt8? {
+        if lastIPVersion == 6 { return ipv6?.hopLimit }
+        if lastIPVersion == 4 { return ipv4?.ttl }
+        return ipv4?.ttl ?? ipv6?.hopLimit
+    }
+
+    /// The L4 payload bytes (TCP, UDP, ICMPv4, ICMPv6, UDP-Lite, or SCTP).
+    public var transportPayload: Data? {
+        if let tcp { return tcp.payload }
+        if let udp { return udp.payload }
+        if let icmpv4 { return icmpv4.payload }
+        if let icmpv6 { return icmpv6.payload }
+        for candidate in overflow.reversed() {
+            if let udpLite = candidate as? UDPLite { return udpLite.payload }
+            if let sctp = candidate as? SCTP { return sctp.layerContents }
+        }
+        return nil
     }
 
     /// The IP protocol number from whichever IP layer is present (preferring
@@ -123,13 +302,22 @@ public struct DecodedStack: Sendable {
         return nil
     }
 
-    /// The transport-layer flow (source → destination port), for TCP or UDP.
+    /// The transport-layer flow (source → destination port), for TCP, UDP,
+    /// SCTP, or UDP-Lite (matching ``Packet/transportFlow``).
     public var transportFlow: Flow? {
         if let tcp {
             return Flow(source: Endpoint(port: tcp.sourcePort), destination: Endpoint(port: tcp.destinationPort))
         }
         if let udp {
             return Flow(source: Endpoint(port: udp.sourcePort), destination: Endpoint(port: udp.destinationPort))
+        }
+        for candidate in overflow.reversed() {
+            if let sctp = candidate as? SCTP {
+                return Flow(source: Endpoint(port: sctp.sourcePort), destination: Endpoint(port: sctp.destinationPort))
+            }
+            if let udpLite = candidate as? UDPLite {
+                return Flow(source: Endpoint(port: udpLite.sourcePort), destination: Endpoint(port: udpLite.destinationPort))
+            }
         }
         return nil
     }
@@ -141,26 +329,67 @@ public struct DecodedStack: Sendable {
         return ConnectionKey(network: networkFlow, transport: transportFlow, proto: ipProtocol)
     }
 
-    /// Whether the TCP/UDP/ICMP checksum is correct, pairing the decoded
-    /// transport with its enclosing IP addresses; `nil` if there is no
-    /// checksummed transport.
+    /// The Community ID v1 flow hash for the innermost decoded connection,
+    /// including Corelight ICMPv4/ICMPv6 type pairing; `nil` without an IP layer.
+    public func communityID(seed: UInt16 = 0) -> String? {
+        guard let networkFlow, let proto = ipProtocol else { return nil }
+        let ports = transportFlow
+        return CommunityID.compute(
+            proto: proto,
+            sourceIP: networkFlow.source.bytes,
+            destinationIP: networkFlow.destination.bytes,
+            sourcePort: ports?.source.port,
+            destinationPort: ports?.destination.port,
+            icmpType: icmpv4?.type ?? icmpv6?.type,
+            icmpCode: icmpv4?.code ?? icmpv6?.code,
+            seed: seed)
+    }
+
+    /// Whether the transport checksum (TCP, UDP, UDP-Lite, ICMPv4, ICMPv6, or
+    /// SCTP CRC-32C) is correct, pairing the decoded transport with its
+    /// innermost enclosing IP addresses; `nil` if there is no checksummed
+    /// transport.
     public var isTransportChecksumValid: Bool? {
         if lastIPVersion == 6, let ipv6 {
             if let tcp { return tcp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
             if let udp { return udp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
             if let icmpv6 { return icmpv6.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
+            for candidate in overflow.reversed() {
+                if let sctp = candidate as? SCTP { return sctp.isChecksumValid }
+                if let udpLite = candidate as? UDPLite {
+                    return udpLite.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress)
+                }
+            }
+            return nil
         }
         if let ipv4 {
             if let tcp { return tcp.isChecksumValid(source: ipv4.sourceAddress, destination: ipv4.destinationAddress) }
             if let udp { return udp.isChecksumValid(source: ipv4.sourceAddress, destination: ipv4.destinationAddress) }
             if let icmpv4 { return icmpv4.isChecksumValid }
+            for candidate in overflow.reversed() {
+                if let sctp = candidate as? SCTP { return sctp.isChecksumValid }
+                if let udpLite = candidate as? UDPLite {
+                    return udpLite.isChecksumValid(source: ipv4.sourceAddress, destination: ipv4.destinationAddress)
+                }
+            }
+            return nil
         }
         if let ipv6 {
             if let tcp { return tcp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
             if let udp { return udp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
             if let icmpv6 { return icmpv6.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
+            for candidate in overflow.reversed() {
+                if let sctp = candidate as? SCTP { return sctp.isChecksumValid }
+                if let udpLite = candidate as? UDPLite {
+                    return udpLite.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress)
+                }
+            }
+            return nil
         }
         if let icmpv4 { return icmpv4.isChecksumValid }
+        for candidate in overflow.reversed() {
+            if let sctp = candidate as? SCTP { return sctp.isChecksumValid }
+        }
         return nil
     }
 
@@ -212,6 +441,28 @@ public struct StackDecoder: Sendable {
             return
         }
         decode(captured.data, startingAt: first, into: &stack)
+    }
+
+    /// Decodes a borrowed zero-copy ``BorrowedPacketView`` into `stack` without
+    /// copying the packet buffer.
+    ///
+    /// - Important: Any `Data` slices retained inside `stack` (such as
+    ///   `layerContents` or `payload`) alias the borrowed receive buffer and
+    ///   are valid only while `view` remains borrowed. Extract scalar fields or
+    ///   call `stack.reset()` before returning from the borrow callback.
+    public func decode(_ view: borrowing BorrowedPacketView, into stack: inout DecodedStack) {
+        let linkType = view.linkType
+        view.withNoCopyData { data in
+            guard let first = registry.initialLayerType(for: linkType) else {
+                stack.reset()
+                if !data.isEmpty {
+                    stack.payload = Payload(data)
+                    stack.record(.payload)
+                }
+                return
+            }
+            decode(data, startingAt: first, into: &stack)
+        }
     }
 
     /// Decodes `data` starting from `first` into `stack`. Clears `stack` first.
@@ -269,16 +520,29 @@ public struct StackDecoder: Sendable {
                 stack.loopback = layer
                 stack.record(.loopback)
                 return next
+            case LayerType.vlan.id:
+                let (layer, next) = try Dot1Q.decodeValue(data)
+                stack.noteVLAN(layer)
+                stack.record(.vlan)
+                return next
+            case LayerType.linuxSLL.id:
+                let (layer, next) = try LinuxSLL.decodeValue(data)
+                stack.linuxSLL = layer
+                stack.record(.linuxSLL)
+                return next
+            case LayerType.linuxSLL2.id:
+                let (layer, next) = try LinuxSLL2.decodeValue(data)
+                stack.linuxSLL2 = layer
+                stack.record(.linuxSLL2)
+                return next
             case LayerType.ipv4.id:
                 let (layer, next) = try IPv4.decodeValue(data)
-                stack.ipv4 = layer
-                stack.noteIPv4()
+                stack.noteIPv4(layer)
                 stack.record(.ipv4)
                 return next
             case LayerType.ipv6.id:
                 let (layer, next) = try IPv6.decodeValue(data)
-                stack.ipv6 = layer
-                stack.noteIPv6(layer.nextHeader)
+                stack.noteIPv6(layer)
                 stack.record(.ipv6)
                 return next
             case LayerType.arp.id:
@@ -337,12 +601,16 @@ public struct StackDecoder: Sendable {
         // consumers don't have to dig through `overflow`.
         case let value as Ethernet:
             stack.ethernet = value
+        case let value as Dot1Q:
+            stack.noteVLAN(value)
+        case let value as LinuxSLL:
+            stack.linuxSLL = value
+        case let value as LinuxSLL2:
+            stack.linuxSLL2 = value
         case let value as IPv4:
-            stack.ipv4 = value
-            stack.noteIPv4()
+            stack.noteIPv4(value)
         case let value as IPv6:
-            stack.ipv6 = value
-            stack.noteIPv6(value.nextHeader)
+            stack.noteIPv6(value)
         case let value as IPv6HopByHop:
             stack.noteExtensionNextHeader(value.nextHeader)
             stack.overflow.append(value)

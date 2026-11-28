@@ -81,6 +81,15 @@
             PacketSequence(engine: engine)
         }
 
+        /// Reads the next packet and lends a zero-copy ``BorrowedPacketView``
+        /// pointing directly at the `TPACKET_V3` ring slot (or receive buffer)
+        /// for the duration of `body` (SP-29).
+        public func withNextBorrowedPacket<R: Sendable>(
+            _ body: @Sendable @escaping (borrowing BorrowedPacketView) throws -> R
+        ) async throws -> R? {
+            try await engine.withNextBorrowedPacket(body)
+        }
+
         /// Installs a kernel filter (tcpdump syntax, e.g. `"tcp port 443"`).
         /// - Throws: ``PcapError`` if the expression fails to compile or attach.
         public func setFilter(_ expression: String) throws {
@@ -316,6 +325,89 @@
                 }
             } onCancel: {
                 requestStop()
+            }
+        }
+
+        func withNextBorrowedPacket<R: Sendable>(
+            _ body: @Sendable @escaping (borrowing BorrowedPacketView) throws -> R
+        ) async throws -> R? {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    queue.async { [self] in
+                        do {
+                            continuation.resume(returning: try readOneBorrowed(body))
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+            } onCancel: {
+                requestStop()
+            }
+        }
+
+        private func readOneBorrowed<R>(
+            _ body: (borrowing BorrowedPacketView) throws -> R
+        ) throws -> R? {
+            if let ring {
+                while true {
+                    if isStopRequested { return nil }
+                    var data: UnsafePointer<UInt8>?
+                    var captureLength: UInt32 = 0
+                    var wireLength: UInt32 = 0
+                    var timestamp = swiftpacket_timestamp(seconds: 0, nanoseconds: 0)
+                    var vlanTPID: UInt16 = 0x8100
+                    var vlanTCI: UInt16 = 0
+                    var hasVLAN: Int32 = 0
+                    let status = swiftpacket_ring_next(
+                        ring, descriptor, &data, &captureLength, &wireLength,
+                        &timestamp, &vlanTPID, &vlanTCI, &hasVLAN, pollMilliseconds)
+                    if status == 0 { continue }
+                    guard status > 0, let data else {
+                        throw PcapError(
+                            message: "AF_PACKET ring read failed: \(Self.errorText(-status))",
+                            code: status)
+                    }
+                    let seconds =
+                        Double(timestamp.seconds) + Double(timestamp.nanoseconds) / 1_000_000_000
+                    let rawCount = Int(captureLength)
+                    if hasVLAN != 0 && linkType == .ethernet && rawCount >= 12 {
+                        var reconstructed = Data()
+                        reconstructed.reserveCapacity(rawCount + 4)
+                        reconstructed.append(data, count: 12)
+                        reconstructed.append(contentsOf: [
+                            UInt8(vlanTPID >> 8), UInt8(vlanTPID & 0xFF),
+                            UInt8(vlanTCI >> 8), UInt8(vlanTCI & 0xFF),
+                        ])
+                        if rawCount > 12 {
+                            reconstructed.append(data.advanced(by: 12), count: rawCount - 12)
+                        }
+                        let info = CaptureInfo(
+                            timestamp: Date(timeIntervalSince1970: seconds),
+                            captureLength: reconstructed.count,
+                            originalLength: Int(wireLength) + 4)
+                        return try reconstructed.withUnsafeBytes { raw in
+                            let buf = raw.bindMemory(to: UInt8.self)
+                            let view = BorrowedPacketView(buffer: buf, info: info, linkType: linkType)
+                            return try body(view)
+                        }
+                    } else {
+                        let info = CaptureInfo(
+                            timestamp: Date(timeIntervalSince1970: seconds),
+                            captureLength: rawCount,
+                            originalLength: Int(wireLength))
+                        let buf = UnsafeBufferPointer(start: data, count: rawCount)
+                        let view = BorrowedPacketView(buffer: buf, info: info, linkType: linkType)
+                        return try body(view)
+                    }
+                }
+            } else {
+                guard let pkt = try readFromSocket() else { return nil }
+                return try pkt.data.withUnsafeBytes { raw in
+                    let buf = raw.bindMemory(to: UInt8.self)
+                    let view = BorrowedPacketView(buffer: buf, info: pkt.info, linkType: pkt.linkType)
+                    return try body(view)
+                }
             }
         }
 
