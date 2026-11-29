@@ -35,7 +35,7 @@ let registry = DecoderRegistry.standard
 // work.
 var sink: UInt64 = 0
 
-func time(_ label: String, _ body: () -> Void) -> Double {
+func time(_ label: String, iterations: Int = iterations, _ body: () -> Void) -> Double {
     let start = DispatchTime.now().uptimeNanoseconds
     body()
     let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start)
@@ -121,6 +121,38 @@ print(
     "\nHTTPStreamAssembler: \(streamPackets.count) segments, \(bodyBytes) body bytes in "
         + String(format: "%.1f ms (%.0f MB/s)", streamMs, Double(response.count) / streamMs / 1000))
 sink &+= UInt64(bodyBytes)
+
+// MARK: - Serialization and checksums
+
+// Crafting an Ethernet/IPv4/TCP packet with a 1400-byte payload and computed
+// checksums (the injection path), and validating a decoded segment's TCP
+// checksum (the monitoring path).
+let bulkPayload = Data((0..<1400).map { UInt8(truncatingIfNeeded: $0) })
+let craftedLayers: [any SerializableLayer] = [
+    Ethernet(destination: .broadcast, source: .zero, etherType: .ipv4),
+    IPv4(proto: .tcp, sourceAddress: IPv4Address(10, 0, 0, 1), destinationAddress: IPv4Address(10, 0, 0, 2)),
+    TCP(sourcePort: 1234, destinationPort: 80, sequenceNumber: 1, ack: true),
+    Payload(bulkPayload),
+]
+let serializeIterations = max(1, iterations / 10)
+var serialized = Data()
+print("")
+_ = time("serializeLayers", iterations: serializeIterations) {
+    for _ in 0..<serializeIterations {
+        serialized = try! serializeLayers(craftedLayers)
+        sink &+= UInt64(serialized.count)
+    }
+}
+let decodedBulk = Packet.decode(serialized, startingAt: .ethernet, using: registry)
+let bulkIP = decodedBulk.layer(IPv4.self)!
+let bulkTCP = decodedBulk.layer(TCP.self)!
+_ = time("TCP checksum", iterations: serializeIterations) {
+    for _ in 0..<serializeIterations {
+        if bulkTCP.isChecksumValid(source: bulkIP.sourceAddress, destination: bulkIP.destinationAddress) {
+            sink &+= 1
+        }
+    }
+}
 
 // MARK: - Capture read path
 

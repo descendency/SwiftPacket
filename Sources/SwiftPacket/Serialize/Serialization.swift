@@ -19,25 +19,81 @@ public struct SerializeOptions: Sendable {
 /// Layers serialize inner-first; each prepends its header onto the payload that
 /// inner layers have already written, so an outer layer can measure and check
 /// what it wraps.
+///
+/// Free space (headroom) is kept in front of the contents, so prepending a
+/// header copies only the header rather than everything serialized so far;
+/// the headroom grows geometrically when exhausted (like GoPacket's
+/// `PrependBytes`).
 public struct SerializeBuffer: Sendable {
-    public private(set) var bytes: Data
+    /// `storage[start...]` is the contents; `storage[..<start]` is headroom.
+    private var storage: [UInt8]
+    private var start: Int
+
+    /// Headroom reserved by ``serializeLayers(_:options:)``: enough for
+    /// Ethernet + VLAN + IPv6 + TCP-with-options without regrowing.
+    static let defaultHeadroom = 128
 
     public init() {
-        self.bytes = Data()
+        self.init(headroom: 0)
+    }
+
+    init(headroom: Int) {
+        self.storage = [UInt8](repeating: 0, count: headroom)
+        self.start = headroom
+    }
+
+    /// The serialized bytes so far (a fresh `Data` whose indices start at 0).
+    public var bytes: Data {
+        storage.withUnsafeBufferPointer { buffer in
+            Data(UnsafeBufferPointer(rebasing: buffer[start...]))
+        }
+    }
+
+    /// Number of serialized bytes so far — without materializing ``bytes``.
+    var count: Int { storage.count - start }
+
+    /// Whether nothing has been serialized yet.
+    var isEmpty: Bool { storage.count == start }
+
+    /// Read-only access to the serialized bytes without copying them.
+    func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
+        try storage.withUnsafeBytes { raw in
+            try body(UnsafeRawBufferPointer(rebasing: raw[start...]))
+        }
     }
 
     /// Prepends `prefix` to the front of the buffer.
     public mutating func prepend(_ prefix: Data) {
-        var combined = Data()
-        combined.reserveCapacity(prefix.count + bytes.count)
-        combined.append(prefix)
-        combined.append(bytes)
-        bytes = combined
+        let length = prefix.count
+        guard length > 0 else { return }
+        if start < length {
+            growHeadroom(toAtLeast: length)
+        }
+        start -= length
+        let offset = start
+        storage.withUnsafeMutableBytes { raw in
+            prefix.copyBytes(
+                to: raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self),
+                count: length)
+        }
     }
 
     /// Appends `suffix` to the end of the buffer.
     public mutating func append(_ suffix: Data) {
-        bytes.append(suffix)
+        storage.append(contentsOf: suffix)
+    }
+
+    private mutating func growHeadroom(toAtLeast needed: Int) {
+        // Room for `needed` plus spare headroom for the outer headers still to
+        // come; growing by at least the current size keeps repeated prepends
+        // amortized O(total bytes).
+        let headroom = needed + Swift.max(Self.defaultHeadroom, count)
+        var grown = [UInt8]()
+        grown.reserveCapacity(headroom + count)
+        grown.append(contentsOf: repeatElement(0, count: headroom))
+        grown.append(contentsOf: storage[start...])
+        storage = grown
+        start = headroom
     }
 }
 
@@ -65,16 +121,19 @@ public struct SerializationContext: Sendable {
     ) -> PseudoHeaderSource? {
         guard index > 0 else { return nil }
         for cursor in stride(from: index - 1, through: 0, by: -1) {
-            let layer = layers[cursor]
-            if let ip = layer as? IPv4 {
-                return PseudoHeaderSource(
-                    source: ip.sourceAddress.dataBytes, destination: ip.destinationAddress.dataBytes,
-                    isIPv6: false)
-            } else if let ip = layer as? IPv6 {
-                return PseudoHeaderSource(
-                    source: ip.sourceAddress.dataBytes, destination: ip.destinationAddress.dataBytes,
-                    isIPv6: true)
-            }
+            if let source = pseudoHeader(for: layers[cursor]) { return source }
+        }
+        return nil
+    }
+
+    /// The pseudo-header source `layer` provides to the layers it encloses,
+    /// if it is an IP layer.
+    static func pseudoHeader(for layer: any SerializableLayer) -> PseudoHeaderSource? {
+        if let ip = layer as? IPv4 {
+            return .ipv4(source: ip.sourceAddress, destination: ip.destinationAddress)
+        }
+        if let ip = layer as? IPv6 {
+            return .ipv6(source: ip.sourceAddress, destination: ip.destinationAddress)
         }
         return nil
     }
@@ -105,10 +164,19 @@ public func serializeLayers(
     _ layers: [any SerializableLayer],
     options: SerializeOptions = SerializeOptions()
 ) throws -> Data {
-    var buffer = SerializeBuffer()
+    // One forward pass: each layer's context is the innermost IP layer that
+    // encloses it (instead of rescanning outward for every layer).
+    var contexts: [PseudoHeaderSource?] = []
+    contexts.reserveCapacity(layers.count)
+    var enclosing: PseudoHeaderSource?
+    for layer in layers {
+        contexts.append(enclosing)
+        if let source = SerializationContext.pseudoHeader(for: layer) { enclosing = source }
+    }
+
+    var buffer = SerializeBuffer(headroom: SerializeBuffer.defaultHeadroom)
     for index in stride(from: layers.count - 1, through: 0, by: -1) {
-        let context = SerializationContext(
-            pseudoHeader: SerializationContext.enclosingPseudoHeader(in: layers, before: index))
+        let context = SerializationContext(pseudoHeader: contexts[index])
         try layers[index].serialize(into: &buffer, context: context, options: options)
     }
     return buffer.bytes

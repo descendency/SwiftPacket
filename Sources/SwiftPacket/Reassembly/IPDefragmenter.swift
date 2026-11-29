@@ -345,7 +345,7 @@ public actor IPDefragmenter {
         bytes[7] = 0  // clear the low fragment-offset bits
         bytes[10] = 0  // zero the checksum before recomputing
         bytes[11] = 0
-        let checksum = internetChecksum(Data(bytes))
+        let checksum = internetChecksum(bytes)
         bytes[10] = UInt8(checksum >> 8)
         bytes[11] = UInt8(checksum & 0xFF)
         return Data(bytes) + payload
