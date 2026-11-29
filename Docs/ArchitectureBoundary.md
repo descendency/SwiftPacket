@@ -20,7 +20,7 @@ SwiftPM targets, all re-exported by the `SwiftPacket` umbrella module:
 - **`SwiftPacketCapture`**: libpcap and AF_PACKET capture, libpcap file I/O
   (`PcapFileReader` / `PcapFileWriter`), and BPF.
 - **`SwiftPacketReassembly`**: the standalone reassembly actors described
-  below. Depends on the core only.
+  below, and the synchronous engines behind them. Depends on the core only.
 
 ## Layer Ownership Matrix
 
@@ -38,7 +38,7 @@ SwiftPM targets, all re-exported by the `SwiftPacket` umbrella module:
 
 ## Disposition of Existing Stateful Assemblers in SwiftPacket
 
-SwiftPacket ships five standalone reassembly actors in the `SwiftPacketReassembly` module (`Sources/SwiftPacketReassembly/`):
+SwiftPacket ships six standalone reassembly actors in the `SwiftPacketReassembly` module (`Sources/SwiftPacketReassembly/`):
 
 - `IPDefragmenter` (IPv4/IPv6 datagram defragmentation + stateless `mayBeFragment(_:)` pre-check)
 - `TCPReassembler` & `TCPConnectionAssembler` (GoPacket `tcpassembly` counterpart)
@@ -46,7 +46,10 @@ SwiftPacket ships five standalone reassembly actors in the `SwiftPacketReassembl
 - `HTTPStreamAssembler`
 - `SSHStreamAssembler`
 
+Each actor is a thin wrapper (one actor hop per call) around a synchronous, embeddable value type with the same results: `IPDefragmenter.Engine`, `TCPReassembler.Engine`, `TCPConnectionAssembler.Engine`, `TLSStreamAssembler.Engine`, `HTTPStreamAssembler.Engine`, `SSHStreamAssembler.Engine`. The stream engines store a `TCPReassembler.Engine` inline instead of calling an actor. Engines are `Sendable` but not thread-safe; the owner provides isolation. They take `Packet` or `DecodedStack` input (with `PacketBufferOwnership` saying whether retained bytes must be copied off a borrowed buffer). Their timeouts run on packet time, as `Int64` nanoseconds from `CaptureInfo`, not the wall clock, and each table cap evicts the least recently active entry in O(1).
+
 ### Policy
 - **Retained for GoPacket parity and standalone CLI/library callers** (such as `dump-pcap --tls`, small scripts, and GoPacket-style single-purpose tools). No breaking removals are planned.
+- **Embeddable by the sibling projects.** A SwiftFlow-style engine runs a single-threaded decode loop and owns its connection state. It can store these engines as plain values inside that state and call them synchronously, with no actor hops and no second clock, rather than reimplementing defragmentation or TCP ordering. Its own richer stateful logic stays in SwiftFlow.
 - **Not extended into a full Zeek/Suricata monitoring engine**: new multi-packet stateful protocol engines (e.g., QUIC Initial multi-datagram reassembly, HTTP/2 connection/stream state machines, SMB session tracking, JA4SSH sliding windows, file carving, rule matching) belong in **SwiftFlow** / **SwiftBeat**, built on top of SwiftPacket's stateless framers (`QUIC.cryptoFragments`, `HTTPChunkFramer`, `HTTP2Framer` + caller-owned `HPACKDynamicTable`, `SSHBinaryPacket`, `SSLKeyLog` + `TLS13TrafficKeys`/`TLS12KeyBlock`, `MIMESniffer`, etc.).
 - **Shared stateless primitives**: whenever SwiftFlow or SwiftBeat needs a protocol parser, checksum helper, or pure fingerprint, implement the stateless parser once in SwiftPacket so both projects consume the same battle-tested implementation.

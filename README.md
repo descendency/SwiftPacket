@@ -29,7 +29,7 @@ To pull in less, depend on one of the focused products instead:
 | `SwiftPacket` | Everything below, re-exported by `import SwiftPacket` | yes |
 | `SwiftPacketCore` | Byte readers/writers, addresses, `Packet` / `Layer` / `DecoderRegistry` / `StackDecoder`, every protocol decoder, serialization and checksums, fingerprints, TLS/QUIC decryption, `LinkType`, `CaptureInfo` / `CapturedPacket`, `PacketSource` / `PacketSequence`, and the pure-Swift pcap/pcapng `CaptureFileReader` / `CaptureFileWriter` | **no** (no C dependencies at all) |
 | `SwiftPacketCapture` | `LiveCapture`, `AFPacketCapture` (Linux), libpcap-backed `PcapFileReader` / `PcapFileWriter`, `BPFProgram` / `MultiLinkBPFProgram`, `Devices` / `Interface`, `CaptureConfig`, `CaptureStatistics`, `PcapError` | yes |
-| `SwiftPacketReassembly` | `IPDefragmenter`, `TCPReassembler`, `TCPConnectionAssembler`, `TLSStreamAssembler`, `HTTPStreamAssembler`, `SSHStreamAssembler` | no |
+| `SwiftPacketReassembly` | `IPDefragmenter`, `TCPReassembler`, `TCPConnectionAssembler`, `TLSStreamAssembler`, `HTTPStreamAssembler`, `SSHStreamAssembler` (actors, each with a synchronous `.Engine`) | no |
 | `SwiftPacketOUI` | MAC OUI vendor lookup (depends on `SwiftPacketCore` only) | no |
 
 For example, a tool that only decodes bytes or reads capture files can use
@@ -105,9 +105,10 @@ Checksums validate against the pseudo-header (`packet.isTransportChecksumValid`,
 
 ## Reassembly
 
-Fragmented datagrams and TCP streams reassemble through actors you feed every
-packet. The `TLSStreamAssembler` completes the story for TLS — it recovers a
-certificate chain even when the handshake is split across many TCP segments:
+Fragmented datagrams and TCP streams reassemble through assemblers you feed
+every packet. The `TLSStreamAssembler` completes the story for TLS — it
+recovers a certificate chain even when the handshake is split across many TCP
+segments:
 
 ```swift
 let tls = TLSStreamAssembler()
@@ -123,7 +124,69 @@ for try await captured in reader.packets() {
 // Lower-level building blocks are available too:
 let defrag = IPDefragmenter()          // IPv4/IPv6 defragmentation
 let streams = TCPReassembler()         // ordered per-direction byte streams
+let pairs = TCPConnectionAssembler()   // client↔server pairing
+// … plus HTTPStreamAssembler and SSHStreamAssembler.
 ```
+
+**Synchronous engines.** Each of the six assemblers is an `actor` wrapping a
+synchronous value type, `IPDefragmenter.Engine`, `TCPReassembler.Engine`,
+`TCPConnectionAssembler.Engine`, `TLSStreamAssembler.Engine`,
+`HTTPStreamAssembler.Engine` and `SSHStreamAssembler.Engine`, with the same
+results. The actor does one hop per call. A single-threaded decode loop, or a
+larger engine that wants reassembly inside its own state, uses the engine
+directly with no `await`. The stream engines store a `TCPReassembler.Engine`
+inline, and the sink-style `process(_:into:)` overloads append to an array you
+reuse:
+
+```swift
+var http = HTTPStreamAssembler.Engine()
+var events: [HTTPStreamEvent] = []
+for captured in try CaptureFileReader(contentsOf: url).parsedPackets {
+    events.removeAll(keepingCapacity: true)
+    http.process(captured.decoded(using: .standard), into: &events)
+    for event in events { print(event.message.kind, event.body.count) }
+}
+let pending = http.close()
+```
+
+Engines are `Sendable` values with no locking. Don't mutate one from two
+threads at once: put it behind your own isolation, or use the actor.
+
+**Time comes from the packets.** Timeouts (`streamTimeout`,
+`reassemblyTimeout`) are measured in packet time, as `Int64` nanoseconds since
+the epoch. A packet decoded from a `CapturedPacket` uses its capture
+timestamp unless you pass `now:` / `nowNanoseconds:`, so replaying an old
+capture ages streams by the capture's own clock. A packet without metadata
+uses the latest time the engine has seen. `flush()` and `close()` with no time
+do the same. The wall clock is used only before the first timestamp arrives.
+An engine's clock is the maximum time it has seen and never runs backwards, so
+an out-of-order or merged capture can't underflow an idle check or evict
+everything at once.
+
+**`DecodedStack` input.** Every engine also takes a `DecodedStack` filled by
+`StackDecoder`, so you can feed it from the fast path:
+
+```swift
+// Called inside a borrow callback: `view` is valid only until it returns.
+func handle(_ view: borrowing BorrowedPacketView) {
+    decoder.decode(view, into: &stack)                     // a reused DecodedStack
+    for delivery in tcp.process(stack, ownership: .borrowed) {
+        consume(delivery.data)          // aliases the receive buffer: use it now
+    }
+}
+```
+
+The `withNextBorrowedPacket` capture APIs take a `@Sendable` closure, so keep
+the engine behind a lock (for example a `Mutex`) when you call it from there.
+
+Bytes an engine keeps between calls (out-of-order segments, IP fragments) are
+copied under `.borrowed`, the default. Use `.owned` when the stack was decoded
+from a `CapturedPacket` or from `Data`, and the engine keeps zero-copy slices
+instead. Delivered TCP bytes are slices of the packet, so index
+`delivery.data` from `startIndex`.
+
+Each table cap (`maximumStreams`, `maximumDatagrams`) evicts the least
+recently active entry in O(1).
 
 ## Native AF_PACKET capture (Linux)
 

@@ -237,6 +237,124 @@ print(
         + String(format: "%.1f ms (%.0f MB/s)", streamMs, Double(response.count) / streamMs / 1000))
 sink &+= UInt64(bodyBytes)
 
+// MARK: - Many flows (table caps)
+
+// Far more flows than the table cap, one segment (or first fragment) each, so
+// almost every packet evicts the least recently active entry. Before the
+// bounded-eviction work each eviction scanned the whole table (O(n) per packet).
+func flowFrame(index: Int, payload: [UInt8]) -> Data {
+    let total = 20 + 20 + payload.count
+    var bytes: [UInt8] = [0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x08, 0x00]
+    bytes += [0x45, 0x00, UInt8(total >> 8), UInt8(total & 0xFF), 0, 0, 0x40, 0x00, 0x40, 0x06, 0, 0]
+    bytes += [10, UInt8((index >> 16) & 0xFF), UInt8((index >> 8) & 0xFF), UInt8(index & 0xFF), 10, 255, 0, 1]
+    let port = UInt16(1024 + index % 60_000)
+    bytes += [UInt8(port >> 8), UInt8(port & 0xFF), 0x00, 0x50]
+    bytes += [0, 0, 0x10, 0x00, 0, 0, 0, 1, 0x50, 0x18, 0xFF, 0xFF, 0, 0, 0, 0]
+    return Data(bytes + payload)
+}
+func fragmentFrame(index: Int) -> Data {
+    let payload = [UInt8](repeating: 0x5A, count: 64)
+    let total = 20 + payload.count
+    var bytes: [UInt8] = [0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x08, 0x00]
+    bytes += [0x45, 0x00, UInt8(total >> 8), UInt8(total & 0xFF), UInt8((index >> 8) & 0xFF), UInt8(index & 0xFF), 0x20, 0x00, 0x40, 0x11, 0, 0]
+    bytes += [10, UInt8((index >> 16) & 0xFF), UInt8((index >> 8) & 0xFF), UInt8(index & 0xFF), 10, 255, 0, 1]
+    return Data(bytes + payload)
+}
+func printPerPacket(_ label: String, _ elapsed: UInt64, _ count: Int) {
+    let padded = label.padding(toLength: 30, withPad: " ", startingAt: 0)
+    print("\(padded) \(String(format: "%8.1f", Double(elapsed) / Double(count))) ns/packet   (\(count) packets)")
+}
+let manyFlows = 200_000
+let flowPayload = Array("hello".utf8)
+let flowPackets = (0..<manyFlows).map {
+    Packet.decode(flowFrame(index: $0, payload: flowPayload), startingAt: .ethernet, using: registry)
+}
+let fragmentPackets = (0..<manyFlows / 4).map {
+    Packet.decode(fragmentFrame(index: $0), startingAt: .ethernet, using: registry)
+}
+let flowEpoch = Date(timeIntervalSince1970: 1_600_000_000)
+print("")
+do {
+    let reassembler = TCPReassembler(configuration: .init(maximumStreams: 4096))
+    var delivered = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, packet) in flowPackets.enumerated() {
+        delivered &+= await reassembler.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)).count
+    }
+    printPerPacket("TCPReassembler many flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
+    sink &+= UInt64(delivered)
+}
+do {
+    let assembler = TCPConnectionAssembler(configuration: .init(maximumStreams: 4096))
+    var delivered = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, packet) in flowPackets.enumerated() {
+        delivered &+= await assembler.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)).count
+    }
+    printPerPacket("TCPConnectionAssembler flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
+    sink &+= UInt64(delivered)
+}
+do {
+    let defragmenter = IPDefragmenter()
+    var pending = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, packet) in fragmentPackets.enumerated() {
+        if case .incomplete = await defragmenter.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)) {
+            pending &+= 1
+        }
+    }
+    printPerPacket("IPDefragmenter many datagrams", DispatchTime.now().uptimeNanoseconds - start, fragmentPackets.count)
+    sink &+= UInt64(pending)
+}
+// The same many-flows workload through the synchronous engine (no actor hop),
+// from `DecodedStack` input on a reused stack.
+do {
+    var engine = TCPReassembler.Engine(configuration: .init(maximumStreams: 4096))
+    var deliveries: [TCPSegmentDelivery] = []
+    var delivered = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, packet) in flowPackets.enumerated() {
+        deliveries.removeAll(keepingCapacity: true)
+        engine.process(packet, nowNanoseconds: 1_600_000_000_000_000_000 + Int64(index) * 1_000_000, into: &deliveries)
+        delivered &+= deliveries.count
+    }
+    printPerPacket("TCPReassembler.Engine flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
+    sink &+= UInt64(delivered)
+}
+do {
+    let frames = (0..<manyFlows).map { flowFrame(index: $0, payload: flowPayload) }
+    let decoder = StackDecoder(registry: registry)
+    var stack = DecodedStack()
+    var engine = TCPReassembler.Engine(configuration: .init(maximumStreams: 4096))
+    var deliveries: [TCPSegmentDelivery] = []
+    var delivered = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, frame) in frames.enumerated() {
+        decoder.decode(frame, startingAt: .ethernet, into: &stack)
+        deliveries.removeAll(keepingCapacity: true)
+        engine.process(
+            stack, ownership: .owned, nowNanoseconds: 1_600_000_000_000_000_000 + Int64(index) * 1_000_000,
+            into: &deliveries)
+        delivered &+= deliveries.count
+    }
+    printPerPacket("StackDecoder+Engine flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
+    sink &+= UInt64(delivered)
+}
+do {
+    var engine = HTTPStreamAssembler.Engine()
+    var events: [HTTPStreamEvent] = []
+    var bodyBytes = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for packet in streamPackets {
+        events.removeAll(keepingCapacity: true)
+        engine.process(packet, into: &events)
+        for event in events { bodyBytes += event.body.count }
+    }
+    let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+    print("HTTPStreamAssembler.Engine: \(bodyBytes) body bytes in " + String(format: "%.1f ms", ms))
+    sink &+= UInt64(bodyBytes)
+}
+
 // MARK: - Serialization and checksums
 
 // Crafting an Ethernet/IPv4/TCP packet with a 1400-byte payload and computed

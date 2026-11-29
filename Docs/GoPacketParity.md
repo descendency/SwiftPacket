@@ -22,7 +22,8 @@ Worth stating first, because parity is not the ceiling:
 - **Memory safety as a tested invariant**: bounds-checked reads that throw,
   never trap, backed by fuzz suites. GoPacket recovers from panics instead.
 - **Structured concurrency**: backpressured `AsyncSequence` capture with
-  cancellation and Swift 6 actor-isolated reassembly.
+  cancellation and Swift 6 actor-isolated reassembly (each actor wraps a
+  synchronous `Engine` for single-threaded or embedded use).
 - **DNS rdata & ICMP ergonomics**: decoded TXT/MX/SRV/SOA/CAA/SVCB/HTTPS/EDNS0
   plus DNS-over-TCP framing, and quoted-flow recovery from truncated ICMP errors.
 

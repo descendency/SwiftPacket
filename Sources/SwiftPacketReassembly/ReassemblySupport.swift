@@ -1,0 +1,225 @@
+import Foundation
+import SwiftPacketCore
+
+// MARK: - Input ownership
+
+/// Whether the bytes inside a ``DecodedStack`` handed to a reassembly engine
+/// may be kept after the call returns.
+///
+/// Engines retain some input bytes between calls: out-of-order TCP segments,
+/// IP fragments and their header template. A `DecodedStack` filled by
+/// `StackDecoder.decode(_:into:)` from a `BorrowedPacketView` holds `Data`
+/// slices that alias a receive buffer valid only inside the borrow callback,
+/// so anything retained from it must be copied first; a stack filled from a
+/// `CapturedPacket` or from `Data` owns its bytes, and slices of it can be
+/// kept as they are.
+///
+/// Only *retained* bytes are affected. Bytes an engine hands straight back
+/// (in-order TCP deliveries on the fast path) are slices of the input in both
+/// cases, so on the borrowed path they too are valid only inside the callback.
+/// Stream engines (HTTP, TLS, SSH) always copy what they buffer.
+public enum PacketBufferOwnership: Sendable, Hashable {
+    /// The stack's bytes are owned `Data` (decoded from a `CapturedPacket`,
+    /// a `Packet`'s data, or bare `Data`); retained bytes are kept as slices.
+    case owned
+    /// The stack's bytes alias a borrowed buffer (decoded from a
+    /// `BorrowedPacketView`); every retained byte is copied into owned
+    /// storage. The default for `DecodedStack` input, because it is always
+    /// safe.
+    case borrowed
+}
+
+// MARK: - Time
+
+/// The time source shared by every reassembly engine.
+///
+/// Engines keep time as `Int64` nanoseconds since the Unix epoch (the scale of
+/// `CaptureInfo.timestampNanoseconds`). For each call the time is, in order of
+/// preference:
+///
+/// 1. the caller's explicit `now` / `nowNanoseconds`;
+/// 2. the packet's capture timestamp (`Packet.captureInfo` /
+///    `DecodedStack.captureInfo`);
+/// 3. the latest time the engine has already seen (a packet with no metadata,
+///    or `flush` / `close` without a time);
+/// 4. the wall clock, only while the engine has never seen an explicit or
+///    packet time.
+///
+/// The engine's clock never moves backwards: it is the maximum time seen so
+/// far, and idleness is measured against it. A packet stamped earlier than the
+/// clock (non-monotonic or merged captures) is treated as arriving at the
+/// current clock time, so it can neither underflow an idle computation nor
+/// age everything else out. Wall-clock readings taken before the first real
+/// timestamp are provisional: the first explicit or packet time replaces
+/// them (and every entry the engine holds is re-stamped to it), so a replay
+/// that starts with a few unstamped packets is not pinned to today's date.
+struct ReassemblyClock: Sendable {
+    /// The engine's current time; meaningful once anything has been seen.
+    private(set) var now: Int64 = .min
+    /// Whether `now` comes from explicit or packet times (not the wall clock).
+    private(set) var hasTimestamp = false
+
+    /// Resolves the time for one call and advances the clock. `rebased` is
+    /// `true` when the clock just switched from provisional wall-clock time to
+    /// the first real timestamp; the engine must then re-stamp what it holds.
+    @inline(__always)
+    mutating func advance(explicit: Int64?, packet: Int64?) -> (now: Int64, rebased: Bool) {
+        if let time = explicit ?? packet {
+            if !hasTimestamp {
+                let rebased = now != .min
+                hasTimestamp = true
+                now = time
+                return (now, rebased)
+            }
+            if time > now { now = time }
+            return (now, false)
+        }
+        if !hasTimestamp {
+            let wall = CaptureInfo.nanoseconds(from: Date())
+            if wall > now { now = wall }
+        }
+        return (now, false)
+    }
+
+    /// `timeout` in nanoseconds, saturating (and treating NaN as "never").
+    static func nanoseconds(_ timeout: TimeInterval) -> Int64 {
+        if timeout.isNaN { return .max }
+        let scaled = timeout * 1e9
+        if scaled >= 9.2e18 { return .max }
+        if scaled <= -9.2e18 { return .min }
+        return Int64(scaled.rounded())
+    }
+
+    /// Whether an entry last active at `last` has been idle longer than
+    /// `timeout` at `now` (`last < now - timeout`, without overflow).
+    @inline(__always)
+    static func isIdle(last: Int64, now: Int64, timeout: Int64) -> Bool {
+        let (elapsed, overflow) = now.subtractingReportingOverflow(last)
+        if overflow { return now > last }
+        return elapsed > timeout
+    }
+
+    static func nanoseconds(_ date: Date?) -> Int64? {
+        date.map { CaptureInfo.nanoseconds(from: $0) }
+    }
+}
+
+// MARK: - LRU table
+
+/// A hash table that also keeps its entries in least-recently-inserted order
+/// (an intrusive doubly linked list over a slab of nodes), so the oldest
+/// entry can be found and removed in O(1).
+///
+/// Engines use it as "ordered by last activity": every touch is a ``take(_:)``
+/// followed by ``append(_:_:)``, which moves the entry to the newest end, and
+/// because an engine's clock never goes backwards the list order is also the
+/// order of the entries' last-activity times. Cap eviction is then O(1) and an
+/// idle sweep stops at the first entry that is still active.
+struct LRUTable<Key: Hashable, Value> {
+    fileprivate struct Node {
+        var key: Key?
+        var value: Value?
+        var older: Int
+        var newer: Int
+    }
+
+    private var slots: [Key: Int] = [:]
+    private var nodes: [Node] = []
+    private var freeSlots: [Int] = []
+    private var oldestSlot = -1
+    private var newestSlot = -1
+
+    init() {}
+
+    var count: Int { slots.count }
+    var isEmpty: Bool { slots.isEmpty }
+
+    /// The value for `key`, without changing its position.
+    func peek(_ key: Key) -> Value? {
+        guard let slot = slots[key] else { return nil }
+        return nodes[slot].value
+    }
+
+    /// Removes `key` and returns its value (uniquely referenced, so it can be
+    /// mutated in place and appended back).
+    mutating func take(_ key: Key) -> Value? {
+        guard let slot = slots.removeValue(forKey: key) else { return nil }
+        return release(slot)
+    }
+
+    /// Inserts `value` as the newest entry, replacing (and moving) any
+    /// existing entry for `key`.
+    mutating func append(_ key: Key, _ value: Value) {
+        if let existing = slots.removeValue(forKey: key) { _ = release(existing) }
+        let node = Node(key: key, value: value, older: newestSlot, newer: -1)
+        let slot: Int
+        if let free = freeSlots.popLast() {
+            slot = free
+            nodes[slot] = node
+        } else {
+            slot = nodes.count
+            nodes.append(node)
+        }
+        if newestSlot >= 0 { nodes[newestSlot].newer = slot } else { oldestSlot = slot }
+        newestSlot = slot
+        slots[key] = slot
+    }
+
+    /// Applies `body` to the oldest entry, if any.
+    func withOldest<R>(_ body: (Key, Value) -> R) -> R? {
+        guard oldestSlot >= 0, let key = nodes[oldestSlot].key, let value = nodes[oldestSlot].value
+        else { return nil }
+        return body(key, value)
+    }
+
+    /// Removes and returns the oldest entry.
+    @discardableResult
+    mutating func removeOldest() -> (key: Key, value: Value)? {
+        guard oldestSlot >= 0, let key = nodes[oldestSlot].key else { return nil }
+        let slot = slots.removeValue(forKey: key)!
+        return (key, release(slot)!)
+    }
+
+    /// Every key, oldest first.
+    func keysOldestFirst() -> [Key] {
+        var keys: [Key] = []
+        keys.reserveCapacity(slots.count)
+        var slot = oldestSlot
+        while slot >= 0 {
+            keys.append(nodes[slot].key!)
+            slot = nodes[slot].newer
+        }
+        return keys
+    }
+
+    /// Mutates every value in place, without changing the order.
+    mutating func updateAll(_ body: (inout Value) -> Void) {
+        var slot = oldestSlot
+        while slot >= 0 {
+            body(&nodes[slot].value!)
+            slot = nodes[slot].newer
+        }
+    }
+
+    mutating func removeAll() {
+        slots.removeAll()
+        nodes.removeAll()
+        freeSlots.removeAll()
+        oldestSlot = -1
+        newestSlot = -1
+    }
+
+    private mutating func release(_ slot: Int) -> Value? {
+        let older = nodes[slot].older
+        let newer = nodes[slot].newer
+        if older >= 0 { nodes[older].newer = newer } else { oldestSlot = newer }
+        if newer >= 0 { nodes[newer].older = older } else { newestSlot = older }
+        let value = nodes[slot].value
+        nodes[slot] = Node(key: nil, value: nil, older: -1, newer: -1)
+        freeSlots.append(slot)
+        return value
+    }
+}
+
+extension LRUTable: Sendable where Key: Sendable, Value: Sendable {}
+extension LRUTable.Node: Sendable where Key: Sendable, Value: Sendable {}

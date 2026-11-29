@@ -32,6 +32,9 @@ It has no C dependencies and builds without libpcap.
   `CaptureConfig`, `CaptureStatistics`, and `PcapError`. It needs libpcap.
 - `SwiftPacketReassembly` adds `IPDefragmenter`, `TCPReassembler`,
   `TCPConnectionAssembler`, and the TLS, HTTP, and SSH stream assemblers.
+  Each is an actor wrapping a synchronous, embeddable `Engine` value
+  (`TCPReassembler.Engine`, …) that takes ``Packet`` or ``DecodedStack``
+  input and times out by packet time (``CaptureInfo/timestampNanoseconds``).
 - `SwiftPacket` re-exports all three, so `import SwiftPacket` gives the whole
   library, as in the examples here.
 
