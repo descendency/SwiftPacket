@@ -5,7 +5,7 @@ import SwiftPacketCapture
 import SwiftPacketCore
 
 /// Covers the CaptureFileReader fast paths: zero-copy packet data, the
-/// cached pcapng metadata scan, and CaptureInfo's Double-backed timestamp.
+/// cached pcapng metadata scan, and CaptureInfo's integer-nanosecond timestamp.
 @Suite("Capture file reader overhead")
 struct CaptureFileReaderOverheadTests {
     static let frame = Data((0..<74).map { UInt8($0) })
@@ -119,23 +119,39 @@ struct CaptureFileReaderOverheadTests {
         #expect(reader.interfaceStatistics.first?.received == 10)
     }
 
-    @Test("CaptureInfo.timestamp round-trips any Date exactly")
+    @Test("CaptureInfo.timestamp round-trips a Date to the nanosecond (exactly away from 2001)")
     func timestampExact() {
-        let dates = [
-            Date(timeIntervalSinceReferenceDate: 0),
-            Date(timeIntervalSinceReferenceDate: 0.1 + 0.2),
+        // Storage is integer nanoseconds since 1970 (it used to be the
+        // Date's own Double, which round-tripped bit-exactly). A Date now
+        // comes back identical when its own resolution is coarser than 1 ns
+        // (more than ~97 days from 2001-01-01), and to the nearest
+        // nanosecond otherwise; out-of-range Dates saturate.
+        let exact = [
             Date(timeIntervalSince1970: 1_700_000_000.123_456_789),
-            Date(timeIntervalSinceReferenceDate: -12_345.678),
-            Date.distantFuture,
+            Date(timeIntervalSince1970: 0),
+            Date(timeIntervalSince1970: -1_000_000_000.25),
+            Date(timeIntervalSinceReferenceDate: 8_400_000.1),
         ]
-        for date in dates {
+        for date in exact {
             let info = CaptureInfo(timestamp: date, captureLength: 1, originalLength: 1)
             #expect(info.timestamp == date)
             #expect(info.timestamp.timeIntervalSinceReferenceDate == date.timeIntervalSinceReferenceDate)
             #expect(info == CaptureInfo(timestamp: date, captureLength: 1, originalLength: 1))
         }
+        let nearReference = [
+            Date(timeIntervalSinceReferenceDate: 0),
+            Date(timeIntervalSinceReferenceDate: 0.1 + 0.2),
+            Date(timeIntervalSinceReferenceDate: -12_345.678),
+        ]
+        for date in nearReference {
+            let info = CaptureInfo(timestamp: date, captureLength: 1, originalLength: 1)
+            #expect(abs(info.timestamp.timeIntervalSince(date)) <= 0.5e-9)
+        }
         #expect(
-            CaptureInfo(timestamp: dates[0], captureLength: 1, originalLength: 1)
-                != CaptureInfo(timestamp: dates[1], captureLength: 1, originalLength: 1))
+            CaptureInfo(timestamp: .distantFuture, captureLength: 1, originalLength: 1)
+                .timestampNanoseconds == .max)
+        #expect(
+            CaptureInfo(timestamp: nearReference[0], captureLength: 1, originalLength: 1)
+                != CaptureInfo(timestamp: nearReference[1], captureLength: 1, originalLength: 1))
     }
 }

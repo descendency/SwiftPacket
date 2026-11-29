@@ -73,6 +73,23 @@ public struct LayerSequence: Sequence {
     let registry: DecoderRegistry
     let limit: Int
 
+    /// Capture metadata of the ``CapturedPacket`` whose layers these are.
+    public let captureInfo: CaptureInfo?
+    /// Link-layer type of the ``CapturedPacket`` whose layers these are.
+    public let linkType: LinkType?
+
+    init(
+        data: Data, first: LayerType, registry: DecoderRegistry, limit: Int,
+        captureInfo: CaptureInfo? = nil, linkType: LinkType? = nil
+    ) {
+        self.data = data
+        self.first = first
+        self.registry = registry
+        self.limit = limit
+        self.captureInfo = captureInfo
+        self.linkType = linkType
+    }
+
     public func makeIterator() -> LayerIterator {
         LayerIterator(data: data, first: first, registry: registry, limit: limit)
     }
@@ -84,10 +101,14 @@ extension CapturedPacket {
     /// Decoding advances only as the sequence is iterated, so a consumer that
     /// stops early does not decode deeper layers. If the registry has no mapping
     /// for this packet's link type, the sequence yields a single opaque
-    /// ``Payload``.
+    /// ``Payload``. The sequence exposes this packet's ``info`` and
+    /// ``linkType`` as ``LayerSequence/captureInfo`` and
+    /// ``LayerSequence/linkType``.
     public func lazyLayers(using registry: DecoderRegistry, layerLimit: Int = 32) -> LayerSequence {
         let first = registry.initialLayerType(for: linkType) ?? .payload
-        return LayerSequence(data: data, first: first, registry: registry, limit: layerLimit)
+        return LayerSequence(
+            data: data, first: first, registry: registry, limit: layerLimit,
+            captureInfo: info, linkType: linkType)
     }
 
     /// Lazily finds the first layer of type `L`, decoding only as far as needed.

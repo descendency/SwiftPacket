@@ -37,6 +37,10 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
 
     private var _linkType: LinkType
 
+    /// Whether the handle delivers nanosecond timestamps (`tv_usec` then
+    /// holds nanoseconds). Fixed once the handle is activated or opened.
+    let nanosecondTimestamps: Bool
+
     /// Selectable file descriptor for live capture handles (`-1` when unsupported
     /// or for savefiles).
     private let selectableFD: Int32
@@ -59,6 +63,8 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         self.handle = handle
         self.isLive = isLive
         self._linkType = LinkType(rawValue: pcap_datalink(handle))
+        self.nanosecondTimestamps =
+            pcap_get_tstamp_precision(handle) == PCAP_TSTAMP_PRECISION_NANO
         self.queue = DispatchQueue(label: "com.swiftpacket.capture")
 
         var nonBlocking = false
@@ -374,7 +380,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                 let bytes = Data(bytes: dataPtr, count: Int(header.caplen))
                 return CapturedPacket(
                     data: bytes,
-                    info: CaptureInfo(header),
+                    info: CaptureInfo(header, nanosecondPrecision: nanosecondTimestamps),
                     linkType: _linkType
                 )
             case 0:  // nothing buffered (non-blocking) or live timeout: wait
@@ -405,7 +411,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                 let buf = UnsafeBufferPointer(start: dataPtr, count: Int(header.caplen))
                 let view = BorrowedPacketView(
                     buffer: buf,
-                    info: CaptureInfo(header),
+                    info: CaptureInfo(header, nanosecondPrecision: nanosecondTimestamps),
                     linkType: _linkType
                 )
                 return try body(view)
@@ -421,7 +427,9 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     }
 
     private func readBatch(maxCount: Int) throws -> [CapturedPacket]? {
-        let collector = PcapBatchCollector(capacity: min(maxCount, 256), linkType: _linkType)
+        let collector = PcapBatchCollector(
+            capacity: min(maxCount, 256), linkType: _linkType,
+            nanosecondTimestamps: nanosecondTimestamps)
         let cnt = Int32(min(maxCount, Int(Int32.max)))
 
         while true {
@@ -486,9 +494,11 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
 private final class PcapBatchCollector {
     var packets: [CapturedPacket] = []
     let linkType: LinkType
+    let nanosecondTimestamps: Bool
 
-    init(capacity: Int, linkType: LinkType) {
+    init(capacity: Int, linkType: LinkType, nanosecondTimestamps: Bool) {
         self.linkType = linkType
+        self.nanosecondTimestamps = nanosecondTimestamps
         self.packets.reserveCapacity(capacity)
     }
 }
@@ -507,7 +517,7 @@ private func pcapBatchCallback(
     collector.packets.append(
         CapturedPacket(
             data: bytes,
-            info: CaptureInfo(header),
+            info: CaptureInfo(header, nanosecondPrecision: collector.nanosecondTimestamps),
             linkType: collector.linkType
         ))
 }

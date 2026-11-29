@@ -47,6 +47,21 @@ public struct DecodedStack: Sendable {
     /// is reused across ``reset()`` calls.
     public private(set) var layerTypes: [LayerType] = []
 
+    /// Capture metadata of the packet last decoded into this stack, when it
+    /// was decoded from a ``CapturedPacket`` or ``BorrowedPacketView``;
+    /// `nil` after ``reset()`` or a raw-bytes decode
+    /// (``StackDecoder/decode(_:startingAt:into:)``).
+    public internal(set) var captureInfo: CaptureInfo?
+    /// Link-layer type of the packet last decoded into this stack; `nil`
+    /// under the same conditions as ``captureInfo``.
+    public internal(set) var linkType: LinkType?
+
+    /// The capture time as exact nanoseconds since the Unix epoch, or `nil`
+    /// without capture metadata.
+    public var timestampNanoseconds: Int64? { captureInfo?.timestampNanoseconds }
+    /// The capture time as a (lossy) `Date`, or `nil` without capture metadata.
+    public var timestamp: Date? { captureInfo?.timestamp }
+
     /// Tracks which IP version was decoded most recently (4 or 6), so
     /// tunneled packets (e.g. 6in4) pair their transport layer with the
     /// innermost IP header.
@@ -56,8 +71,30 @@ public struct DecodedStack: Sendable {
 
     public init() {}
 
-    /// Clears every slot for reuse, keeping array capacity.
+    /// Clears every slot for reuse, keeping array capacity, and the capture
+    /// metadata (``captureInfo``, ``linkType``).
     public mutating func reset() {
+        resetLayers()
+        clearCaptureMetadata()
+    }
+
+    @inline(__always)
+    mutating func clearCaptureMetadata() {
+        if captureInfo != nil { captureInfo = nil }
+        linkType = nil
+    }
+
+    /// Sets the capture metadata, overwriting what was there (one store
+    /// instead of a clear in ``reset()`` followed by a set).
+    @inline(__always)
+    mutating func setCaptureMetadata(_ info: CaptureInfo, linkType: LinkType) {
+        captureInfo = info
+        self.linkType = linkType
+    }
+
+    /// Clears every layer slot for reuse, keeping array capacity; leaves the
+    /// capture metadata for the caller to overwrite.
+    mutating func resetLayers() {
         // Only clear slots that hold a value. A typical packet fills two or
         // three of these, and assigning `nil` to an occupied-or-not slot runs
         // a generic, metadata-driven destroy of the old value every time.
@@ -433,17 +470,20 @@ public struct StackDecoder: Sendable {
     }
 
     /// Decodes `captured` into `stack`, choosing the starting layer from the
-    /// packet's link type (falling back to raw payload if unmapped).
+    /// packet's link type (falling back to raw payload if unmapped). The
+    /// stack's ``DecodedStack/captureInfo`` and ``DecodedStack/linkType`` are
+    /// set from `captured`.
     public func decode(_ captured: CapturedPacket, into stack: inout DecodedStack) {
-        guard let first = registry.initialLayerType(for: captured.linkType) else {
-            stack.reset()
+        if let first = registry.initialLayerType(for: captured.linkType) {
+            decodeLayers(captured.data, startingAt: first, into: &stack)
+        } else {
+            stack.resetLayers()
             if !captured.data.isEmpty {
                 stack.payload = Payload(captured.data)
                 stack.record(.payload)
             }
-            return
         }
-        decode(captured.data, startingAt: first, into: &stack)
+        stack.setCaptureMetadata(captured.info, linkType: captured.linkType)
     }
 
     /// Decodes a borrowed zero-copy ``BorrowedPacketView`` into `stack` without
@@ -453,24 +493,38 @@ public struct StackDecoder: Sendable {
     ///   `layerContents` or `payload`) alias the borrowed receive buffer and
     ///   are valid only while `view` remains borrowed. Extract scalar fields or
     ///   call `stack.reset()` before returning from the borrow callback.
+    ///   (``DecodedStack/captureInfo`` and ``DecodedStack/linkType``, set from
+    ///   `view`, are owned copies and stay valid.)
     public func decode(_ view: borrowing BorrowedPacketView, into stack: inout DecodedStack) {
         let linkType = view.linkType
         view.withNoCopyData { data in
             guard let first = registry.initialLayerType(for: linkType) else {
-                stack.reset()
+                stack.resetLayers()
                 if !data.isEmpty {
                     stack.payload = Payload(data)
                     stack.record(.payload)
                 }
                 return
             }
-            decode(data, startingAt: first, into: &stack)
+            decodeLayers(data, startingAt: first, into: &stack)
         }
+        stack.setCaptureMetadata(view.info, linkType: linkType)
     }
 
-    /// Decodes `data` starting from `first` into `stack`. Clears `stack` first.
+    /// Decodes `data` starting from `first` into `stack`. Clears `stack`
+    /// first, including its capture metadata (bare bytes carry none).
     public func decode(_ data: Data, startingAt first: LayerType, into stack: inout DecodedStack) {
-        stack.reset()
+        stack.clearCaptureMetadata()
+        decodeLayers(data, startingAt: first, into: &stack)
+    }
+
+    /// The decode loop: clears the layer slots (not the capture metadata)
+    /// and decodes `data` from `first`.
+    @inline(__always)
+    private func decodeLayers(
+        _ data: Data, startingAt first: LayerType, into stack: inout DecodedStack
+    ) {
+        stack.resetLayers()
         var type = first
         var current = data
         var produced = 0

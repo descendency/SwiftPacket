@@ -168,7 +168,7 @@ let decoder = StackDecoder()
 var stack = DecodedStack()          // reused across packets
 for try await captured in reader.packets() {
     decoder.decode(captured, into: &stack)
-    if let tcp = stack.tcp { tally(tcp.destinationPort) }
+    if let tcp = stack.tcp { tally(tcp.destinationPort, at: stack.timestampNanoseconds!) }
 }
 ```
 
@@ -258,13 +258,49 @@ for try await captured in reader.packets() {
 }
 
 // Write pcapng (or .pcap) with microsecond or nanosecond timestamps.
-let writer = try CaptureFileWriter(url: out, linkType: .ethernet, format: .pcapng)
-for packet in packets { writer.write(packet) }
+let writer = try CaptureFileWriter(
+    url: out, linkType: .ethernet, format: .pcapng, timestampPrecision: .nanosecond)
+for packet in packets { try writer.write(packet) }
 writer.close()
 ```
 
 The libpcap-backed `PcapFileReader`/`PcapFileWriter` remain available in
 `SwiftPacketCapture`.
+
+## Timestamps and capture metadata
+
+Capture times are stored exactly, as integer nanoseconds since the Unix epoch
+(`Int64`, covering 1677–2262). Every reader (classic pcap at either precision,
+pcapng at any `if_tsresol`, libpcap, Linux `AF_PACKET`) and every writer works
+in integers, so a nanosecond capture round-trips without loss.
+`CaptureInfo.timestamp` is still there as a `Date`, but a `Date` only resolves
+to about 120 ns for current dates, so prefer `timestampNanoseconds` for
+ordering, arithmetic, and re-writing.
+
+A packet decoded from a `CapturedPacket` keeps its capture metadata, so
+downstream code needs nothing else:
+
+```swift
+for try await captured in reader.packets() {
+    let packet = captured.decoded(using: .standard)
+    packet.timestampNanoseconds         // Int64? — exact
+    packet.timestamp                    // Date? — convenience, lossy
+    packet.captureInfo?.interfaceID     // lengths, pcapng interface/comment/direction
+    packet.linkType                     // LinkType?
+}
+```
+
+`captureInfo` and `linkType` are `nil` for packets decoded from bare bytes
+(`Packet.decode(_:startingAt:using:)`) or built by hand, and serialization
+ignores them. `DecodedStack` carries the same fields after
+`StackDecoder.decode(captured, into:)`, and `CapturedPacket(packet)` turns a
+decoded packet back into a capture.
+
+`PcapFileReader` opens files at nanosecond precision (libpcap scales
+microsecond files up exactly), `PcapFileWriter(path:linkType:timestampPrecision:)`
+writes either precision, and `LiveCapture.timestampPrecision` reports what the
+device actually delivers when `CaptureConfig.timestampPrecision = .nanosecond`
+is requested.
 
 ## Usage
 

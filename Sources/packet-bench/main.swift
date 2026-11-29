@@ -80,6 +80,26 @@ let fast = time("StackDecoder") {
 
 print(String(format: "\nStackDecoder speedup: %.2fx", general / fast))
 
+// The same frame as a `CapturedPacket` (what a capture source yields), so the
+// decode also carries the capture metadata onto the result.
+let capturedFrame = CapturedPacket(
+    data: frame,
+    info: CaptureInfo(timestamp: Date(), captureLength: frame.count, originalLength: frame.count),
+    linkType: .ethernet)
+print("")
+_ = time("CapturedPacket.decoded") {
+    for _ in 0..<iterations {
+        let packet = capturedFrame.decoded(using: registry)
+        sink &+= UInt64(packet.layer(TCP.self)?.destinationPort ?? 0)
+    }
+}
+_ = time("StackDecoder CapturedPacket") {
+    for _ in 0..<iterations {
+        stackDecoder.decode(capturedFrame, into: &stack)
+        sink &+= UInt64(stack.tcp?.destinationPort ?? 0)
+    }
+}
+
 // MARK: - UDP routing
 
 // An Ethernet / IPv4 / UDP datagram to an unassigned port (40000 → 9999) with

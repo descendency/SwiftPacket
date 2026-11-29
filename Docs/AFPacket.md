@@ -94,7 +94,7 @@ socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL))
 bind(sockaddr_ll{ sll_ifindex: if_nametoindex(name) })
 setsockopt(PACKET_ADD_MEMBERSHIP, PACKET_MR_PROMISC)   // if promiscuous
 setsockopt(SOL_SOCKET, SO_TIMESTAMPNS, 1)
-recvmsg(...)  // cmsg: SCM_TIMESTAMPNS → CaptureInfo.timestamp
+recvmsg(...)  // cmsg: SCM_TIMESTAMPNS → CaptureInfo.timestampNanoseconds
               // cmsg: PACKET_AUXDATA → tp_vlan_tci for stripped VLANs
 ```
 

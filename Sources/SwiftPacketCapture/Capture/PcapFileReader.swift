@@ -10,11 +10,29 @@ public final class PcapFileReader: PacketSource, Sendable {
 
     public var linkType: LinkType { engine.linkType }
 
-    /// Opens the `.pcap` file at `path`.
+    /// The timestamp precision libpcap delivers for this file. Always
+    /// ``TimestampPrecision/nanosecond``: the file is opened with
+    /// `pcap_open_offline_with_tstamp_precision(…, PCAP_TSTAMP_PRECISION_NANO)`,
+    /// so nanosecond files keep full precision and microsecond files are
+    /// scaled up exactly (×1000) by libpcap.
+    public var timestampPrecision: TimestampPrecision {
+        engine.nanosecondTimestamps ? .nanosecond : .microsecond
+    }
+
+    /// Opens the `.pcap` (or, where libpcap supports it, `.pcapng`) file at
+    /// `path`.
+    ///
+    /// Timestamps are read at nanosecond precision, so
+    /// ``CaptureInfo/timestampNanoseconds`` is exact for both microsecond and
+    /// nanosecond files. (Plain `pcap_open_offline` would truncate a
+    /// nanosecond file to microseconds.)
     /// - Throws: ``PcapError`` if the file cannot be opened or parsed.
     public init(path: String) throws {
         let (opened, message) = withPcapErrorBuffer { errbuf in
-            path.withCString { pcap_open_offline($0, errbuf) }
+            path.withCString {
+                pcap_open_offline_with_tstamp_precision(
+                    $0, UInt32(PCAP_TSTAMP_PRECISION_NANO), errbuf)
+            }
         }
         guard let handle = opened else {
             throw PcapError(message: message.isEmpty ? "pcap_open_offline failed" : message)

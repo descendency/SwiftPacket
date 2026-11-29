@@ -186,7 +186,9 @@ extension Packet {
     /// Serializes this packet's layers back into bytes.
     ///
     /// Every layer must conform to ``SerializableLayer``; otherwise
-    /// ``SerializationError/layerNotSerializable(_:)`` is thrown.
+    /// ``SerializationError/layerNotSerializable(_:)`` is thrown. Only the
+    /// layers are serialized: capture metadata (``Packet/captureInfo``,
+    /// ``Packet/linkType``) is not part of the bytes and is ignored.
     public func serializedData(options: SerializeOptions = SerializeOptions()) throws -> Data {
         let serializable = try layers.map { layer -> any SerializableLayer in
             guard let s = layer as? any SerializableLayer else {

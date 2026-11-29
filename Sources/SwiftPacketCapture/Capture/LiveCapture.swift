@@ -22,6 +22,16 @@ public final class LiveCapture: PacketSource, Sendable {
 
     public var linkType: LinkType { engine.linkType }
 
+    /// The timestamp precision the activated handle actually delivers
+    /// (`pcap_get_tstamp_precision`). Requesting
+    /// ``CaptureConfig/timestampPrecision`` `= .nanosecond` is best effort:
+    /// a device that cannot supply nanoseconds stays at microseconds. Either
+    /// way ``CaptureInfo/timestampNanoseconds`` is exact for what the device
+    /// delivered.
+    public var timestampPrecision: TimestampPrecision {
+        engine.nanosecondTimestamps ? .nanosecond : .microsecond
+    }
+
     /// Opens a live capture on the named interface (for example `"en0"`).
     /// - Throws: ``PcapError`` if the interface cannot be opened or activated.
     public init(interface: String, config: CaptureConfig = .default) throws {

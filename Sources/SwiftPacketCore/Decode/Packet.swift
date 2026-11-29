@@ -6,6 +6,13 @@ import Foundation
 /// Decoding never throws — a decoder error becomes a trailing ``DecodeFailure``
 /// layer and unrecognized bytes become a trailing ``Payload`` — so a `Packet`
 /// always represents as much of the input as could be understood.
+///
+/// A packet decoded from a ``CapturedPacket`` (``CapturedPacket/decoded(using:)``)
+/// keeps its capture metadata — ``captureInfo`` (timestamp, lengths, pcapng
+/// interface/comment/direction) and ``linkType`` — so code downstream of the
+/// decoder needs nothing else. Packets decoded from bare bytes
+/// (``Packet/decode(_:startingAt:using:layerLimit:)``) or built by hand have
+/// `nil` metadata.
 public struct Packet: Sendable {
     /// The full original bytes the packet was decoded from.
     public let data: Data
@@ -13,10 +20,34 @@ public struct Packet: Sendable {
     /// The decoded layers, outermost first (link → network → transport → …).
     public let layers: [any Layer]
 
-    public init(data: Data, layers: [any Layer]) {
+    /// Capture metadata of the ``CapturedPacket`` this was decoded from, or
+    /// `nil` for a packet decoded from bare bytes or built by hand.
+    ///
+    /// Not part of the wire format: ``serializedData(options:)`` and other
+    /// serialization ignore it.
+    public let captureInfo: CaptureInfo?
+
+    /// Link-layer type of the ``CapturedPacket`` this was decoded from, or
+    /// `nil` for a packet decoded from bare bytes or built by hand.
+    public let linkType: LinkType?
+
+    public init(
+        data: Data, layers: [any Layer], captureInfo: CaptureInfo? = nil,
+        linkType: LinkType? = nil
+    ) {
         self.data = data
         self.layers = layers
+        self.captureInfo = captureInfo
+        self.linkType = linkType
     }
+
+    /// The capture time as exact nanoseconds since the Unix epoch
+    /// (``CaptureInfo/timestampNanoseconds``), or `nil` without capture metadata.
+    public var timestampNanoseconds: Int64? { captureInfo?.timestampNanoseconds }
+
+    /// The capture time as a `Date` (``CaptureInfo/timestamp``; lossy below
+    /// about 120 ns), or `nil` without capture metadata.
+    public var timestamp: Date? { captureInfo?.timestamp }
 
     // MARK: - Accessors
 
@@ -86,6 +117,12 @@ extension Packet {
         using registry: DecoderRegistry,
         layerLimit: Int = 32
     ) -> Packet {
+        Packet(data: data, layers: decodeLayers(data, startingAt: first, using: registry, layerLimit: layerLimit))
+    }
+
+    static func decodeLayers(
+        _ data: Data, startingAt first: LayerType, using registry: DecoderRegistry, layerLimit: Int
+    ) -> [any Layer] {
         var layers: [any Layer] = []
         // Typical stacks are 3–5 layers; one up-front allocation instead of
         // growing 1 → 2 → 4 → 8.
@@ -94,7 +131,7 @@ extension Packet {
         while let layer = iterator.next() {
             layers.append(layer)
         }
-        return Packet(data: data, layers: layers)
+        return layers
     }
 }
 
@@ -103,11 +140,25 @@ extension CapturedPacket {
     ///
     /// The starting layer type is chosen from the packet's ``CapturedPacket/linkType``.
     /// If the registry has no mapping for that link type, the whole packet is
-    /// returned as a single opaque ``Payload``.
+    /// returned as a single opaque ``Payload``. The result carries this
+    /// packet's ``info`` and ``linkType`` as ``Packet/captureInfo`` and
+    /// ``Packet/linkType``.
     public func decoded(using registry: DecoderRegistry) -> Packet {
+        let layers: [any Layer]
         if let first = registry.initialLayerType(for: linkType) {
-            return Packet.decode(data, startingAt: first, using: registry)
+            layers = Packet.decodeLayers(data, startingAt: first, using: registry, layerLimit: 32)
+        } else {
+            layers = data.isEmpty ? [] : [Payload(data)]
         }
-        return Packet(data: data, layers: data.isEmpty ? [] : [Payload(data)])
+        return Packet(data: data, layers: layers, captureInfo: info, linkType: linkType)
+    }
+
+    /// Recovers a captured packet from a decoded one that still carries its
+    /// capture metadata: ``Packet/data`` with ``Packet/captureInfo`` and
+    /// ``Packet/linkType``. `nil` when either is missing (a packet decoded
+    /// from bare bytes or built by hand).
+    public init?(_ packet: Packet) {
+        guard let info = packet.captureInfo, let linkType = packet.linkType else { return nil }
+        self.init(data: packet.data, info: info, linkType: linkType)
     }
 }

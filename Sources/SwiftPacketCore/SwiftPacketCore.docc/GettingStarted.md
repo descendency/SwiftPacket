@@ -26,6 +26,16 @@ for try await captured in reader.packets() {
 }
 ```
 
+The decoded ``Packet`` keeps the capture metadata: ``Packet/captureInfo``
+(lengths, pcapng interface, comment, direction), ``Packet/linkType``, and the
+capture time as exact integer nanoseconds since 1970
+(``Packet/timestampNanoseconds``) or as a `Date` (``Packet/timestamp``, which
+is lossy below about 120 ns):
+
+```swift
+let nanos = packet.timestampNanoseconds!   // e.g. 1_700_000_000_123_456_789
+```
+
 Reach into typed layers by type:
 
 ```swift

@@ -132,7 +132,8 @@ public final class CaptureFileWriter: @unchecked Sendable {
         defer { lock.unlock() }
         guard !closed else { throw CaptureFileWriteError.closed }
         guard format == .pcapng else { throw CaptureFileWriteError.unsupportedInClassicPcap }
-        let totalTicks = combinedTicks(for: timestamp)
+        let totalTicks = Self.combinedTicks(
+            forNanoseconds: CaptureInfo.nanoseconds(from: timestamp), precision: precision)
         var body: [UInt8] = []
         body += Self.u32(interfaceID)
         body += Self.u32(UInt32(totalTicks >> 32))
@@ -275,7 +276,8 @@ public final class CaptureFileWriter: @unchecked Sendable {
     private static func classicRecord(
         _ packet: CapturedPacket, precision: TimestampPrecision
     ) -> Data {
-        let (seconds, subseconds) = ticks(for: packet.info.timestamp, precision: precision)
+        let (seconds, subseconds) = ticks(
+            forNanoseconds: packet.info.timestampNanoseconds, precision: precision)
         let caplen = packet.data.count
         let wirelen = max(caplen, packet.info.originalLength)
         var bytes: [UInt8] = []
@@ -327,7 +329,8 @@ public final class CaptureFileWriter: @unchecked Sendable {
         _ packet: CapturedPacket, interfaceID: UInt32, comment: String?,
         precision: TimestampPrecision
     ) -> Data {
-        let totalTicks = combinedTicks(for: packet.info.timestamp, precision: precision)
+        let totalTicks = combinedTicks(
+            forNanoseconds: packet.info.timestampNanoseconds, precision: precision)
         let caplen = packet.data.count
         let wirelen = max(caplen, packet.info.originalLength)
 
@@ -401,28 +404,30 @@ public final class CaptureFileWriter: @unchecked Sendable {
 
     // MARK: - Timestamp split
 
-    private func combinedTicks(for date: Date) -> UInt64 {
-        Self.combinedTicks(for: date, precision: precision)
+    // Exact integer arithmetic from ``CaptureInfo/timestampNanoseconds``.
+    // Both formats store unsigned times, so instants before 1970 are written
+    // as 0. At microsecond precision the sub-microsecond remainder is
+    // truncated (as libpcap does when it scales nanoseconds down), never
+    // rounded up into the next second.
+
+    /// The pcapng 64-bit tick count (`if_tsresol` 6 or 9).
+    private static func combinedTicks(
+        forNanoseconds nanoseconds: Int64, precision: TimestampPrecision
+    ) -> UInt64 {
+        UInt64(max(0, nanoseconds) / precision.nanosecondsPerTick)
     }
 
-    private static func combinedTicks(for date: Date, precision: TimestampPrecision) -> UInt64 {
-        let (seconds, subseconds) = ticks(for: date, precision: precision)
-        return UInt64(seconds) * precision.ticksPerSecond + UInt64(subseconds)
-    }
-
-    /// Splits a `Date` into whole seconds and sub-second ticks strictly in
-    /// `0 ..< ticksPerSecond` (carrying into `seconds` on round-up overflow).
-    private static func ticks(for date: Date, precision: TimestampPrecision) -> (
-        seconds: UInt32, subseconds: UInt32
-    ) {
-        let interval = max(0.0, date.timeIntervalSince1970)
-        var whole = UInt64(interval.rounded(.down))
-        let scale = precision.ticksPerSecond
-        var sub = UInt64(((interval - Double(whole)) * Double(scale)).rounded())
-        if sub >= scale {
-            whole += 1
-            sub -= scale
+    /// Classic pcap whole seconds and sub-second ticks (strictly in
+    /// `0 ..< ticksPerSecond`). Seconds past `UInt32.max` (year 2106) clamp.
+    private static func ticks(forNanoseconds nanoseconds: Int64, precision: TimestampPrecision)
+        -> (seconds: UInt32, subseconds: UInt32)
+    {
+        let clamped = max(0, nanoseconds)
+        let seconds = clamped / CaptureInfo.nanosecondsPerSecond
+        let subseconds = (clamped % CaptureInfo.nanosecondsPerSecond) / precision.nanosecondsPerTick
+        guard seconds <= Int64(UInt32.max) else {
+            return (UInt32.max, UInt32(precision.ticksPerSecond - 1))
         }
-        return (UInt32(truncatingIfNeeded: whole), UInt32(sub))
+        return (UInt32(seconds), UInt32(subseconds))
     }
 }

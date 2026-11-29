@@ -78,8 +78,12 @@ public struct PcapNGInterfaceDescription: Sendable, Hashable {
 public struct PcapNGInterfaceStatistics: Sendable, Hashable {
     /// Interface ID to which these statistics apply.
     public let interfaceID: UInt32
-    /// Timestamp when the statistics snapshot was recorded.
-    public let timestamp: Date
+    /// When the statistics snapshot was recorded, in nanoseconds since the
+    /// Unix epoch, converted exactly from the interface's `if_tsresol` ticks
+    /// (see ``CaptureInfo/timestampNanoseconds``).
+    public let timestampNanoseconds: Int64
+    /// When the statistics snapshot was recorded, as a (lossy) `Date`.
+    public var timestamp: Date { CaptureInfo.date(fromNanoseconds: timestampNanoseconds) }
     /// Packets received by the interface (`isb_ifrecv`, option 4).
     public let received: UInt64?
     /// Packets dropped by the interface (`isb_ifdrop`, option 5).
@@ -93,7 +97,7 @@ public struct PcapNGInterfaceStatistics: Sendable, Hashable {
 
     public init(
         interfaceID: UInt32,
-        timestamp: Date,
+        timestampNanoseconds: Int64,
         received: UInt64? = nil,
         dropped: UInt64? = nil,
         filterAccepted: UInt64? = nil,
@@ -101,12 +105,30 @@ public struct PcapNGInterfaceStatistics: Sendable, Hashable {
         deliveredToUser: UInt64? = nil
     ) {
         self.interfaceID = interfaceID
-        self.timestamp = timestamp
+        self.timestampNanoseconds = timestampNanoseconds
         self.received = received
         self.dropped = dropped
         self.filterAccepted = filterAccepted
         self.osDropped = osDropped
         self.deliveredToUser = deliveredToUser
+    }
+
+    /// Creates statistics with a `Date` timestamp, rounded to the nearest
+    /// nanosecond (``CaptureInfo/nanoseconds(from:)``).
+    public init(
+        interfaceID: UInt32,
+        timestamp: Date,
+        received: UInt64? = nil,
+        dropped: UInt64? = nil,
+        filterAccepted: UInt64? = nil,
+        osDropped: UInt64? = nil,
+        deliveredToUser: UInt64? = nil
+    ) {
+        self.init(
+            interfaceID: interfaceID,
+            timestampNanoseconds: CaptureInfo.nanoseconds(from: timestamp),
+            received: received, dropped: dropped, filterAccepted: filterAccepted,
+            osDropped: osDropped, deliveredToUser: deliveredToUser)
     }
 }
 
@@ -241,8 +263,8 @@ struct EndianReader: Sendable {
 struct CaptureFileCursor: Sendable {
     private struct Interface: Sendable {
         let linkType: LinkType
-        /// Seconds per timestamp tick (default 1e-6).
-        let tickSeconds: Double
+        /// Tick-to-nanosecond conversion from `if_tsresol` (default 1e-6).
+        let resolution: PcapNGTimestampResolution
     }
 
     private struct BlockOption {
@@ -258,8 +280,9 @@ struct CaptureFileCursor: Sendable {
     let copiesPacketData: Bool
 
     private var reader: EndianReader
-    // Classic pcap state.
-    private let classicFraction: Double
+    // Classic pcap state: nanoseconds per sub-second tick (1000 for the
+    // microsecond magic, 1 for the nanosecond magic).
+    private let classicNanosecondsPerTick: Int64
     // PcapNG state.
     private var interfaces: [Interface] = []
 
@@ -289,13 +312,13 @@ struct CaptureFileCursor: Sendable {
             else { throw CaptureFileError.truncatedHeader }
             self.reader = r
             self.linkType = LinkType(rawValue: Int32(truncatingIfNeeded: network))
-            self.classicFraction = nanosecond ? 1_000_000_000.0 : 1_000_000.0
+            self.classicNanosecondsPerTick = nanosecond ? 1 : 1_000
 
         case .pcapng:
             guard data.count >= 12 else { throw CaptureFileError.truncatedHeader }
             let bigEndian = try Self.sectionEndianness(data: data, shbOffset: 0)
             self.reader = EndianReader(data, bigEndian: bigEndian)
-            self.classicFraction = 1_000_000.0
+            self.classicNanosecondsPerTick = 1_000
             self.linkType = LinkType(rawValue: 1)
             // Pre-scan initial SHB + leading IDBs (before the first packet block)
             // so `linkType` is known immediately upon opening the reader.
@@ -322,11 +345,14 @@ struct CaptureFileCursor: Sendable {
         else { return nil }
         guard let payload = reader.bytes(Int(capturedLength)) else { return nil }
 
-        let timestamp = Double(seconds) + Double(subseconds) / classicFraction
+        // Exact integer nanoseconds. The header fields are unsigned 32-bit,
+        // so this cannot overflow (at most ~4.3e18 + 4.3e12).
+        let nanoseconds =
+            Int64(seconds) &* 1_000_000_000 &+ Int64(subseconds) &* classicNanosecondsPerTick
         return CapturedPacket(
             data: copiesPacketData ? Data(payload) : payload,
             info: CaptureInfo(
-                timestamp: Date(timeIntervalSince1970: timestamp),
+                timestampNanoseconds: nanoseconds,
                 captureLength: Int(capturedLength),
                 originalLength: Int(originalLength)),
             linkType: linkType)
@@ -432,20 +458,16 @@ struct CaptureFileCursor: Sendable {
         else { return nil }
 
         // Options: default timestamp resolution is 1e-6 unless if_tsresol says.
-        var tickSeconds = 1e-6
+        var resolution = PcapNGTimestampResolution.microseconds
         let optionsConsumed = reader.offset - bodyStart
         for option in parseOptions(&reader, available: bodyLength - optionsConsumed) {
             if option.code == 9, let first = option.value.first {  // if_tsresol
-                if first & 0x80 != 0 {
-                    tickSeconds = pow(2.0, -Double(first & 0x7F))
-                } else {
-                    tickSeconds = pow(10.0, -Double(first))
-                }
+                resolution = PcapNGTimestampResolution(code: first)
             }
         }
         return Interface(
             linkType: LinkType(rawValue: Int32(truncatingIfNeeded: linkTypeValue)),
-            tickSeconds: tickSeconds)
+            resolution: resolution)
     }
 
     private static func parseEnhancedPacket(
@@ -494,12 +516,12 @@ struct CaptureFileCursor: Sendable {
         let interface = interfaces.indices.contains(Int(interfaceID))
             ? interfaces[Int(interfaceID)] : interfaces.first
         let ticks = UInt64(tsHigh) << 32 | UInt64(tsLow)
-        let seconds = Double(ticks) * (interface?.tickSeconds ?? 1e-6)
+        let nanoseconds = (interface?.resolution ?? .microseconds).nanoseconds(fromTicks: ticks)
 
         return CapturedPacket(
             data: copiesPacketData ? Data(payload) : payload,
             info: CaptureInfo(
-                timestamp: Date(timeIntervalSince1970: seconds),
+                timestampNanoseconds: nanoseconds,
                 captureLength: Int(capturedLength),
                 originalLength: Int(originalLength),
                 interfaceID: interfaceID,
@@ -516,10 +538,11 @@ struct CaptureFileCursor: Sendable {
         let available = bodyLength - 4
         let captured = Swift.min(Int(originalLength), Swift.max(0, available))
         guard let payload = reader.bytes(captured) else { return nil }
+        // A Simple Packet Block carries no timestamp; report the Unix epoch.
         return CapturedPacket(
             data: copiesPacketData ? Data(payload) : payload,
             info: CaptureInfo(
-                timestamp: Date(timeIntervalSince1970: 0),
+                timestampNanoseconds: 0,
                 captureLength: captured, originalLength: Int(originalLength)),
             linkType: interfaces.first?.linkType ?? LinkType(rawValue: 1))
     }
@@ -594,7 +617,7 @@ struct CaptureFileCursor: Sendable {
 
     private static func parseInterfaceDescription(
         _ reader: inout EndianReader, bodyLength: Int, id: UInt32
-    ) -> PcapNGInterfaceDescription? {
+    ) -> (PcapNGInterfaceDescription, PcapNGTimestampResolution)? {
         guard bodyLength >= 8 else { return nil }
         let bodyStart = reader.offset
         guard let linkTypeValue = reader.u16(),
@@ -605,7 +628,7 @@ struct CaptureFileCursor: Sendable {
         var name: String?
         var desc: String?
         var os: String?
-        var tickSeconds = 1e-6
+        var resolution = PcapNGTimestampResolution.microseconds
 
         let consumed = reader.offset - bodyStart
         for option in parseOptions(&reader, available: bodyLength - consumed) {
@@ -616,9 +639,7 @@ struct CaptureFileCursor: Sendable {
                 desc = String(decoding: option.value, as: UTF8.self)
             case 9:  // if_tsresol
                 if let first = option.value.first {
-                    tickSeconds = (first & 0x80 != 0)
-                        ? pow(2.0, -Double(first & 0x7F))
-                        : pow(10.0, -Double(first))
+                    resolution = PcapNGTimestampResolution(code: first)
                 }
             case 12:  // if_os
                 os = String(decoding: option.value, as: UTF8.self)
@@ -626,14 +647,15 @@ struct CaptureFileCursor: Sendable {
                 break
             }
         }
-        return PcapNGInterfaceDescription(
+        let description = PcapNGInterfaceDescription(
             id: id,
             linkType: LinkType(rawValue: Int32(truncatingIfNeeded: linkTypeValue)),
             snapshotLength: snapLen,
             name: name,
             description: desc,
             os: os,
-            timestampResolutionSeconds: tickSeconds)
+            timestampResolutionSeconds: resolution.secondsPerTick)
+        return (description, resolution)
     }
 
     private static func readUInt64Option(_ data: Data, bigEndian: Bool) -> UInt64? {
@@ -646,7 +668,8 @@ struct CaptureFileCursor: Sendable {
     }
 
     private static func parseInterfaceStatistics(
-        _ reader: inout EndianReader, bodyLength: Int, tickSecondsByID: [UInt32: Double]
+        _ reader: inout EndianReader, bodyLength: Int,
+        resolutionByID: [UInt32: PcapNGTimestampResolution]
     ) -> PcapNGInterfaceStatistics? {
         guard bodyLength >= 12 else { return nil }
         let bodyStart = reader.offset
@@ -656,8 +679,8 @@ struct CaptureFileCursor: Sendable {
         else { return nil }
 
         let ticks = UInt64(tsHigh) << 32 | UInt64(tsLow)
-        let tickSeconds = tickSecondsByID[interfaceID] ?? 1e-6
-        let timestamp = Date(timeIntervalSince1970: Double(ticks) * tickSeconds)
+        let timestampNanoseconds = (resolutionByID[interfaceID] ?? .microseconds)
+            .nanoseconds(fromTicks: ticks)
 
         var received: UInt64?
         var dropped: UInt64?
@@ -679,7 +702,7 @@ struct CaptureFileCursor: Sendable {
 
         return PcapNGInterfaceStatistics(
             interfaceID: interfaceID,
-            timestamp: timestamp,
+            timestampNanoseconds: timestampNanoseconds,
             received: received,
             dropped: dropped,
             filterAccepted: filterAccepted,
@@ -706,7 +729,7 @@ struct CaptureFileCursor: Sendable {
         var nameRecords: [PcapNGNameRecord] = []
         var secrets: [PcapNGDecryptionSecrets] = []
         var sectionInterfaceCount: UInt32 = 0
-        var tickSecondsByID: [UInt32: Double] = [:]
+        var resolutionByID: [UInt32: PcapNGTimestampResolution] = [:]
 
         while r.remaining >= 12 {
             let blockStart = r.offset
@@ -729,20 +752,21 @@ struct CaptureFileCursor: Sendable {
             switch blockType {
             case 0x0A0D_0D0A:  // SHB resets per-section interface ID counter
                 sectionInterfaceCount = 0
-                tickSecondsByID.removeAll(keepingCapacity: true)
+                resolutionByID.removeAll(keepingCapacity: true)
             case 0x0000_0001:  // Interface Description Block
-                if let idb = parseInterfaceDescription(
+                if let parsed = parseInterfaceDescription(
                     &r, bodyLength: bodyLength, id: sectionInterfaceCount)
                 {
+                    let (idb, resolution) = parsed
                     interfaceDescriptions.append(idb)
-                    tickSecondsByID[idb.id] = idb.timestampResolutionSeconds
+                    resolutionByID[idb.id] = resolution
                     sectionInterfaceCount += 1
                 }
             case 0x0000_0004:  // Name Resolution Block
                 nameRecords.append(contentsOf: parseNameResolution(&r, bodyLength: bodyLength))
             case 0x0000_0005:  // Interface Statistics Block
                 if let isb = parseInterfaceStatistics(
-                    &r, bodyLength: bodyLength, tickSecondsByID: tickSecondsByID)
+                    &r, bodyLength: bodyLength, resolutionByID: resolutionByID)
                 {
                     interfaceStatistics.append(isb)
                 }

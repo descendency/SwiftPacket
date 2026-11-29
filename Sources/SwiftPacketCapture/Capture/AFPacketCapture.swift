@@ -386,8 +386,8 @@
                             message: "AF_PACKET ring read failed: \(Self.errorText(-status))",
                             code: status)
                     }
-                    let seconds =
-                        Double(timestamp.seconds) + Double(timestamp.nanoseconds) / 1_000_000_000
+                    let nanoseconds =
+                        timestamp.seconds &* 1_000_000_000 &+ timestamp.nanoseconds
                     let rawCount = Int(captureLength)
                     if hasVLAN != 0 && linkType == .ethernet && rawCount >= 12 {
                         var reconstructed = Data()
@@ -401,7 +401,7 @@
                             reconstructed.append(data.advanced(by: 12), count: rawCount - 12)
                         }
                         let info = CaptureInfo(
-                            timestamp: Date(timeIntervalSince1970: seconds),
+                            timestampNanoseconds: nanoseconds,
                             captureLength: reconstructed.count,
                             originalLength: Int(wireLength) + 4)
                         return try reconstructed.withUnsafeBytes { raw in
@@ -411,7 +411,7 @@
                         }
                     } else {
                         let info = CaptureInfo(
-                            timestamp: Date(timeIntervalSince1970: seconds),
+                            timestampNanoseconds: nanoseconds,
                             captureLength: rawCount,
                             originalLength: Int(wireLength))
                         let buf = UnsafeBufferPointer(start: data, count: rawCount)
@@ -545,12 +545,11 @@
         private func makePacket(
             _ bytes: Data, wireLength: Int, timestamp: swiftpacket_timestamp
         ) -> CapturedPacket {
-            let seconds =
-                Double(timestamp.seconds) + Double(timestamp.nanoseconds) / 1_000_000_000
+            let nanoseconds = timestamp.seconds &* 1_000_000_000 &+ timestamp.nanoseconds
             return CapturedPacket(
                 data: bytes,
                 info: CaptureInfo(
-                    timestamp: Date(timeIntervalSince1970: seconds),
+                    timestampNanoseconds: nanoseconds,
                     captureLength: bytes.count,
                     originalLength: wireLength
                 ),
