@@ -82,6 +82,47 @@ print(stats.dropRate)
 try capture.send(packet.serializedData())
 ```
 
+## Capture sources
+
+`LiveCapture`, `PcapFileReader`, `AFPacketCapture` (Linux) and the pure-Swift
+`CaptureFileReader` all conform to `PacketSource`, so generic code
+(`some PacketSource` / `any PacketSource`) gets three ways to read from any of
+them:
+
+```swift
+func consume(_ source: any PacketSource) async throws {
+    for try await captured in source.packets() { … }               // owned packets
+    for try await batch in source.packetBatches(maxCount: 64) { … } // [CapturedPacket]
+    var stack = DecodedStack()                                       // zero-copy, see Fast path
+    while try await source.forEachBorrowedPacket(maxCount: 64, state: &stack, { view, stack in
+        decoder.decode(view, into: &stack)
+    }) > 0 {}
+}
+```
+
+Optional capabilities are small refinement protocols that generic code can
+ask for: `ClosablePacketSource` (`close()`; every built-in source),
+`FilterablePacketSource` (`setFilter(_:)`; the libpcap and `AF_PACKET`
+sources) and `StatisticsReportingPacketSource` (`statistics()`; `LiveCapture`
+and `AFPacketCapture`).
+
+The lifecycle is the same for every source:
+
+- **Single pass, one cursor.** `packets()`, `packetBatches` and borrowed reads
+  all draw from the same position; calling `packets()` twice does not restart
+  the source, and each packet goes to exactly one reader.
+- **End of source** is `nil` from an iterator and `0` from
+  `forEachBorrowedPacket`, and stays that way.
+- **Cancellation ends the source**: the read returns end of source (no
+  `CancellationError`), packets a sequence had read ahead are discarded, and
+  later reads also end. An idle libpcap capture wakes at once, an idle
+  `AF_PACKET` capture within its poll interval.
+- **`close()`** releases the handle, socket or file mapping early; reads after
+  it end immediately and handle operations throw `PcapError` `.handleClosed`.
+  A borrowed-read body may close its own source (the current view stays
+  valid until the body returns), but should not call other operations on a
+  libpcap or `AF_PACKET` source: the body runs on that source's read queue.
+
 ## Fingerprints & app-layer framing
 
 TLS and SSH handshakes yield JA3/JA4 and HASSH fingerprints; connections yield
@@ -176,8 +217,11 @@ func handle(_ view: borrowing BorrowedPacketView) {
 }
 ```
 
-The `withNextBorrowedPacket` capture APIs take a `@Sendable` closure, so keep
-the engine behind a lock (for example a `Mutex`) when you call it from there.
+To feed an engine from a capture source, pass it (with the stack) as the
+`state` of `forEachBorrowedPacket(maxCount:state:_:)`; see *Fast path*. No
+lock is needed: the state is moved to the reading thread and back. With
+`CaptureFileReader`'s synchronous `forEachBorrowedPacket(maxCount:_:)` the
+engine can simply be a local variable.
 
 Bytes an engine keeps between calls (out-of-order segments, IP fragments) are
 copied under `.borrowed`, the default. Use `.owned` when the stack was decoded
@@ -197,6 +241,18 @@ cores, which libpcap's portable API cannot express. Filters still use tcpdump
 syntax. `LiveCapture` (libpcap) remains the cross-platform default. See
 [Docs/AFPacket.md](Docs/AFPacket.md).
 
+Both read `CaptureConfig`. Options only libpcap uses (`immediate`,
+`bufferSize`, `monitorMode`, `timestampPrecision`, `timestampSource`) and the
+`AF_PACKET` ring geometry (`afPacket: .init(blockSize:blockCount:)`) are
+documented per backend; out-of-range values throw `.invalidConfiguration`
+when the capture is opened:
+
+```swift
+let config = CaptureConfig(
+    snapshotLength: 2048, timestampSource: .adapter,
+    afPacket: .init(blockSize: 1 << 22, blockCount: 64))
+```
+
 ## Filtering
 
 ```swift
@@ -204,12 +260,51 @@ syntax. `LiveCapture` (libpcap) remains the cross-platform default. See
 let reader = try PcapFileReader(path: "capture.pcap")
 try reader.setFilter("tcp port 443")
 
+// Generic code can ask for the capability:
+if let filterable = source as? any FilterablePacketSource {
+    try filterable.setFilter("udp port 53")
+}
+
 // Userspace: test any packet against a compiled program (no privileges needed).
 let dnsFilter = try BPFProgram("udp port 53")
 for try await captured in reader.packets() where dnsFilter.matches(captured) {
     // …
 }
 ```
+
+## Errors
+
+Capture errors are typed, so code can react without parsing messages:
+
+```swift
+do {
+    let capture = try LiveCapture(interface: "en0")
+    try capture.setFilter(userExpression)
+} catch let error as PcapError {
+    switch error.kind {
+    case .permissionDenied: print("needs capture privileges")
+    case .noSuchDevice: print("no such interface")
+    case .filterCompileFailed: print("bad filter: \(error.message)")
+    default: print(error)  // new kinds may be added; keep a default
+    }
+}
+```
+
+`PcapError.kind` covers permission and promiscuous-permission denial, missing
+or down interfaces, unsupported monitor mode and timestamp settings,
+activation misuse, filter compile and install failures, closed handles,
+unsupported operations (statistics or injection on a savefile), missing,
+unreadable, or invalid files, I/O, and invalid configuration. `message` keeps
+libpcap's text and `code` the raw status (or, for `AF_PACKET`, the negated
+`errno`); `PcapError.Kind(pcapStatus:)` and `Kind(errno:)` expose the mapping.
+The pure-Swift file I/O throws `CaptureFileError` (`.fileNotFound`,
+`.cannotOpen`, `.unrecognizedFormat`, `.truncatedHeader`, `.malformed`) and
+`CaptureFileWriteError`.
+
+Decoding never throws: a decoder error becomes a trailing `DecodeFailure`
+layer. `packet.failedLayerType` (also on `DecodedStack` and the failure itself)
+names the layer whose decoder failed, and `DecodeFailure.decodingError` gives
+the typed `DecodingError`.
 
 ## Lazy decoding
 
@@ -235,7 +330,46 @@ for try await captured in reader.packets() {
 }
 ```
 
-Measure it yourself: `swift run -c release packet-bench`.
+For the last bit of speed, skip the copy out of the capture buffer as well:
+`forEachBorrowedPacket(maxCount:state:_:)` lends up to `maxCount` packets per
+call as `BorrowedPacketView`s pointing into libpcap's buffer, the
+`TPACKET_V3` ring, or the memory-mapped file. The body may run on the
+source's private read queue, so it is `@Sendable`; the mutable state the loop
+needs is passed as `state` instead of being captured. It is moved to the
+reading thread, handed to the body `inout`, and moved back into your local
+variable before the call returns (also when it throws). Nothing copies it and
+nothing else can reach it meanwhile, so no lock is needed:
+
+```swift
+let decoder = StackDecoder()
+var state = (stack: DecodedStack(), engine: TCPReassembler.Engine(), bytes: 0)
+while try await source.forEachBorrowedPacket(maxCount: 64, state: &state, { view, state in
+    decoder.decode(view, into: &state.stack)
+    // .borrowed: the engine copies whatever it keeps past this call.
+    for delivery in state.engine.process(state.stack, ownership: .borrowed) {
+        state.bytes += delivery.data.count
+    }
+}) > 0 {}
+```
+
+A view, and every `Data` slice decoded from it, is valid only until the body
+returns for that packet; copy what must outlive it (`view.toCapturedPacket()`).
+`CaptureFileReader` reads its file without any thread hop, so it also has a
+synchronous `forEachBorrowedPacket(maxCount:_:)` whose body is an ordinary
+closure that can use any local variable. It is the fastest way to read a
+capture:
+
+```swift
+var stack = DecodedStack()
+var engine = TCPReassembler.Engine()
+try CaptureFileReader(contentsOf: url).forEachBorrowedPacket { view in
+    decoder.decode(view, into: &stack)
+    _ = engine.process(stack, ownership: .borrowed)
+}
+```
+
+Measure it yourself: `swift run -c release packet-bench` (the `borrowed`
+lines).
 
 The fast path stays on for customized registries: routing (what comes after
 Ethernet, IP, UDP, TCP) is resolved through the registry's tables, with the

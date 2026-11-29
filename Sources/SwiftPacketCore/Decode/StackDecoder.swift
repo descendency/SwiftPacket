@@ -40,6 +40,9 @@ public struct DecodedStack: Sendable {
     public var payload: Payload?
     /// A decode failure, if one stopped the chain.
     public var decodeFailure: DecodeFailure?
+    /// The layer type whose decoder failed, if a failure stopped the chain
+    /// (``DecodeFailure/failedLayerType``).
+    public var failedLayerType: LayerType? { decodeFailure?.failedLayerType }
     /// Layers decoded via the registry fallback (any type without a fast slot),
     /// in order — the only part of a decode that boxes.
     public var overflow: [any Layer] = []
@@ -534,7 +537,7 @@ public struct StackDecoder: Sendable {
             do {
                 next = try step(type, current, into: &stack)
             } catch {
-                let failure = DecodeFailure(unconsumed: current, error: error)
+                let failure = DecodeFailure(unconsumed: current, error: error, failedLayerType: type)
                 stack.decodeFailure = failure
                 stack.record(.decodeFailure)
                 return

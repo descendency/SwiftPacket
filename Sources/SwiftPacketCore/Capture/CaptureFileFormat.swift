@@ -140,14 +140,43 @@ public struct PcapNGMetadata: Sendable, Hashable {
     public let decryptionSecrets: [PcapNGDecryptionSecrets]
 }
 
-/// An error reading a capture file.
+/// An error reading a capture file with ``CaptureFileReader`` or
+/// ``CaptureFile``.
+///
+/// The cases separate the file-level failures a caller usually wants to
+/// treat differently: the file is missing (``fileNotFound(path:)``), exists
+/// but cannot be read (``cannotOpen(path:reason:)``), is not a capture at all
+/// (``unrecognizedFormat``), or is a capture cut off inside its header
+/// (``truncatedHeader``). A capture whose *tail* is truncated is not an
+/// error: the packets before the damage are returned.
 public enum CaptureFileError: Error, Sendable, Equatable {
+    /// No file exists at the path.
+    case fileNotFound(path: String)
+    /// The file exists but could not be opened or mapped (permissions, a
+    /// directory, an I/O error). `reason` is the underlying error's text.
+    case cannotOpen(path: String, reason: String)
     /// The bytes are neither classic pcap nor pcapng.
     case unrecognizedFormat
     /// The file ends before a required header is complete.
     case truncatedHeader
     /// The file is structurally invalid.
     case malformed(String)
+
+    /// Reads `url` memory-mapped, translating a failure into
+    /// ``fileNotFound(path:)`` or ``cannotOpen(path:reason:)``.
+    static func mappedContents(of url: URL) throws -> Data {
+        do {
+            return try Data(contentsOf: url, options: .mappedIfSafe)
+        } catch {
+            throw openFailure(url, error)
+        }
+    }
+
+    static func openFailure(_ url: URL, _ error: any Error) -> CaptureFileError {
+        let path = url.path
+        guard FileManager.default.fileExists(atPath: path) else { return .fileNotFound(path: path) }
+        return .cannotOpen(path: path, reason: String(describing: error))
+    }
 }
 
 /// A little/big-endian cursor over a byte buffer, returning `nil` on underflow
@@ -249,6 +278,22 @@ struct EndianReader: Sendable {
         return data[start..<(start + count)]
     }
 
+    /// Advances past `count` bytes and returns where they start (relative to
+    /// the start of `data`), without materializing them; `nil` (without
+    /// advancing) if too few remain.
+    @inline(__always)
+    mutating func take(_ count: Int) -> Int? {
+        guard count >= 0, remaining >= count else { return nil }
+        defer { offset += count }
+        return offset
+    }
+
+    /// The `count` bytes at relative offset `start`, as a slice of `data`.
+    @inline(__always)
+    func slice(at start: Int, count: Int) -> Data {
+        data[(base + start)..<(base + start + count)]
+    }
+
     @discardableResult
     mutating func skip(_ count: Int) -> Bool {
         guard count >= 0, remaining >= count else { return false }
@@ -257,9 +302,18 @@ struct EndianReader: Sendable {
     }
 }
 
+/// One packet located in a capture buffer: where its bytes are (relative to
+/// the start of the buffer) and its metadata, without the bytes themselves.
+struct CapturePacketRecord {
+    let offset: Int
+    let length: Int
+    let info: CaptureInfo
+    let linkType: LinkType
+}
+
 /// Incremental, constant-memory parser over a classic pcap or pcapng buffer
 /// (including memory-mapped files). Each call to ``next()`` parses and returns
-/// only the next packet.
+/// only the next packet; ``nextRecord()`` locates it without touching its bytes.
 struct CaptureFileCursor: Sendable {
     private struct Interface: Sendable {
         let linkType: LinkType
@@ -331,7 +385,20 @@ struct CaptureFileCursor: Sendable {
         }
     }
 
+    /// The buffer being parsed (the whole capture).
+    var data: Data { reader.data }
+
     mutating func next() -> CapturedPacket? {
+        guard let record = nextRecord() else { return nil }
+        let payload = reader.slice(at: record.offset, count: record.length)
+        return CapturedPacket(
+            data: copiesPacketData ? Data(payload) : payload,
+            info: record.info, linkType: record.linkType)
+    }
+
+    /// Locates the next packet and advances past it.
+    @inline(__always)
+    mutating func nextRecord() -> CapturePacketRecord? {
         switch format {
         case .pcap: return nextClassic()
         case .pcapng: return nextPcapNG()
@@ -340,17 +407,17 @@ struct CaptureFileCursor: Sendable {
 
     // MARK: - Classic pcap
 
-    private mutating func nextClassic() -> CapturedPacket? {
+    private mutating func nextClassic() -> CapturePacketRecord? {
         guard let (seconds, subseconds, capturedLength, originalLength) = reader.u32x4()
         else { return nil }
-        guard let payload = reader.bytes(Int(capturedLength)) else { return nil }
+        guard let payload = reader.take(Int(capturedLength)) else { return nil }
 
         // Exact integer nanoseconds. The header fields are unsigned 32-bit,
         // so this cannot overflow (at most ~4.3e18 + 4.3e12).
         let nanoseconds =
             Int64(seconds) &* 1_000_000_000 &+ Int64(subseconds) &* classicNanosecondsPerTick
-        return CapturedPacket(
-            data: copiesPacketData ? Data(payload) : payload,
+        return CapturePacketRecord(
+            offset: payload, length: Int(capturedLength),
             info: CaptureInfo(
                 timestampNanoseconds: nanoseconds,
                 captureLength: Int(capturedLength),
@@ -407,7 +474,7 @@ struct CaptureFileCursor: Sendable {
         return true
     }
 
-    private mutating func nextPcapNG() -> CapturedPacket? {
+    private mutating func nextPcapNG() -> CapturePacketRecord? {
         while reader.remaining >= 12 {
             let blockStart = reader.offset
             if peekBlockType() == 0x0A0D_0D0A {
@@ -423,7 +490,7 @@ struct CaptureFileCursor: Sendable {
             let bodyLength = Int(blockTotalLength) - 12
             let nextBlock = blockStart + Int(blockTotalLength)
 
-            var emitted: CapturedPacket?
+            var emitted: CapturePacketRecord?
             switch blockType {
             case 0x0000_0001:  // Interface Description Block
                 if let iface = Self.parseInterface(&reader, bodyLength: bodyLength) {
@@ -431,12 +498,10 @@ struct CaptureFileCursor: Sendable {
                 }
             case 0x0000_0006:  // Enhanced Packet Block
                 emitted = Self.parseEnhancedPacket(
-                    &reader, bodyLength: bodyLength, interfaces: interfaces,
-                    copiesPacketData: copiesPacketData)
+                    &reader, bodyLength: bodyLength, interfaces: interfaces)
             case 0x0000_0003:  // Simple Packet Block
                 emitted = Self.parseSimplePacket(
-                    &reader, bodyLength: bodyLength, interfaces: interfaces,
-                    copiesPacketData: copiesPacketData)
+                    &reader, bodyLength: bodyLength, interfaces: interfaces)
             case 0x0A0D_0D0A:  // new Section Header Block: interfaces reset
                 interfaces.removeAll()
             default:
@@ -471,14 +536,13 @@ struct CaptureFileCursor: Sendable {
     }
 
     private static func parseEnhancedPacket(
-        _ reader: inout EndianReader, bodyLength: Int, interfaces: [Interface],
-        copiesPacketData: Bool
-    ) -> CapturedPacket? {
+        _ reader: inout EndianReader, bodyLength: Int, interfaces: [Interface]
+    ) -> CapturePacketRecord? {
         let bodyStart = reader.offset
         guard bodyLength >= 20,
             let (interfaceID, tsHigh, tsLow, capturedLength, originalLength) = reader.u32x5(),
             Int(capturedLength) <= bodyLength - 20,
-            let payload = reader.bytes(Int(capturedLength))
+            let payload = reader.take(Int(capturedLength))
         else { return nil }
 
         // Skip 32-bit alignment padding after packet data, then parse optional EPB options.
@@ -518,8 +582,8 @@ struct CaptureFileCursor: Sendable {
         let ticks = UInt64(tsHigh) << 32 | UInt64(tsLow)
         let nanoseconds = (interface?.resolution ?? .microseconds).nanoseconds(fromTicks: ticks)
 
-        return CapturedPacket(
-            data: copiesPacketData ? Data(payload) : payload,
+        return CapturePacketRecord(
+            offset: payload, length: Int(capturedLength),
             info: CaptureInfo(
                 timestampNanoseconds: nanoseconds,
                 captureLength: Int(capturedLength),
@@ -531,16 +595,15 @@ struct CaptureFileCursor: Sendable {
     }
 
     private static func parseSimplePacket(
-        _ reader: inout EndianReader, bodyLength: Int, interfaces: [Interface],
-        copiesPacketData: Bool
-    ) -> CapturedPacket? {
+        _ reader: inout EndianReader, bodyLength: Int, interfaces: [Interface]
+    ) -> CapturePacketRecord? {
         guard bodyLength >= 4, let originalLength = reader.u32() else { return nil }
         let available = bodyLength - 4
         let captured = Swift.min(Int(originalLength), Swift.max(0, available))
-        guard let payload = reader.bytes(captured) else { return nil }
+        guard let payload = reader.take(captured) else { return nil }
         // A Simple Packet Block carries no timestamp; report the Unix epoch.
-        return CapturedPacket(
-            data: copiesPacketData ? Data(payload) : payload,
+        return CapturePacketRecord(
+            offset: payload, length: captured,
             info: CaptureInfo(
                 timestampNanoseconds: 0,
                 captureLength: captured, originalLength: Int(originalLength)),
@@ -843,15 +906,21 @@ public enum CaptureFile {
     /// Detects the container format of the file at `url` by reading only its
     /// first 4 magic bytes (without mapping or loading the file).
     public static func detectFormat(contentsOf url: URL) throws -> CaptureFileFormat? {
-        let handle = try FileHandle(forReadingFrom: url)
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: url)
+        } catch {
+            throw CaptureFileError.openFailure(url, error)
+        }
         defer { try? handle.close() }
         let magic = try handle.read(upToCount: 4) ?? Data()
         return detectFormat(magic)
     }
 
     /// Reads every packet from the file at `url` (memory-mapped).
+    /// - Throws: ``CaptureFileError``.
     public static func read(contentsOf url: URL) throws -> [CapturedPacket] {
-        try read(Data(contentsOf: url, options: .mappedIfSafe))
+        try read(CaptureFileError.mappedContents(of: url))
     }
 
     /// Reads every packet from an in-memory capture.
@@ -883,38 +952,137 @@ public enum CaptureFile {
 
 /// A ``CaptureEngine`` that streams packets lazily from a ``CaptureFileCursor``,
 /// keeping memory usage O(1) even for multi-gigabyte memory-mapped files.
+///
+/// All state is guarded by `lock`. Borrowed reads hold the lock while `body`
+/// runs (the views point into the mapping, which `close()` releases), so the
+/// lock is recursive: a body that calls back into the same reader (to close
+/// it, or to read further) does not deadlock, and never observes the cursor
+/// mid-update because `body` is only called between packets.
 final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
     let linkType: LinkType
-    private let lock = NSLock()
-    private var cursor: CaptureFileCursor
+    private let lock = NSRecursiveLock()
+    /// `nil` once closed: dropping it releases the buffer (the file mapping).
+    private var cursor: CaptureFileCursor?
+    /// Set by cancellation; the source then reports end of source, like the
+    /// libpcap and AF_PACKET engines.
+    private var stopped = false
 
     init(cursor: CaptureFileCursor) {
         self.linkType = cursor.linkType
         self.cursor = cursor
     }
 
+    /// The whole capture buffer, or `nil` after ``close()``.
+    var data: Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cursor?.data
+    }
+
+    /// Releases the buffer; every later read reports end of source.
+    func close() {
+        lock.lock()
+        cursor = nil
+        lock.unlock()
+    }
+
     func next() async throws -> CapturedPacket? {
-        nextSynchronously()
+        if Task.isCancelled {
+            stop()
+            return nil
+        }
+        return nextSynchronously()
     }
 
     /// Every remaining packet in a file is "already available", so a batch is
     /// simply the next `maxCount` packets, parsed under one lock.
     func nextBatch(maxCount: Int) async throws -> [CapturedPacket]? {
-        nextBatchSynchronously(maxCount: max(1, maxCount))
+        if Task.isCancelled {
+            stop()
+            return nil
+        }
+        return nextBatchSynchronously(maxCount: max(1, maxCount))
+    }
+
+    // No hop needed: the file is read right here, on the caller's thread
+    // (with Swift 6.2+, also on the caller's executor).
+    #if compiler(>=6.2)
+        nonisolated(nonsending)
+        func forEachBorrowedPacket<State: Sendable>(
+            maxCount: Int,
+            state: inout State,
+            _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
+        ) async throws -> Int {
+            try lendUnlessCancelled(maxCount: maxCount, state: &state, body)
+        }
+    #else
+        func forEachBorrowedPacket<State: Sendable>(
+            maxCount: Int,
+            state: inout State,
+            _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
+        ) async throws -> Int {
+            try lendUnlessCancelled(maxCount: maxCount, state: &state, body)
+        }
+    #endif
+
+    private func lendUnlessCancelled<State>(
+        maxCount: Int, state: inout State,
+        _ body: (borrowing BorrowedPacketView, inout State) throws -> Void
+    ) throws -> Int {
+        if Task.isCancelled {
+            stop()
+            return 0
+        }
+        return try forEachBorrowedPacketSynchronously(maxCount: maxCount) { try body($0, &state) }
+    }
+
+    /// Lends up to `maxCount` packets as views into the buffer. The views'
+    /// memory stays valid for each call of `body`: `bytes` keeps the buffer
+    /// alive even if `body` closes the reader.
+    func forEachBorrowedPacketSynchronously(
+        maxCount: Int, _ body: (borrowing BorrowedPacketView) throws -> Void
+    ) rethrows -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped, let bytes = cursor?.data else { return 0 }
+        let limit = max(1, maxCount)
+        let base = bytes.startIndex
+        return try bytes.withUnsafeBytes { raw in
+            let buffer = raw.bindMemory(to: UInt8.self)
+            var count = 0
+            while count < limit, let record = cursor?.nextRecord() {
+                count += 1
+                let view = BorrowedPacketView(
+                    buffer: UnsafeBufferPointer(
+                        rebasing: buffer[record.offset..<(record.offset + record.length)]),
+                    backing: bytes[(base + record.offset)..<(base + record.offset + record.length)],
+                    info: record.info, linkType: record.linkType)
+                try body(view)
+            }
+            return count
+        }
+    }
+
+    private func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
     }
 
     private func nextSynchronously() -> CapturedPacket? {
         lock.lock()
         defer { lock.unlock() }
-        return cursor.next()
+        guard !stopped else { return nil }
+        return cursor?.next()
     }
 
     private func nextBatchSynchronously(maxCount: Int) -> [CapturedPacket]? {
         lock.lock()
         defer { lock.unlock() }
+        guard !stopped, cursor != nil else { return nil }
         var batch: [CapturedPacket] = []
         batch.reserveCapacity(maxCount)
-        while batch.count < maxCount, let packet = cursor.next() {
+        while batch.count < maxCount, let packet = cursor!.next() {
             batch.append(packet)
         }
         return batch.isEmpty ? nil : batch

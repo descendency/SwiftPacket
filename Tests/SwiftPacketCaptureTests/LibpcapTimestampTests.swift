@@ -114,19 +114,17 @@ struct LibpcapTimestampTests {
 
         let reader = try PcapFileReader(url: url)
         let decoder = StackDecoder()
-        var borrowed: [Int64] = []
-        while let result: (Int64?, Int64, LinkType?) = try await reader.withNextBorrowedPacket({ view in
-            var stack = DecodedStack()
-            decoder.decode(view, into: &stack)
-            let fromStack = stack.timestampNanoseconds
-            let linkType = stack.linkType
-            stack.reset()
-            return (fromStack, view.info.timestampNanoseconds, linkType)
-        }) {
+        var state = (stack: DecodedStack(), results: [(Int64?, Int64, LinkType?)]())
+        while try await reader.forEachBorrowedPacket(maxCount: 3, state: &state, { view, state in
+            decoder.decode(view, into: &state.stack)
+            state.results.append(
+                (state.stack.timestampNanoseconds, view.info.timestampNanoseconds, state.stack.linkType))
+            state.stack.reset()
+        }) > 0 {}
+        for result in state.results {
             #expect(result.0 == result.1)
             #expect(result.2 == .ethernet)
-            borrowed.append(result.1)
         }
-        #expect(borrowed == Self.nanosecondValues)
+        #expect(state.results.map(\.1) == Self.nanosecondValues)
     }
 }

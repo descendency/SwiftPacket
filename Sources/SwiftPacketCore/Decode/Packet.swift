@@ -98,6 +98,10 @@ public struct Packet: Sendable {
     /// The decode failure, if decoding stopped on an error.
     public var decodeFailure: DecodeFailure? { layer(DecodeFailure.self) }
 
+    /// The layer type whose decoder failed, if decoding stopped on an error
+    /// (``DecodeFailure/failedLayerType``).
+    public var failedLayerType: LayerType? { decodeFailure?.failedLayerType }
+
     /// A compact one-line summary, e.g. `"Ethernet | IPv4 | TCP | Payload"`.
     public var summary: String {
         layers.map { $0.layerType.name }.joined(separator: " | ")

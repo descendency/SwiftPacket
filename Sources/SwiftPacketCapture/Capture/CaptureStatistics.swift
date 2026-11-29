@@ -34,3 +34,14 @@ public struct CaptureStatistics: Sendable, Hashable {
         return total == 0 ? 0 : Double(dropped) / Double(total)
     }
 }
+
+/// A ``PacketSource`` that reports capture counters: `LiveCapture`
+/// (`pcap_stats`) and, on Linux, `AFPacketCapture` (`PACKET_STATISTICS`).
+///
+/// File readers do not adopt it; a savefile has no drop counters.
+public protocol StatisticsReportingPacketSource: PacketSource {
+    /// The source's received / dropped counters.
+    /// - Throws: ``PcapError`` (``PcapError/Kind/handleClosed`` after close;
+    ///   ``PcapError/Kind/unsupportedOperation`` where the platform has none).
+    func statistics() throws -> CaptureStatistics
+}

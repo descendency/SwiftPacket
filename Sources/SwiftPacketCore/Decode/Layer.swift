@@ -42,11 +42,33 @@ public struct Payload: Layer {
 /// Recorded (rather than thrown) so that a partially decoded packet is still
 /// returned in full: earlier layers remain accessible, and the failure is
 /// available via ``Packet/decodeFailure``.
+///
+/// ``failedLayerType`` says which decoder failed, and ``decodingError`` the
+/// typed error it threw, so code can react without parsing ``reason``:
+///
+/// ```swift
+/// if packet.failedLayerType == .tcp { malformedTCP += 1 }
+/// ```
 public struct DecodeFailure: Layer {
     public static let layerType = LayerType.decodeFailure
 
     /// The bytes that were left undecoded at the point of failure.
     public let unconsumed: Data
+
+    /// The layer type whose decoder threw (the type being decoded from
+    /// ``unconsumed``), when known. Both decode drivers (`Packet.decode`, which lazy
+    /// decoding shares, and ``StackDecoder``) always set it; it is `nil`
+    /// only for a failure built with ``init(unconsumed:reason:failedLayerType:)``
+    /// without one.
+    public let failedLayerType: LayerType?
+
+    /// The error the decoder threw, when it was a ``DecodingError`` (every
+    /// built-in decoder throws only those); `nil` for other errors and for
+    /// failures built from a reason string.
+    public var decodingError: DecodingError? {
+        if case let .decoding(error) = cause { return error }
+        return nil
+    }
 
     /// A human-readable description of the decoding error.
     ///
@@ -67,15 +89,17 @@ public struct DecodeFailure: Layer {
 
     private let cause: Cause
 
-    public init(unconsumed: Data, reason: String) {
+    public init(unconsumed: Data, reason: String, failedLayerType: LayerType? = nil) {
         self.unconsumed = unconsumed
         self.cause = .text(reason)
+        self.failedLayerType = failedLayerType
     }
 
     /// Records `error` without formatting it; ``reason`` renders it on demand
     /// (identically to `String(describing: error)`).
-    init(unconsumed: Data, error: any Error) {
+    init(unconsumed: Data, error: any Error, failedLayerType: LayerType) {
         self.unconsumed = unconsumed
+        self.failedLayerType = failedLayerType
         if let decoding = error as? DecodingError {
             self.cause = .decoding(decoding)
         } else {

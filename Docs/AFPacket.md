@@ -107,8 +107,8 @@ maps ARPHRD → LinkType, same table `LinuxSLL` uses).
 **Phase 2 — `TPACKET_V3` ring + fanout (performance). ✅ implemented.**
 
 - `setsockopt(PACKET_VERSION, TPACKET_V3)` then `PACKET_RX_RING` with a
-  `tpacket_req3` (defaults: `block_size` = `CaptureConfig.ringBlockSize`
-  = 1 MB, `block_nr` = `ringBlockCount` = 32, retire timeout =
+  `tpacket_req3` (defaults: `block_size` = `CaptureConfig.afPacket.blockSize`
+  = 1 MB, `block_nr` = `afPacket.blockCount` = 32, retire timeout =
   `timeoutMilliseconds`), `mmap` the ring, walk blocks: `poll(2)` → iterate
   `tpacket3_hdr` frames → hand the block back (`TP_STATUS_KERNEL`).
 - Block status is read/written with acquire/release atomics

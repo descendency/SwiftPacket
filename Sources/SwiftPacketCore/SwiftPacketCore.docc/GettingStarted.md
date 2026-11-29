@@ -100,7 +100,31 @@ for try await captured in live.packets() {
 }
 ```
 
-Cancelling the enclosing `Task` cleanly stops the capture.
+Cancelling the enclosing `Task` cleanly stops the capture (the sequence
+ends), and `close()` releases the handle early.
+
+Capture errors are typed: catch
+`PcapError` and switch on `error.kind` (`.permissionDenied`,
+`.noSuchDevice`, `.filterCompileFailed`, …) rather than parsing the message.
+
+## Read without copying
+
+Every ``PacketSource`` can lend packets in place, as ``BorrowedPacketView``s
+over the capture buffer, a batch per call. Mutable loop state travels as
+`state` (moved to the reading thread and back, never copied), so the body
+needs no locks:
+
+```swift
+let decoder = StackDecoder()
+var stack = DecodedStack()
+while try await source.forEachBorrowedPacket(maxCount: 64, state: &stack, { view, stack in
+    decoder.decode(view, into: &stack)
+    // use stack before returning: its slices alias the borrowed buffer
+}) > 0 {}
+```
+
+``CaptureFileReader`` can do the same synchronously, with an ordinary
+closure: ``CaptureFileReader/forEachBorrowedPacket(maxCount:_:)``.
 
 ## Build and serialize
 

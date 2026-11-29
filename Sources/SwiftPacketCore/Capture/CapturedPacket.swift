@@ -24,19 +24,30 @@ public struct CapturedPacket: Sendable, Equatable {
 }
 
 /// A non-escaping, non-copyable zero-copy view over a capture backend's
-/// receive buffer (e.g. libpcap's packet buffer or a Linux `TPACKET_V3` ring
-/// slot).
+/// receive buffer (libpcap's packet buffer, a Linux `TPACKET_V3` ring slot,
+/// or the bytes of a memory-mapped capture file).
 ///
 /// ## Lifetime contract
 ///
 /// The underlying memory is valid **only** for the dynamic extent of the
-/// callback that lends this view (such as `LiveCapture.withNextBorrowedPacket(_:)`
-/// or `PcapFileReader.withNextBorrowedPacket(_:)`). Callers must not retain
-/// pointers or no-copy `Data` slices derived from this view after the callback
-/// returns; call ``copyData()`` or ``toCapturedPacket()`` if the bytes must
+/// callback that lends this view, for the one packet it is lent for: the
+/// `body` of ``PacketSource/forEachBorrowedPacket(maxCount:state:_:)``,
+/// ``CaptureFileReader/forEachBorrowedPacket(maxCount:_:)``, or the
+/// deprecated `withNextBorrowedPacket(_:)`. The source reuses or releases the
+/// memory once `body` returns (libpcap overwrites its buffer on the next read,
+/// the ring slot goes back to the kernel, and ``CaptureFileReader/close()``
+/// unmaps the file). Callers must not retain pointers or `Data` derived from
+/// this view (including the slices a `DecodedStack` holds after
+/// `StackDecoder.decode(_:into:)`) after the callback returns; call
+/// ``copyData()`` or ``toCapturedPacket()``, or feed a reassembly engine with
+/// `.borrowed` ownership (it copies what it keeps), if the bytes must
 /// outlive the callback.
 public struct BorrowedPacketView: ~Copyable {
     private let buffer: UnsafeBufferPointer<UInt8>
+    /// The same bytes as `Data`, when the lender already holds them that way
+    /// (``CaptureFileReader``): decoders then slice it instead of wrapping the
+    /// pointer in a fresh no-copy `Data`, which costs an allocation.
+    private let backing: Data?
 
     /// Capture metadata (timestamp, lengths, and optional pcapng attributes).
     public let info: CaptureInfo
@@ -48,6 +59,16 @@ public struct BorrowedPacketView: ~Copyable {
     /// strictly encloses the use of this value.
     public init(buffer: UnsafeBufferPointer<UInt8>, info: CaptureInfo, linkType: LinkType) {
         self.buffer = buffer
+        self.backing = nil
+        self.info = info
+        self.linkType = linkType
+    }
+
+    /// A view whose bytes are also available as `backing` (a `Data` covering
+    /// exactly `buffer`).
+    init(buffer: UnsafeBufferPointer<UInt8>, backing: Data, info: CaptureInfo, linkType: LinkType) {
+        self.buffer = buffer
+        self.backing = backing
         self.info = info
         self.linkType = linkType
     }
@@ -77,6 +98,7 @@ public struct BorrowedPacketView: ~Copyable {
     /// Temporarily bridges the borrowed buffer into a zero-copy `Data` slice
     /// for decoders. The `Data` MUST NOT escape `body`.
     func withNoCopyData<R>(_ body: (Data) throws -> R) rethrows -> R {
+        if let backing { return try body(backing) }
         guard let base = buffer.baseAddress, buffer.count > 0 else {
             return try body(Data())
         }

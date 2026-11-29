@@ -39,7 +39,7 @@ Worth stating first, because parity is not the ceiling:
 | core: `writer.go` — serialization | build packets | ✅ ~48 `SerializableLayer` conformances with public craft initializers & tunneled checksums |
 | `layers/` (~68 files) | protocol decoders | ✅ ~60+ protocols incl. IPv6 ext headers, IP-in-IP/6in4, Geneve, L2TP, ERSPAN II/III, RUDP, SCTP chunks + CRC-32C, Radiotap bits 0–19, 802.11 management IEs/WDS/QoS, WireGuard, RADIUS, SIP, GTPv1, BFD, Syslog, NetFlow, sFlow, BGP, Modbus/TCP, QUIC |
 | `pcap/`: live capture, offline, BPF | libpcap binding | ✅ have (incl. `setDirection`, `availableDatalinks`, `setDatalink`, `statistics`, `send`, `close`, `Interface.addresses`) |
-| `pcap/`: monitor mode, timestamp sources, buffer size | capture tuning | ✅ have (`CaptureConfig`: `monitorMode`, `bufferSize`, `timestampPrecision`, `timestampType`) |
+| `pcap/`: monitor mode, timestamp sources, buffer size | capture tuning | ✅ have (`CaptureConfig`: `monitorMode`, `bufferSize`, `timestampPrecision`, `timestampSource`) |
 | `pcapgo/`: pure-Go classic pcap & pcapng I/O | libpcap-free file I/O | ✅ have (`CaptureFileReader` streaming mmap + `CaptureFileWriter` multi-IDB, comments, ISB, NRB, DSB, and in-memory `encode`) |
 | `tcpassembly/` + `reassembly/` | TCP stream reassembly | ✅ have (`TCPReassembler` with `OverlapPolicy` + bidirectional `TCPConnectionAssembler`) |
 | `ip4defrag/` | IPv4 defragmentation | ✅ have (`IPDefragmenter` for IPv4 + IPv6 with `firstWins`/`lastWins`/`bsd`/`linux` `OverlapPolicy`) |

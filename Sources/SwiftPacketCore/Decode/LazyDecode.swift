@@ -61,7 +61,7 @@ public struct LayerIterator: IteratorProtocol {
             return result.layer
         } catch {
             finished = true
-            return DecodeFailure(unconsumed: currentData, error: error)
+            return DecodeFailure(unconsumed: currentData, error: error, failedLayerType: type)
         }
     }
 }

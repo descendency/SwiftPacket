@@ -42,12 +42,12 @@ public final class PcapFileWriter: @unchecked Sendable {
             let handle = pcap_open_dead_with_tstamp_precision(
                 linkType.rawValue, snapshotLength, UInt32(precisionValue))
         else {
-            throw PcapError(message: "pcap_open_dead failed")
+            throw PcapError(kind: .other, message: "pcap_open_dead failed")
         }
         guard let dumper = path.withCString({ pcap_dump_open(handle, $0) }) else {
             let text = pcap_geterr(handle).map { String(cString: $0) } ?? "pcap_dump_open failed"
             pcap_close(handle)
-            throw PcapError(message: text)
+            throw PcapError(kind: .io, message: text)
         }
         self.handle = handle
         self.dumper = dumper

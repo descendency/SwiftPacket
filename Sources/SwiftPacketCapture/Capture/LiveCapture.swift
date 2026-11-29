@@ -17,7 +17,15 @@ public enum CaptureDirection: Sendable, Hashable {
 /// Live capture requires access to the BPF devices (`/dev/bpf*`), which
 /// normally means running with elevated privileges or a ChmodBPF-style
 /// permission grant — the same setup Wireshark uses.
-public final class LiveCapture: PacketSource, Sendable {
+///
+/// Reads follow the ``PacketSource`` contract: ``packets()``,
+/// ``packetBatches(maxCount:)`` and
+/// ``forEachBorrowedPacket(maxCount:state:_:)`` share one cursor, and
+/// cancellation or ``close()`` ends them. Borrowed batches lend views over
+/// libpcap's buffer on the capture's private queue.
+public final class LiveCapture: ClosablePacketSource, FilterablePacketSource,
+    StatisticsReportingPacketSource, Sendable
+{
     private let engine: PcapEngine
 
     public var linkType: LinkType { engine.linkType }
@@ -33,8 +41,13 @@ public final class LiveCapture: PacketSource, Sendable {
     }
 
     /// Opens a live capture on the named interface (for example `"en0"`).
-    /// - Throws: ``PcapError`` if the interface cannot be opened or activated.
+    /// - Throws: ``PcapError``: ``PcapError/Kind/invalidConfiguration`` for an
+    ///   out-of-range `config`, otherwise the kind libpcap reported when
+    ///   activating (``PcapError/Kind/permissionDenied``,
+    ///   ``PcapError/Kind/noSuchDevice``, ``PcapError/Kind/interfaceNotUp``,
+    ///   ``PcapError/Kind/monitorModeUnsupported``, …).
     public init(interface: String, config: CaptureConfig = .default) throws {
+        try config.validate()
         let handle = try Self.open(interface: interface, config: config)
         self.engine = PcapEngine(handle: handle, isLive: true)
     }
@@ -43,16 +56,13 @@ public final class LiveCapture: PacketSource, Sendable {
         engine.makeSequence()
     }
 
-    /// A single-pass async sequence yielding batches of up to `maxCount`
-    /// packets per `pcap_dispatch` call, amortizing scheduling and continuation
-    /// overhead on high-rate interfaces.
-    public func packetBatches(maxCount: Int = 64) -> PacketBatchSequence {
-        engine.makeBatchSequence(maxCount: maxCount)
-    }
-
     /// Reads the next packet and lends a zero-copy ``BorrowedPacketView``
     /// directly over libpcap's receive buffer for the duration of `body`.
     /// Returns `nil` when stopped or cancelled.
+    @available(
+        *, deprecated,
+        message: "use forEachBorrowedPacket(maxCount:state:_:), which lends a batch per call and threads caller state"
+    )
     public func withNextBorrowedPacket<R: Sendable>(
         _ body: @Sendable @escaping (borrowing BorrowedPacketView) throws -> R
     ) async throws -> R? {
@@ -61,7 +71,9 @@ public final class LiveCapture: PacketSource, Sendable {
 
     /// Installs a BPF filter (for example `"tcp port 443"`) in the kernel, so
     /// only matching packets are delivered. Set it before iterating ``packets()``.
-    /// - Throws: ``PcapError`` if the expression fails to compile or install.
+    /// - Throws: ``PcapError`` of kind ``PcapError/Kind/filterCompileFailed``,
+    ///   ``PcapError/Kind/filterInstallFailed``, or
+    ///   ``PcapError/Kind/handleClosed``.
     public func setFilter(_ expression: String) throws {
         try engine.setFilter(expression)
     }
@@ -117,7 +129,7 @@ public final class LiveCapture: PacketSource, Sendable {
             interface.withCString { pcap_create($0, errbuf) }
         }
         guard let handle = created else {
-            throw PcapError(message: message.isEmpty ? "pcap_create failed" : message)
+            throw PcapError(kind: .other, message: message.isEmpty ? "pcap_create failed" : message)
         }
 
         pcap_set_snaplen(handle, config.snapshotLength)
@@ -139,17 +151,28 @@ public final class LiveCapture: PacketSource, Sendable {
                 precision == .nanosecond ? PCAP_TSTAMP_PRECISION_NANO : PCAP_TSTAMP_PRECISION_MICRO
             pcap_set_tstamp_precision(handle, value)
         }
-        if let tstampType = config.timestampType {
-            pcap_set_tstamp_type(handle, tstampType)
+        if let source = config.timestampSource {
+            pcap_set_tstamp_type(handle, source.rawValue)
         }
 
         let status = pcap_activate(handle)
         if status < 0 {
-            let text = pcap_geterr(handle).map { String(cString: $0) } ?? "pcap_activate failed"
+            let error = activationError(status: status, handle: handle)
             pcap_close(handle)
-            throw PcapError(message: text, code: status)
+            throw error
         }
         // status > 0 is a warning (e.g. promiscuous mode unavailable); proceed.
         return handle
     }
+}
+
+/// The error for a failed `pcap_activate`. libpcap's own text is used when
+/// it set one (`PCAP_ERROR`, `PCAP_ERROR_NO_SUCH_DEVICE`, and
+/// `PCAP_ERROR_PERM_DENIED` usually come with detail); otherwise the status
+/// string.
+func activationError(status: Int32, handle: OpaquePointer) -> PcapError {
+    let text = pcap_geterr(handle).map { String(cString: $0) } ?? ""
+    let message =
+        text.isEmpty ? (pcap_statustostr(status).map { String(cString: $0) } ?? "pcap_activate failed") : text
+    return PcapError(kind: PcapError.Kind(pcapStatus: status), message: message, code: status)
 }

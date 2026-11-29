@@ -56,7 +56,9 @@ public enum Devices {
             pcap_findalldevs(&list, errbuf)
         }
         guard status == 0 else {
-            throw PcapError(message: message.isEmpty ? "pcap_findalldevs failed" : message, code: status)
+            throw PcapError(
+                kind: PcapError.Kind(pcapStatus: status),
+                message: message.isEmpty ? "pcap_findalldevs failed" : message, code: status)
         }
         defer {
             if let list { pcap_freealldevs(list) }

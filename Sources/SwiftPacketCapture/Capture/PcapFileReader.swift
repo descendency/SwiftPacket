@@ -5,7 +5,9 @@ import SwiftPacketCore
 /// Reads packets from a `.pcap` capture file.
 ///
 /// Unlike ``LiveCapture``, reading a savefile needs no special privileges.
-public final class PcapFileReader: PacketSource, Sendable {
+/// Reads follow the ``PacketSource`` contract; ``close()`` releases the
+/// libpcap handle early.
+public final class PcapFileReader: ClosablePacketSource, FilterablePacketSource, Sendable {
     private let engine: PcapEngine
 
     public var linkType: LinkType { engine.linkType }
@@ -26,7 +28,9 @@ public final class PcapFileReader: PacketSource, Sendable {
     /// ``CaptureInfo/timestampNanoseconds`` is exact for both microsecond and
     /// nanosecond files. (Plain `pcap_open_offline` would truncate a
     /// nanosecond file to microseconds.)
-    /// - Throws: ``PcapError`` if the file cannot be opened or parsed.
+    /// - Throws: ``PcapError`` of kind ``PcapError/Kind/fileNotFound``,
+    ///   ``PcapError/Kind/fileUnreadable``, or
+    ///   ``PcapError/Kind/invalidFileFormat``.
     public init(path: String) throws {
         let (opened, message) = withPcapErrorBuffer { errbuf in
             path.withCString {
@@ -35,7 +39,7 @@ public final class PcapFileReader: PacketSource, Sendable {
             }
         }
         guard let handle = opened else {
-            throw PcapError(message: message.isEmpty ? "pcap_open_offline failed" : message)
+            throw PcapError.openFailure(path: path, message: message)
         }
         self.engine = PcapEngine(handle: handle, isLive: false)
     }
@@ -49,15 +53,13 @@ public final class PcapFileReader: PacketSource, Sendable {
         engine.makeSequence()
     }
 
-    /// A single-pass async sequence yielding batches of up to `maxCount`
-    /// packets per `pcap_dispatch` call.
-    public func packetBatches(maxCount: Int = 64) -> PacketBatchSequence {
-        engine.makeBatchSequence(maxCount: maxCount)
-    }
-
     /// Reads the next packet from the file and lends a zero-copy
     /// ``BorrowedPacketView`` directly over libpcap's buffer for the duration
     /// of `body`. Returns `nil` at EOF or cancellation.
+    @available(
+        *, deprecated,
+        message: "use forEachBorrowedPacket(maxCount:state:_:), which lends a batch per call and threads caller state"
+    )
     public func withNextBorrowedPacket<R: Sendable>(
         _ body: @Sendable @escaping (borrowing BorrowedPacketView) throws -> R
     ) async throws -> R? {
@@ -66,8 +68,16 @@ public final class PcapFileReader: PacketSource, Sendable {
 
     /// Installs a BPF filter so only matching packets are read from the file.
     /// Set it before iterating ``packets()``.
-    /// - Throws: ``PcapError`` if the expression fails to compile or install.
+    /// - Throws: ``PcapError`` of kind ``PcapError/Kind/filterCompileFailed``,
+    ///   ``PcapError/Kind/filterInstallFailed``, or
+    ///   ``PcapError/Kind/handleClosed``.
     public func setFilter(_ expression: String) throws {
         try engine.setFilter(expression)
+    }
+
+    /// Closes the libpcap handle now instead of at deinitialization.
+    /// Idempotent; reads after it report end of source.
+    public func close() {
+        engine.close()
     }
 }

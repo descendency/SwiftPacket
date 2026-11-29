@@ -29,7 +29,7 @@ public final class BPFProgram: @unchecked Sendable {
     public let expression: String
 
     /// Compiles `expression` for `linkType`.
-    /// - Throws: ``PcapError`` if the expression cannot be compiled.
+    /// - Throws: ``PcapError`` of kind ``PcapError/Kind/filterCompileFailed``.
     public init(
         _ expression: String,
         linkType: LinkType = .ethernet,
@@ -40,7 +40,9 @@ public final class BPFProgram: @unchecked Sendable {
         self.expression = expression
 
         guard let dead = pcap_open_dead(linkType.rawValue, snapshotLength) else {
-            throw PcapError(message: "pcap_open_dead failed for link type \(linkType.rawValue)")
+            throw PcapError(
+                kind: .unsupportedOperation,
+                message: "pcap_open_dead failed for link type \(linkType.rawValue)")
         }
         defer { pcap_close(dead) }
 
@@ -51,7 +53,9 @@ public final class BPFProgram: @unchecked Sendable {
         }
         guard status == 0 else {
             let text = pcap_geterr(dead).map { String(cString: $0) } ?? "filter compile error"
-            throw PcapError(message: "failed to compile filter \"\(expression)\": \(text)", code: status)
+            throw PcapError(
+                kind: .filterCompileFailed,
+                message: "failed to compile filter \"\(expression)\": \(text)", code: status)
         }
     }
 

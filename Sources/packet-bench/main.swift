@@ -446,5 +446,67 @@ try await timeCapture("CaptureFileReader (no copy)") {
     return count &+ (bytes == .min ? 1 : 0)
 }
 
+// Borrowed, zero-copy batches decoded straight into a reused DecodedStack,
+// with the stack carried as caller-local `state` (no lock, no copy-out).
+// The "+decode" owned lines are the same work through `packets()`, for
+// comparison.
+let benchDecoder = StackDecoder(registry: registry)
+try await timeCapture("PcapFileReader +decode") {
+    var count = 0
+    var ports = 0
+    var stack = DecodedStack()
+    for try await packet in try PcapFileReader(path: capturePath).packets() {
+        benchDecoder.decode(packet, into: &stack)
+        count += 1
+        ports &+= Int(stack.tcp?.destinationPort ?? 0)
+    }
+    return count &+ (ports == .min ? 1 : 0)
+}
+try await timeCapture("PcapFileReader borrowed") {
+    let reader = try PcapFileReader(path: capturePath)
+    var state = (stack: DecodedStack(), count: 0, ports: 0)
+    while try await reader.forEachBorrowedPacket(maxCount: 64, state: &state, { view, state in
+        benchDecoder.decode(view, into: &state.stack)
+        state.count += 1
+        state.ports &+= Int(state.stack.tcp?.destinationPort ?? 0)
+    }) > 0 {}
+    return state.count &+ (state.ports == .min ? 1 : 0)
+}
+try await timeCapture("CaptureFileReader +decode") {
+    var count = 0
+    var ports = 0
+    var stack = DecodedStack()
+    let reader = try CaptureFileReader(
+        contentsOf: URL(fileURLWithPath: capturePath), copiesPacketData: false)
+    for try await packet in reader.packets() {
+        benchDecoder.decode(packet, into: &stack)
+        count += 1
+        ports &+= Int(stack.tcp?.destinationPort ?? 0)
+    }
+    return count &+ (ports == .min ? 1 : 0)
+}
+try await timeCapture("CaptureFileReader borrowed") {
+    let reader = try CaptureFileReader(contentsOf: URL(fileURLWithPath: capturePath))
+    var state = (stack: DecodedStack(), count: 0, ports: 0)
+    while try await reader.forEachBorrowedPacket(maxCount: 64, state: &state, { view, state in
+        benchDecoder.decode(view, into: &state.stack)
+        state.count += 1
+        state.ports &+= Int(state.stack.tcp?.destinationPort ?? 0)
+    }) > 0 {}
+    return state.count &+ (state.ports == .min ? 1 : 0)
+}
+try await timeCapture("CaptureFileReader sync borrow") {
+    let reader = try CaptureFileReader(contentsOf: URL(fileURLWithPath: capturePath))
+    var stack = DecodedStack()
+    var count = 0
+    var ports = 0
+    reader.forEachBorrowedPacket { view in
+        benchDecoder.decode(view, into: &stack)
+        count += 1
+        ports &+= Int(stack.tcp?.destinationPort ?? 0)
+    }
+    return count &+ (ports == .min ? 1 : 0)
+}
+
 // Keep `sink` observable so nothing is optimized away.
 if sink == .max { print("unreachable \(sink)") }

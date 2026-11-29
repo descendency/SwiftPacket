@@ -48,7 +48,9 @@
     /// Requires root or `CAP_NET_RAW` (plus `CAP_NET_ADMIN` for promiscuous
     /// mode), like any packet capture on Linux. See `Docs/AFPacket.md` for the
     /// design.
-    public final class AFPacketCapture: PacketSource, Sendable {
+    public final class AFPacketCapture: ClosablePacketSource, FilterablePacketSource,
+        StatisticsReportingPacketSource, Sendable
+    {
         private let engine: AFPacketEngine
 
         public var linkType: LinkType { engine.linkType }
@@ -64,7 +66,11 @@
         ///     same id and mode.
         ///   - fanoutMode: The `PACKET_FANOUT_*` distribution algorithm
         ///     (defaults to `.hash`). Ignored when `fanoutGroup` is `nil`.
-        /// - Throws: ``PcapError`` if the socket cannot be opened or configured.
+        /// - Throws: ``PcapError``: ``PcapError/Kind/invalidConfiguration`` for
+        ///   an out-of-range `config` (including ``CaptureConfig/afPacket``),
+        ///   otherwise the kind of the failing `errno`
+        ///   (``PcapError/Kind/permissionDenied``,
+        ///   ``PcapError/Kind/noSuchDevice``, …).
         public init(
             interface: String,
             config: CaptureConfig = .default,
@@ -85,6 +91,10 @@
         /// Reads the next packet and lends a zero-copy ``BorrowedPacketView``
         /// pointing directly at the `TPACKET_V3` ring slot (or receive buffer)
         /// for the duration of `body` (SP-29).
+        @available(
+            *, deprecated,
+            message: "use forEachBorrowedPacket(maxCount:state:_:), which lends a batch per call and threads caller state"
+        )
         public func withNextBorrowedPacket<R: Sendable>(
             _ body: @Sendable @escaping (borrowing BorrowedPacketView) throws -> R
         ) async throws -> R? {
@@ -149,12 +159,15 @@
             fanoutGroup: UInt16?,
             fanoutMode: AFPacketFanoutMode
         ) throws {
+            try config.validate()
+            try config.afPacket.validate()
             var hardwareType: Int32 = -1
             let fd = interface.withCString {
                 swiftpacket_afpacket_open($0, config.promiscuous ? 1 : 0, &hardwareType)
             }
             guard fd >= 0 else {
                 throw PcapError(
+                    kind: PcapError.Kind(errno: -fd),
                     message:
                         "AF_PACKET open on \(interface) failed: \(Self.errorText(-fd)) "
                         + "(needs root or CAP_NET_RAW)",
@@ -169,8 +182,8 @@
             let frameSize = Self.ringFrameSize(for: config)
             let createdRing = swiftpacket_ring_setup(
                 fd,
-                UInt32(config.ringBlockSize),
-                UInt32(config.ringBlockCount),
+                UInt32(config.afPacket.blockSize),
+                UInt32(config.afPacket.blockCount),
                 frameSize,
                 config.timeoutMilliseconds,
                 &ringError)
@@ -181,6 +194,7 @@
                     if let createdRing { swiftpacket_ring_close(createdRing) }
                     swiftpacket_afpacket_close(fd)
                     throw PcapError(
+                        kind: PcapError.Kind(errno: -status),
                         message: "PACKET_FANOUT failed: \(Self.errorText(-status))",
                         code: status
                     )
@@ -225,7 +239,7 @@
         /// A frame slot big enough for a full snapshot plus the TPACKET_V3
         /// header, and a divisor of the block size (a kernel requirement).
         private static func ringFrameSize(for config: CaptureConfig) -> UInt32 {
-            let blockSize = UInt32(config.ringBlockSize)
+            let blockSize = UInt32(config.afPacket.blockSize)
             // Round the snapshot (plus generous header/alignment room) up to a
             // power of two, capped at the block size.
             var frame: UInt32 = 2048
@@ -245,9 +259,18 @@
             }
         }
 
+        /// Throws ``PcapError/Kind/handleClosed`` after ``close()``.
+        private func ensureOpen() throws {
+            lock.lock()
+            let isClosed = closed
+            lock.unlock()
+            if isClosed { throw PcapError.handleClosed }
+        }
+
         /// Injects a raw frame. Serialized with reads on the private queue.
         func send(_ data: Data) throws -> Int {
             try queue.sync {
+                try ensureOpen()
                 let sent = data.withUnsafeBytes { raw -> Int in
                     Int(
                         swiftpacket_afpacket_send(
@@ -255,6 +278,7 @@
                 }
                 guard sent >= 0 else {
                     throw PcapError(
+                        kind: PcapError.Kind(errno: Int32(-sent)),
                         message: "AF_PACKET send failed: \(Self.errorText(Int32(-sent)))",
                         code: Int32(sent))
                 }
@@ -264,10 +288,12 @@
 
         func statistics() throws -> CaptureStatistics {
             try queue.sync {
+                try ensureOpen()
                 var raw = swiftpacket_stats(packets: 0, drops: 0)
                 let status = swiftpacket_afpacket_stats(descriptor, &raw)
                 guard status == 0 else {
                     throw PcapError(
+                        kind: PcapError.Kind(errno: -status),
                         message: "PACKET_STATISTICS failed: \(Self.errorText(-status))",
                         code: status)
                 }
@@ -281,9 +307,10 @@
         /// resulting classic-BPF program natively.
         func setFilter(_ expression: String, optimize: Bool = true) throws {
             try queue.sync {
+                try ensureOpen()
                 guard let dead = pcap_open_dead(LinkType.ethernet.rawValue, snapshotLength)
                 else {
-                    throw PcapError(message: "pcap_open_dead failed")
+                    throw PcapError(kind: .other, message: "pcap_open_dead failed")
                 }
                 defer { pcap_close(dead) }
 
@@ -296,6 +323,7 @@
                 guard compiled == 0 else {
                     let text = pcap_geterr(dead).map { String(cString: $0) } ?? "compile error"
                     throw PcapError(
+                        kind: .filterCompileFailed,
                         message: "failed to compile filter \"\(expression)\": \(text)",
                         code: compiled
                     )
@@ -306,6 +334,7 @@
                     descriptor, program.bf_insns, UInt16(program.bf_len))
                 guard status == 0 else {
                     throw PcapError(
+                        kind: .filterInstallFailed,
                         message: "SO_ATTACH_FILTER failed: \(Self.errorText(-status))",
                         code: status
                     )
@@ -364,7 +393,60 @@
             }
         }
 
+        /// Lends up to `maxCount` packets as views over the ring slot (or the
+        /// receive buffer), on the private queue, with `state` moved there and
+        /// back. Waits for the first packet only.
+        #if compiler(>=6.2)
+            nonisolated(nonsending)
+            func forEachBorrowedPacket<State: Sendable>(
+                maxCount: Int,
+                state: inout State,
+                _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
+            ) async throws -> Int {
+                try await BorrowedBatch.run(
+                    on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
+            }
+        #else
+            func forEachBorrowedPacket<State: Sendable>(
+                maxCount: Int,
+                state: inout State,
+                _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
+            ) async throws -> Int {
+                try await BorrowedBatch.run(
+                    on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
+            }
+        #endif
+
+        private var stopHandler: @Sendable () -> Void {
+            { [self] in requestStop() }
+        }
+
+        /// The queue-side work of one borrowed batch: wait for one packet,
+        /// then take what the ring/socket already holds (zero-timeout polls).
+        private func borrowedWork<State: Sendable>(
+            _ maxCount: Int,
+            _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
+        ) -> @Sendable (inout State) throws -> Int {
+            let limit = max(1, maxCount)
+            return { [self] state in
+                guard try readOneBorrowed({ try body($0, &state) }) != nil else { return 0 }
+                var count = 1
+                while count < limit {
+                    guard
+                        try readOneBorrowed(
+                            timeout: 0, waitForPacket: false, { try body($0, &state) }) != nil
+                    else { break }
+                    count += 1
+                }
+                return count
+            }
+        }
+
+        /// With `waitForPacket` false, makes a single attempt and returns `nil`
+        /// if nothing is available within `timeout` milliseconds. The view is
+        /// valid until the next ring read, which happens after `body` returns.
         private func readOneBorrowed<R>(
+            timeout: Int32? = nil, waitForPacket: Bool = true,
             _ body: (borrowing BorrowedPacketView) throws -> R
         ) throws -> R? {
             if let ring {
@@ -379,10 +461,13 @@
                     var hasVLAN: Int32 = 0
                     let status = swiftpacket_ring_next(
                         ring, descriptor, &data, &captureLength, &wireLength,
-                        &timestamp, &vlanTPID, &vlanTCI, &hasVLAN, pollMilliseconds)
-                    if status == 0 { continue }
+                        &timestamp, &vlanTPID, &vlanTCI, &hasVLAN, timeout ?? pollMilliseconds)
+                    if status == 0 {
+                        if waitForPacket { continue } else { return nil }
+                    }
                     guard status > 0, let data else {
                         throw PcapError(
+                            kind: .io,
                             message: "AF_PACKET ring read failed: \(Self.errorText(-status))",
                             code: status)
                     }
@@ -420,7 +505,8 @@
                     }
                 }
             } else {
-                guard let pkt = try readFromSocket() else { return nil }
+                guard let pkt = try readFromSocket(timeout: timeout, waitForPacket: waitForPacket)
+                else { return nil }
                 return try pkt.data.withUnsafeBytes { raw in
                     let buf = raw.bindMemory(to: UInt8.self)
                     let view = BorrowedPacketView(buffer: buf, info: pkt.info, linkType: pkt.linkType)
@@ -479,6 +565,7 @@
                 }
                 guard status > 0, let data else {
                     throw PcapError(
+                        kind: .io,
                         message: "AF_PACKET ring read failed: \(Self.errorText(-status))",
                         code: status)
                 }
@@ -529,6 +616,7 @@
                 }
                 guard wireLength > 0 else {
                     throw PcapError(
+                        kind: .io,
                         message: "AF_PACKET read failed: \(Self.errorText(Int32(-wireLength)))",
                         code: Int32(wireLength)
                     )

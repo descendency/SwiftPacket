@@ -90,7 +90,12 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
             self.selectableFD = -1
         }
         self.nonBlocking = nonBlocking
+        queue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
     }
+
+    /// Marks `queue` so ``close()`` can tell it is running on it (from inside
+    /// a borrowed-read body).
+    private static let queueKey = DispatchSpecificKey<ObjectIdentifier>()
 
     deinit {
         lock.lock()
@@ -109,24 +114,34 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     }
 
     /// Explicitly interrupts any in-flight capture read and closes the handle.
-    /// Idempotent; safe to call from any thread.
+    /// Idempotent; safe to call from any thread, including from a borrowed
+    /// read's body (which runs on `queue`): then reading stops at once and the
+    /// handle, which owns the buffer the body's view points into, is closed
+    /// right after the current batch.
     func close() {
         requestStop()
-        queue.sync {
-            lock.lock()
-            let alreadyClosed = closed
-            closed = true
-            let rfd = wakeReadFD
-            let wfd = wakeWriteFD
-            wakeReadFD = -1
-            wakeWriteFD = -1
-            lock.unlock()
-            if !alreadyClosed {
-                pcap_close(handle)
-            }
-            if rfd >= 0 { _ = DarwinOrGlibc.closeFD(rfd) }
-            if wfd >= 0 { _ = DarwinOrGlibc.closeFD(wfd) }
+        if DispatchQueue.getSpecific(key: Self.queueKey) == ObjectIdentifier(self) {
+            queue.async { [self] in closeOnQueue() }
+            return
         }
+        queue.sync { closeOnQueue() }
+    }
+
+    /// Runs on `queue`.
+    private func closeOnQueue() {
+        lock.lock()
+        let alreadyClosed = closed
+        closed = true
+        let rfd = wakeReadFD
+        let wfd = wakeWriteFD
+        wakeReadFD = -1
+        wakeWriteFD = -1
+        lock.unlock()
+        if !alreadyClosed {
+            pcap_close(handle)
+        }
+        if rfd >= 0 { _ = DarwinOrGlibc.closeFD(rfd) }
+        if wfd >= 0 { _ = DarwinOrGlibc.closeFD(wfd) }
     }
 
     /// Wraps this engine in a single-pass async sequence.
@@ -134,17 +149,12 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         PacketSequence(engine: self)
     }
 
-    /// Wraps this engine in a batched async sequence (`pcap_dispatch`).
-    func makeBatchSequence(maxCount: Int) -> PacketBatchSequence {
-        PacketBatchSequence(engine: self, maxCount: maxCount)
-    }
-
     /// Compiles `expression` and installs it on the handle so that subsequent
     /// reads only yield matching packets. Runs on the private queue, serialized
     /// with reads.
     func setFilter(_ expression: String, optimize: Bool = true) throws {
         try queue.sync {
-            guard !isClosed else { throw PcapError(message: "capture handle is closed") }
+            guard !isClosed else { throw PcapError.handleClosed }
             var program = bpf_program()
             let compiled = PcapCompileLock.withLock {
                 expression.withCString { cString in
@@ -152,15 +162,19 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                 }
             }
             guard compiled == 0 else {
+                // Always a compile error, whatever status libpcap returned.
                 let text = pcap_geterr(handle).map { String(cString: $0) } ?? "filter compile error"
-                throw PcapError(message: "failed to compile filter \"\(expression)\": \(text)", code: compiled)
+                throw PcapError(
+                    kind: .filterCompileFailed,
+                    message: "failed to compile filter \"\(expression)\": \(text)", code: compiled)
             }
             defer { pcap_freecode(&program) }
 
             let applied = pcap_setfilter(handle, &program)
             guard applied == 0 else {
-                let text = pcap_geterr(handle).map { String(cString: $0) } ?? "setfilter error"
-                throw PcapError(message: "failed to install filter: \(text)", code: applied)
+                throw PcapError.libpcap(
+                    handle, status: applied, fallback: .filterInstallFailed,
+                    prefix: "failed to install filter: ", otherwise: "setfilter error")
             }
         }
     }
@@ -168,7 +182,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// Restricts captured packets to incoming, outgoing, or both directions.
     func setDirection(_ direction: CaptureDirection) throws {
         try queue.sync {
-            guard !isClosed else { throw PcapError(message: "capture handle is closed") }
+            guard !isClosed else { throw PcapError.handleClosed }
             let cDirection: pcap_direction_t
             switch direction {
             case .inOut: cDirection = PCAP_D_INOUT
@@ -177,8 +191,9 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
             }
             let status = pcap_setdirection(handle, cDirection)
             guard status == 0 else {
-                let text = pcap_geterr(handle).map { String(cString: $0) } ?? "pcap_setdirection error"
-                throw PcapError(message: text, code: status)
+                throw PcapError.libpcap(
+                    handle, status: status, fallback: .unsupportedOperation,
+                    otherwise: "pcap_setdirection error")
             }
         }
     }
@@ -186,12 +201,12 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// Lists the link-layer header types supported by this capture handle.
     func availableDatalinks() throws -> [LinkType] {
         try queue.sync {
-            guard !isClosed else { throw PcapError(message: "capture handle is closed") }
+            guard !isClosed else { throw PcapError.handleClosed }
             var list: UnsafeMutablePointer<Int32>?
             let count = pcap_list_datalinks(handle, &list)
             guard count >= 0 else {
-                let text = pcap_geterr(handle).map { String(cString: $0) } ?? "pcap_list_datalinks error"
-                throw PcapError(message: text, code: count)
+                throw PcapError.libpcap(
+                    handle, status: count, fallback: .other, otherwise: "pcap_list_datalinks error")
             }
             guard let list else { return [] }
             defer { pcap_free_datalinks(list) }
@@ -208,11 +223,12 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// `.ieee80211Radio` on a monitor-mode wireless interface).
     func setDatalink(_ newLinkType: LinkType) throws {
         try queue.sync {
-            guard !isClosed else { throw PcapError(message: "capture handle is closed") }
+            guard !isClosed else { throw PcapError.handleClosed }
             let status = pcap_set_datalink(handle, newLinkType.rawValue)
             guard status == 0 else {
-                let text = pcap_geterr(handle).map { String(cString: $0) } ?? "pcap_set_datalink error"
-                throw PcapError(message: text, code: status)
+                throw PcapError.libpcap(
+                    handle, status: status, fallback: .unsupportedOperation,
+                    otherwise: "pcap_set_datalink error")
             }
             lock.lock()
             _linkType = newLinkType
@@ -224,11 +240,14 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// Only valid on live captures — libpcap returns an error for savefiles.
     func statistics() throws -> CaptureStatistics {
         try queue.sync {
-            guard !isClosed else { throw PcapError(message: "capture handle is closed") }
+            guard !isClosed else { throw PcapError.handleClosed }
             var stat = pcap_stat()
-            guard pcap_stats(handle, &stat) == 0 else {
-                let text = pcap_geterr(handle).map { String(cString: $0) } ?? "pcap_stats error"
-                throw PcapError(message: text)
+            let status = pcap_stats(handle, &stat)
+            guard status == 0 else {
+                // libpcap never has statistics for a savefile.
+                throw PcapError.libpcap(
+                    handle, status: status, fallback: isLive ? .other : .unsupportedOperation,
+                    otherwise: "pcap_stats error")
             }
             return CaptureStatistics(
                 received: UInt64(stat.ps_recv),
@@ -242,7 +261,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// - Returns: the number of bytes written.
     func inject(_ data: Data) throws -> Int {
         try queue.sync {
-            guard !isClosed else { throw PcapError(message: "capture handle is closed") }
+            guard !isClosed else { throw PcapError.handleClosed }
             var emptySentinel: UInt8 = 0
             let written: Int32
             if data.isEmpty {
@@ -255,8 +274,10 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                 }
             }
             guard written >= 0 else {
-                let text = pcap_geterr(handle).map { String(cString: $0) } ?? "pcap_inject error"
-                throw PcapError(message: text, code: written)
+                // A savefile cannot inject at all; on a live handle it is I/O.
+                throw PcapError.libpcap(
+                    handle, status: written, fallback: isLive ? .io : .unsupportedOperation,
+                    otherwise: "pcap_inject error")
             }
             return Int(written)
         }
@@ -319,6 +340,67 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         } onCancel: {
             requestStop()
         }
+    }
+
+    /// Lends up to `maxCount` packets as views over libpcap's buffer, on the
+    /// private queue, with `state` moved there and back (see
+    /// ``BorrowedBatch/run(on:state:onCancel:_:)``). `0` on end of source,
+    /// close, or cancellation.
+    #if compiler(>=6.2)
+        nonisolated(nonsending)
+        func forEachBorrowedPacket<State: Sendable>(
+            maxCount: Int,
+            state: inout State,
+            _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
+        ) async throws -> Int {
+            try await BorrowedBatch.run(
+                on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
+        }
+    #else
+        func forEachBorrowedPacket<State: Sendable>(
+            maxCount: Int,
+            state: inout State,
+            _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
+        ) async throws -> Int {
+            try await BorrowedBatch.run(
+                on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
+        }
+    #endif
+
+    private var stopHandler: @Sendable () -> Void {
+        { [self] in requestStop() }
+    }
+
+    /// The queue-side work of one borrowed batch.
+    private func borrowedWork<State: Sendable>(
+        _ maxCount: Int,
+        _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
+    ) -> @Sendable (inout State) throws -> Int {
+        let limit = max(1, maxCount)
+        return { [self] state in try readBorrowedBatch(maxCount: limit, state: &state, body) }
+    }
+
+    /// Runs on `queue`. Waits for one packet, then lends whatever else libpcap
+    /// can hand over without waiting: a savefile always can; a non-blocking
+    /// live handle reports an empty buffer; a blocking live handle would wait
+    /// out its timeout, so it lends one packet per call.
+    private func readBorrowedBatch<State>(
+        maxCount: Int, state: inout State,
+        _ body: (borrowing BorrowedPacketView, inout State) throws -> Void
+    ) throws -> Int {
+        guard try readOneBorrowed({ try body($0, &state) }) != nil else { return 0 }
+        guard !isLive || nonBlocking else { return 1 }
+        var count = 1
+        while count < maxCount {
+            guard try readOneBorrowed(waiting: false, { try body($0, &state) }) != nil else { break }
+            count += 1
+        }
+        return count
+    }
+
+    /// The error for a failed read (`pcap_next_ex` / `pcap_dispatch`).
+    private func readError(_ status: Int32) -> PcapError {
+        PcapError.libpcap(handle, status: status, fallback: .io, otherwise: "capture error")
     }
 
     /// Whether a stop or close has been requested — one lock acquisition.
@@ -388,13 +470,16 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
             case -2:  // PCAP_ERROR_BREAK: end of a savefile, or pcap_breakloop
                 return nil
             default:  // -1 PCAP_ERROR and anything else
-                let text = pcap_geterr(handle).map { String(cString: $0) } ?? "capture error"
-                throw PcapError(message: text, code: status)
+                throw readError(status)
             }
         }
     }
 
+    /// With `waiting` false, returns `nil` instead of waiting when libpcap has
+    /// nothing buffered (callers use it only where `pcap_next_ex` does not
+    /// block: savefiles and non-blocking live handles).
     private func readOneBorrowed<R>(
+        waiting: Bool = true,
         _ body: (borrowing BorrowedPacketView) throws -> R
     ) throws -> R? {
         while true {
@@ -416,12 +501,11 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                 )
                 return try body(view)
             case 0:
-                if !idle() { return nil }
+                if !waiting || !idle() { return nil }
             case -2:
                 return nil
             default:
-                let text = pcap_geterr(handle).map { String(cString: $0) } ?? "capture error"
-                throw PcapError(message: text, code: status)
+                throw readError(status)
             }
         }
     }
@@ -461,8 +545,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
             if status == -2 {  // PCAP_ERROR_BREAK
                 return collector.packets.isEmpty ? nil : collector.packets
             }
-            let text = pcap_geterr(handle).map { String(cString: $0) } ?? "pcap_dispatch error"
-            throw PcapError(message: text, code: status)
+            throw readError(status)
         }
     }
 

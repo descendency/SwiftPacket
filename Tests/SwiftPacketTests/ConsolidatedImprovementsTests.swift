@@ -667,7 +667,9 @@ struct ConsolidatedImprovementsTests {
 
     // MARK: - SP-25..SP-29: Batched Pcap, BorrowedPacketView, PcapNG EPB/IDB/ISB Metadata
 
+    // Keeps the deprecated `withNextBorrowedPacket` covered.
     @Test("SP-25 & SP-29: Batched pcap_dispatch reads and zero-copy BorrowedPacketView decoding")
+    @available(*, deprecated, message: "exercises deprecated withNextBorrowedPacket")
     func batchedAndBorrowedPcapReads() async throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("swiftpacket-sp25-\(UUID().uuidString).pcap")

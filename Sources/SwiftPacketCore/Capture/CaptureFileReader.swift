@@ -19,8 +19,28 @@ import Foundation
 ///     print(packet.summary)
 /// }
 /// ```
-public final class CaptureFileReader: PacketSource, Sendable {
-    private let data: Data
+///
+/// ## The fastest read path
+///
+/// Reading a file needs no thread hop, so besides the common
+/// ``PacketSource`` API the reader has a synchronous
+/// ``forEachBorrowedPacket(maxCount:_:)`` that lends zero-copy views into the
+/// mapped file to an ordinary closure. The closure can use any local mutable
+/// state directly:
+///
+/// ```swift
+/// let decoder = StackDecoder()
+/// var stack = DecodedStack()
+/// var engine = TCPReassembler.Engine()
+/// try reader.forEachBorrowedPacket { view in
+///     decoder.decode(view, into: &stack)
+///     engine.process(stack, ownership: .borrowed)
+/// }
+/// ```
+///
+/// ``close()`` releases the mapping early; reads after it report end of
+/// source, and the metadata properties report what had already been scanned.
+public final class CaptureFileReader: ClosablePacketSource, Sendable {
     private let engine: StreamingCaptureEngine
     /// The pcapng metadata blocks, scanned once on first access (each
     /// property used to rescan the whole file every time it was read).
@@ -37,8 +57,10 @@ public final class CaptureFileReader: PacketSource, Sendable {
     /// Materializes every packet in the capture into an array (convenience for
     /// small captures; prefer iterating ``packets()`` to stream large files in
     /// constant memory).
+    /// Empty after ``close()``.
     public var parsedPackets: [CapturedPacket] {
-        (try? CaptureFile.read(data)) ?? []
+        guard let data = engine.data else { return [] }
+        return (try? CaptureFile.read(data)) ?? []
     }
 
     /// All Interface Description Blocks (IDB) present in a pcapng file,
@@ -70,17 +92,22 @@ public final class CaptureFileReader: PacketSource, Sendable {
     /// `nil` for classic pcap or if the scan fails.
     private var pcapNGMetadata: PcapNGMetadata? {
         guard format == .pcapng else { return nil }
-        return metadata.value { try? CaptureFile.readPcapNGFullMetadata(data) }
+        return metadata.value {
+            guard let data = engine.data else { return nil }
+            return try? CaptureFile.readPcapNGFullMetadata(data)
+        }
     }
 
     /// Opens the capture file at `url` using memory mapping.
     ///
     /// - Parameter copiesPacketData: See ``init(data:copiesPacketData:)``.
-    /// - Throws: ``CaptureFileError`` if the format is unrecognized or the
-    ///   header is truncated.
+    /// - Throws: ``CaptureFileError``: ``CaptureFileError/fileNotFound(path:)``
+    ///   or ``CaptureFileError/cannotOpen(path:reason:)`` if the file cannot
+    ///   be read, ``CaptureFileError/unrecognizedFormat`` or
+    ///   ``CaptureFileError/truncatedHeader`` if it is not a usable capture.
     public convenience init(contentsOf url: URL, copiesPacketData: Bool = true) throws {
         try self.init(
-            data: Data(contentsOf: url, options: .mappedIfSafe), copiesPacketData: copiesPacketData)
+            data: CaptureFileError.mappedContents(of: url), copiesPacketData: copiesPacketData)
     }
 
     /// Opens an in-memory capture buffer for streaming.
@@ -94,13 +121,44 @@ public final class CaptureFileReader: PacketSource, Sendable {
     ///   decoders handle slices.
     public init(data: Data, copiesPacketData: Bool = true) throws {
         let cursor = try CaptureFileCursor(data: data, copiesPacketData: copiesPacketData)
-        self.data = data
         self.format = cursor.format
         self.engine = StreamingCaptureEngine(cursor: cursor)
     }
 
     public func packets() -> PacketSequence {
         PacketSequence(engine: engine)
+    }
+
+    /// Synchronously lends up to `maxCount` packets (by default, the rest of
+    /// the file) to `body` as zero-copy ``BorrowedPacketView``s pointing into
+    /// the file's bytes, and returns how many it lent; `0` at end of file,
+    /// after ``close()``, or once the reader was stopped by cancellation.
+    ///
+    /// `body` runs on the calling thread, synchronously, so it is neither
+    /// escaping nor `@Sendable`: it may read and mutate any local state. This
+    /// is the fastest way to read a capture: no hop, no lock per packet, no
+    /// copy. It shares the reader's single cursor with ``packets()`` and the
+    /// other read paths, and it does not check for task cancellation itself.
+    ///
+    /// The reader's lock is held while `body` runs, so other threads using
+    /// this reader wait; calling back into the same reader from `body` is
+    /// allowed. If `body` throws, the error is rethrown and the packet it was
+    /// given counts as consumed.
+    ///
+    /// - Important: Each view (and any `Data` slice decoded from it) is valid
+    ///   only until `body` returns for that packet; see ``BorrowedPacketView``.
+    @discardableResult
+    public func forEachBorrowedPacket(
+        maxCount: Int = .max, _ body: (borrowing BorrowedPacketView) throws -> Void
+    ) rethrows -> Int {
+        try engine.forEachBorrowedPacketSynchronously(maxCount: maxCount, body)
+    }
+
+    /// Releases the file mapping (or in-memory buffer). Idempotent. Reads
+    /// after this report end of source; ``parsedPackets`` is empty and the
+    /// pcapng metadata properties return only what was scanned before.
+    public func close() {
+        engine.close()
     }
 }
 

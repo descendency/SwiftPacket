@@ -9,7 +9,9 @@ SwiftPacket turns raw bytes on the wire into typed, inspectable layers and back
 again. It is built around a few small ideas:
 
 - **Capture** live from an interface or from a `.pcap` file, delivered as a
-  backpressured `AsyncSequence` — nothing is read until you ask for it.
+  backpressured `AsyncSequence` — nothing is read until you ask for it. Every
+  source is a ``PacketSource``: owned packets, batches, or zero-copy
+  ``BorrowedPacketView`` batches with caller-owned state.
 - **Decode** bytes into a chain of protocol layers (Ethernet → IPv4 → TCP → …)
   through a bounds-checked reader that *throws* on malformed input rather than
   trapping. A hostile packet yields a partial ``Packet`` with a
@@ -29,7 +31,8 @@ It has no C dependencies and builds without libpcap.
 - `SwiftPacketCapture` adds live capture (`LiveCapture`, and `AFPacketCapture`
   on Linux), the libpcap-backed `PcapFileReader` / `PcapFileWriter`, BPF
   filtering (`BPFProgram`, `MultiLinkBPFProgram`), `Devices` / `Interface`,
-  `CaptureConfig`, `CaptureStatistics`, and `PcapError`. It needs libpcap.
+  `CaptureConfig`, `CaptureStatistics` / `StatisticsReportingPacketSource`,
+  and the typed `PcapError` (switch on `PcapError.Kind`). It needs libpcap.
 - `SwiftPacketReassembly` adds `IPDefragmenter`, `TCPReassembler`,
   `TCPConnectionAssembler`, and the TLS, HTTP, and SSH stream assemblers.
   Each is an actor wrapping a synchronous, embeddable `Engine` value
@@ -63,9 +66,15 @@ for try await captured in reader.packets() {
 - ``CaptureInfo``
 - ``LinkType``
 - ``PacketSource``
+- ``ClosablePacketSource``
+- ``FilterablePacketSource``
 - ``PacketSequence``
+- ``PacketBatchSequence``
+- ``BorrowedPacketView``
 - ``CaptureFileReader``
 - ``CaptureFileWriter``
+- ``CaptureFileError``
+- ``CaptureFileWriteError``
 
 ### Decoding
 
