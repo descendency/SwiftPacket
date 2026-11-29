@@ -1,5 +1,5 @@
 import Foundation
-import SwiftPacket
+import SwiftPacketCore
 
 /// Maps MAC address prefixes to their registered vendor names, using the IEEE
 /// OUI registry (as published in Wireshark's `manuf` file).

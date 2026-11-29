@@ -7,8 +7,11 @@ import Testing
     import Crypto
 #endif
 
-@testable import SwiftPacket
+import SwiftPacketCapture
+@testable import SwiftPacketCore
+import SwiftPacketReassembly
 @testable import SwiftPacketOUI
+import SwiftPacketTestSupport
 
 @Suite("Review Fixes & New Features")
 struct ImprovementsTests {
@@ -117,7 +120,7 @@ struct ImprovementsTests {
         let frag = FragmentBuilder.ipv4Fragment(offset: 0, more: true, payload: [UInt8](repeating: 1, count: 8), id: 0x1111)
         _ = await defrag.process(Packet.decode(frag, startingAt: .ipv4, using: .standard), now: t0)
         #expect(await defrag.pendingCount == 1)
-        let whole = Data(ProtocolTests.ipv4Header + ProtocolTests.udpHeader + ProtocolTests.dnsQuery)
+        let whole = Data(ProtocolFixtures.ipv4Header + ProtocolFixtures.udpHeader + ProtocolFixtures.dnsQuery)
         _ = await defrag.process(
             Packet.decode(whole, startingAt: .ipv4, using: .standard),
             now: t0.addingTimeInterval(30))
@@ -127,18 +130,18 @@ struct ImprovementsTests {
     @Test("TCPReassembler enforces maximumBufferedBytes on ingest and frees streams on RST")
     func tcpReassemblerBoundsAndRST() async {
         let reassembler = TCPReassembler(configuration: .init(maximumBufferedBytes: 16))
-        _ = await reassembler.process(TCPReassemblyTests.packet(seq: 100, flags: 0x02))  // SYN
+        _ = await reassembler.process(TCPFixtures.packet(seq: 100, flags: 0x02))  // SYN
         // Send OOO segment exceeding 16 bytes -> must force gap-skip on ingest.
         let delivered = await reassembler.process(
-            TCPReassemblyTests.packet(seq: 110, flags: 0x10, payload: [UInt8](repeating: 0x41, count: 20)))
+            TCPFixtures.packet(seq: 110, flags: 0x10, payload: [UInt8](repeating: 0x41, count: 20)))
         #expect(delivered.first?.hasGap == true)
         #expect(delivered.first?.data.count == 20)
 
         // Buffer another OOO segment, then RST -> stream must be evicted immediately.
         _ = await reassembler.process(
-            TCPReassemblyTests.packet(seq: 200, flags: 0x10, payload: Array("ooo".utf8)))
+            TCPFixtures.packet(seq: 200, flags: 0x10, payload: Array("ooo".utf8)))
         #expect(await reassembler.streamCount == 1)
-        let rstOut = await reassembler.process(TCPReassemblyTests.packet(seq: 130, flags: 0x04))
+        let rstOut = await reassembler.process(TCPFixtures.packet(seq: 130, flags: 0x04))
         #expect(rstOut.contains { $0.isEnd })
         #expect(await reassembler.streamCount == 0)
     }
@@ -146,16 +149,16 @@ struct ImprovementsTests {
     @Test("TLSStreamAssembler frees state on teardown, handles 4-tuple reuse, and stops early on TLS 1.3")
     func tlsStreamLifecycle() async {
         let assembler = TLSStreamAssembler()
-        let hello = TLSTests.record(type: 22, TLSTests.handshake(type: 1, TLSTests.clientHelloBody()))
+        let hello = TLSFixtures.record(type: 22, TLSFixtures.handshake(type: 1, TLSFixtures.clientHelloBody()))
 
         // First connection: ClientHello followed by FIN.
-        let e1 = await assembler.process(TCPReassemblyTests.packet(seq: 1, flags: 0x10, payload: hello))
+        let e1 = await assembler.process(TCPFixtures.packet(seq: 1, flags: 0x10, payload: hello))
         #expect(e1.contains { $0.discovery == .clientHello })
-        _ = await assembler.process(TCPReassemblyTests.packet(seq: UInt32(1 + hello.count), flags: 0x11))  // FIN|ACK
+        _ = await assembler.process(TCPFixtures.packet(seq: UInt32(1 + hello.count), flags: 0x11))  // FIN|ACK
         #expect(await assembler.trackedStreamCount == 0)
 
         // Reuse the exact same 4-tuple for a brand new connection: must still detect ClientHello!
-        let e2 = await assembler.process(TCPReassemblyTests.packet(seq: 5000, flags: 0x10, payload: hello))
+        let e2 = await assembler.process(TCPFixtures.packet(seq: 5000, flags: 0x10, payload: hello))
         #expect(e2.contains { $0.discovery == .clientHello })
     }
 
@@ -165,7 +168,7 @@ struct ImprovementsTests {
             "POST /a HTTP/1.1\r\nHost: ex.com\r\nContent-Length: 5\r\n\r\nhello"
             + "GET /b HTTP/1.1\r\nHost: ex.com\r\nTransfer-Encoding: chunked\r\n\r\n"
             + "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"
-        let packets = TLSStreamTests.segments(Array(raw.utf8), chunk: 11, start: 100)
+        let packets = TCPFixtures.segments(Array(raw.utf8), chunk: 11, start: 100)
         let assembler = HTTPStreamAssembler()
         var events: [HTTPStreamEvent] = []
         for pkt in packets { events += await assembler.process(pkt) }
@@ -202,7 +205,7 @@ struct ImprovementsTests {
             [UInt8(pktLen >> 24), UInt8((pktLen >> 16) & 0xFF), UInt8((pktLen >> 8) & 0xFF), UInt8(pktLen & 0xFF), UInt8(padLen)]
             + payload + [UInt8](repeating: 0, count: padLen)
 
-        let packets = TLSStreamTests.segments(banner + kexPacket, chunk: 19, start: 1)
+        let packets = TCPFixtures.segments(banner + kexPacket, chunk: 19, start: 1)
         let assembler = SSHStreamAssembler()
         var events: [SSHStreamEvent] = []
         for pkt in packets { events += await assembler.process(pkt) }
@@ -238,13 +241,13 @@ struct ImprovementsTests {
     func ja4EmptySigAlgs() {
         // Minimal ClientHello with SNI and extension 10 only (no extension 13).
         var body: [UInt8] = []
-        body += TLSTests.u16(0x0303)
+        body += TLSFixtures.u16(0x0303)
         body += [UInt8](repeating: 0, count: 32)
         body += [0]  // session id
-        body += TLSTests.u16(2) + TLSTests.u16(0xC02F)  // 1 cipher
+        body += TLSFixtures.u16(2) + TLSFixtures.u16(0xC02F)  // 1 cipher
         body += [1, 0]  // compression
-        let exts = TLSTests.ext(10, TLSTests.u16(2) + TLSTests.u16(0x001D))
-        body += TLSTests.u16(UInt16(exts.count)) + exts
+        let exts = TLSFixtures.ext(10, TLSFixtures.u16(2) + TLSFixtures.u16(0x001D))
+        body += TLSFixtures.u16(UInt16(exts.count)) + exts
 
         let hello = TLSDecoder.parseClientHello(Data(body))!
         let expectedCHash = SHA256.hash(data: Data("000a".utf8))
@@ -392,7 +395,7 @@ struct ImprovementsTests {
         let custom = DecoderRegistry.empty  // No Ethernet decoder registered!
         var stack = DecodedStack()
         StackDecoder(registry: custom).decode(
-            Data(ProtocolTests.ethernetHeader), startingAt: .ethernet, into: &stack)
+            Data(ProtocolFixtures.ethernetHeader), startingAt: .ethernet, into: &stack)
         #expect(stack.ethernet == nil)
         #expect(stack.payload != nil)
     }
@@ -431,7 +434,7 @@ struct ImprovementsTests {
         let (key, iv, hp) = QUICDecoder.deriveInitialKeys(dcid: dcid, version: QUICDecoder.version1)
 
         // Build TLS ClientHello inside a QUIC CRYPTO frame (type 0x06, offset 0, len varint, bytes).
-        let chHandshake = TLSTests.handshake(type: 1, TLSTests.clientHelloBody())
+        let chHandshake = TLSFixtures.handshake(type: 1, TLSFixtures.clientHelloBody())
         var plaintext = Data([0x06, 0x00])  // CRYPTO frame, offset 0
         // 2-byte varint length (0x4000 | len)
         plaintext.append(UInt8(0x40 | ((chHandshake.count >> 8) & 0x3F)))
@@ -610,7 +613,7 @@ struct ImprovementsTests {
 
     @Test("CaptureFileWriter multi-interface pcapng, comments, ISB, timestamp carry & streaming reader")
     func captureFileExtensions() async throws {
-        let url = CaptureFileTests.temporaryURL("pcapng")
+        let url = TestFiles.temporaryURL("pcapng")
         defer { try? FileManager.default.removeItem(at: url) }
 
         let writer = try CaptureFileWriter(
@@ -649,7 +652,7 @@ struct ImprovementsTests {
     func bpfLinkTypeSafety() throws {
         let program = try BPFProgram("udp port 53", linkType: .ethernet)
         let rawPkt = CapturedPacket(
-            data: Data(ProtocolTests.ipv4Header + ProtocolTests.udpHeader + ProtocolTests.dnsQuery),
+            data: Data(ProtocolFixtures.ipv4Header + ProtocolFixtures.udpHeader + ProtocolFixtures.dnsQuery),
             info: CaptureInfo(timestamp: Date(timeIntervalSince1970: 0), captureLength: 57, originalLength: 57),
             linkType: .raw)
         #expect(program.matches(rawPkt) == false)
@@ -677,7 +680,7 @@ struct ImprovementsTests {
         // GTPv1-U G-PDU chaining to inner IPv4.
         let gtpHeader: [UInt8] = [0x30, 0xFF, 0x00, 0x14, 0xDE, 0xAD, 0xBE, 0xEF]
         let gtpPacket = Packet.decode(
-            Data(gtpHeader + ProtocolTests.ipv4Header), startingAt: .gtpv1, using: .standard)
+            Data(gtpHeader + ProtocolFixtures.ipv4Header), startingAt: .gtpv1, using: .standard)
         #expect(gtpPacket.summary == "GTPv1 | IPv4")
         #expect(gtpPacket.layer(GTPv1.self)?.teid == 0xDEAD_BEEF)
 
@@ -702,7 +705,7 @@ struct ImprovementsTests {
 
     @Test("Expanded fuzzing over ASN.1, HTTP, SSH, QUIC, and on-demand decoders never traps")
     func expandedFuzz() {
-        var rng = FuzzTests.SplitMix64(seed: 0xCAFE_BABE)
+        var rng = SplitMix64(seed: 0xCAFE_BABE)
         for _ in 0..<500 {
             let len = Int(rng.next() % 128)
             var bytes = Data(count: len)

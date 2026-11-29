@@ -8,6 +8,20 @@ To prevent duplicated protocol logic on one hand and stateful bloat inside the p
 
 ---
 
+## Modules inside SwiftPacket
+
+Everything SwiftPacket owns in the matrix below is split across focused
+SwiftPM targets, all re-exported by the `SwiftPacket` umbrella module:
+
+- **`SwiftPacketCore`**: decoding, protocol framers and parsers,
+  fingerprints, serialization and checksums, and pure-Swift pcap/pcapng I/O
+  (`CaptureFileReader` / `CaptureFileWriter`). No C dependencies; this is the
+  module stateless consumers such as SwiftFlow can depend on without libpcap.
+- **`SwiftPacketCapture`**: libpcap and AF_PACKET capture, libpcap file I/O
+  (`PcapFileReader` / `PcapFileWriter`), and BPF.
+- **`SwiftPacketReassembly`**: the standalone reassembly actors described
+  below. Depends on the core only.
+
 ## Layer Ownership Matrix
 
 | Capability | Owner | Rationale |
@@ -24,7 +38,7 @@ To prevent duplicated protocol logic on one hand and stateful bloat inside the p
 
 ## Disposition of Existing Stateful Assemblers in SwiftPacket
 
-SwiftPacket ships five standalone reassembly actors in `Sources/SwiftPacket/Reassembly/`:
+SwiftPacket ships five standalone reassembly actors in the `SwiftPacketReassembly` module (`Sources/SwiftPacketReassembly/`):
 
 - `IPDefragmenter` (IPv4/IPv6 datagram defragmentation + stateless `mayBeFragment(_:)` pre-check)
 - `TCPReassembler` & `TCPConnectionAssembler` (GoPacket `tcpassembly` counterpart)

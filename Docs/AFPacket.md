@@ -41,7 +41,7 @@ performance-equivalent for a single capture thread.
 ### 1. Generalize the engine seam (the only shared-code change)
 
 `PacketSequence` is currently hard-wired to `PcapEngine`
-(`Sources/SwiftPacket/Capture/PacketSource.swift`). Introduce an internal
+(`Sources/SwiftPacketCore/Capture/PacketSource.swift`). Introduce an internal
 protocol both engines implement:
 
 ```swift

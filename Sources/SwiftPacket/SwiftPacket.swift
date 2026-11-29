@@ -1,4 +1,16 @@
-import Cpcap
+// The `SwiftPacket` umbrella module. It contains no packet code of its own:
+// it re-exports the focused modules so `import SwiftPacket` gives exactly the
+// API the single-target library used to. Depend on a focused product instead
+// to pull in less:
+//
+// - `SwiftPacketCore`: decoding, serialization, checksums, protocols, and
+//   pure-Swift pcap/pcapng file I/O. No C dependencies, no libpcap.
+// - `SwiftPacketCapture`: live capture, libpcap file I/O, BPF (needs libpcap).
+// - `SwiftPacketReassembly`: IP defragmentation and TCP/TLS/HTTP/SSH stream
+//   reassembly.
+@_exported import SwiftPacketCapture
+@_exported import SwiftPacketCore
+@_exported import SwiftPacketReassembly
 
 /// Library-wide metadata and namespace.
 public enum SwiftPacket {
@@ -13,7 +25,6 @@ public enum SwiftPacket {
     /// macOS, but we handle the null pointer rather than force-unwrapping —
     /// a habit this library keeps everywhere it touches C).
     public static var libpcapVersion: String {
-        guard let cString = pcap_lib_version() else { return "unknown" }
-        return String(cString: cString)
+        libpcapLibraryVersion()
     }
 }

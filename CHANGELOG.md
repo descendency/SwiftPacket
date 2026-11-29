@@ -4,6 +4,28 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Breaking Changes
+
+- **The library is split into modules.** `SwiftPacket` is now an umbrella that `@_exported import`s three new modules, so code that says `import SwiftPacket` and depends on the `SwiftPacket` product keeps compiling unchanged. Things that can break:
+  - Every public type now lives in (and is mangled under) `SwiftPacketCore`, `SwiftPacketCapture`, or `SwiftPacketReassembly` instead of `SwiftPacket`. This matters only to code that names the module explicitly in a type name or that relies on the old binary interface.
+  - `SwiftPacketOUI` now depends on `SwiftPacketCore` instead of `SwiftPacket`. A target that listed only the `SwiftPacketOUI` product but also did `import SwiftPacket` (which only worked because the module was reachable transitively) must now add the `SwiftPacket` product, or import `SwiftPacketCore` instead.
+
+### Added
+
+- **New library products**: `SwiftPacketCore`, `SwiftPacketCapture`, and `SwiftPacketReassembly`. The existing `SwiftPacket` and `SwiftPacketOUI` products remain.
+  - `SwiftPacketCore` has **no C dependencies and needs no libpcap**. It holds byte readers/writers, addresses, `Layer` / `Packet` / `DecoderRegistry` / `StackDecoder`, every protocol decoder, serialization and checksums, `LinkType`, `CaptureInfo`, `CapturedPacket` / `BorrowedPacketView`, `PacketSource` / `PacketSequence`, and the pure-Swift `CaptureFileReader` / `CaptureFileWriter`. It still depends on CryptoKit (Apple) or swift-crypto (Linux) for fingerprint hashes and QUIC/TLS decryption.
+  - `SwiftPacketCapture` (needs libpcap) holds `LiveCapture`, `AFPacketCapture`, `PcapFileReader` / `PcapFileWriter`, `PacketBatchSequence`, `BPFProgram` / `MultiLinkBPFProgram`, `Devices` / `Interface`, `CaptureConfig`, `CaptureStatistics`, and `PcapError`.
+  - `SwiftPacketReassembly` (core only) holds `IPDefragmenter`, `TCPReassembler`, `TCPConnectionAssembler`, and the TLS / HTTP / SSH stream assemblers.
+- Tests are split to match: `SwiftPacketCoreTests` (which builds without libpcap, and fails to compile if `Cpcap` or `CLinuxPacket` ever becomes reachable from the core), `SwiftPacketCaptureTests`, `SwiftPacketReassemblyTests`, and `SwiftPacketTests` for the umbrella and cross-module tests. Shared fixtures moved to an internal `SwiftPacketTestSupport` target.
+- `SwiftPacketCaptureTests` checks every hard-coded `LinkType` constant and link-type name against libpcap.
+
+### Changed
+
+- `LinkType`'s named constants are integer literals (the stable `DLT_*` values) instead of being read from libpcap's headers, and `LinkType.description` uses a built-in copy of libpcap 1.10.1's link-type name table instead of calling `pcap_datalink_val_to_name`. Every value that libpcap 1.10.1 names prints the same as before; a value that only a newer libpcap names now prints as `DLT(n)`.
+- The DocC catalog moved to `Sources/SwiftPacketCore/SwiftPacketCore.docc` to follow its symbols; build it with `swift package generate-documentation --target SwiftPacketCore`.
+
 ## [0.3.0] — 2026-11-28
 
 ### Breaking Changes

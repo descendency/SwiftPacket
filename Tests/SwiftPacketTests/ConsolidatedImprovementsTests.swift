@@ -1,6 +1,8 @@
 import Foundation
 import Testing
-@testable import SwiftPacket
+import SwiftPacketCapture
+@testable import SwiftPacketCore
+import SwiftPacketReassembly
 #if canImport(CryptoKit)
 import CryptoKit
 #else

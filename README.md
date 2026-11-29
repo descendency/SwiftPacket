@@ -19,7 +19,25 @@ dependencies: [
 ]
 ```
 
-and list `"SwiftPacket"` among your target's dependencies.
+and list `"SwiftPacket"` among your target's dependencies. That umbrella
+product re-exports everything, so `import SwiftPacket` gives the whole library.
+
+To pull in less, depend on one of the focused products instead:
+
+| Product | Contents | Needs libpcap |
+|---|---|---|
+| `SwiftPacket` | Everything below, re-exported by `import SwiftPacket` | yes |
+| `SwiftPacketCore` | Byte readers/writers, addresses, `Packet` / `Layer` / `DecoderRegistry` / `StackDecoder`, every protocol decoder, serialization and checksums, fingerprints, TLS/QUIC decryption, `LinkType`, `CaptureInfo` / `CapturedPacket`, `PacketSource` / `PacketSequence`, and the pure-Swift pcap/pcapng `CaptureFileReader` / `CaptureFileWriter` | **no** (no C dependencies at all) |
+| `SwiftPacketCapture` | `LiveCapture`, `AFPacketCapture` (Linux), libpcap-backed `PcapFileReader` / `PcapFileWriter`, `BPFProgram` / `MultiLinkBPFProgram`, `Devices` / `Interface`, `CaptureConfig`, `CaptureStatistics`, `PcapError` | yes |
+| `SwiftPacketReassembly` | `IPDefragmenter`, `TCPReassembler`, `TCPConnectionAssembler`, `TLSStreamAssembler`, `HTTPStreamAssembler`, `SSHStreamAssembler` | no |
+| `SwiftPacketOUI` | MAC OUI vendor lookup (depends on `SwiftPacketCore` only) | no |
+
+For example, a tool that only decodes bytes or reads capture files can use
+`.product(name: "SwiftPacketCore", package: "SwiftPacket")` and
+`import SwiftPacketCore`, and builds on a machine with no libpcap headers.
+(`SwiftPacketCore` still uses CryptoKit on Apple platforms and
+[swift-crypto](https://github.com/apple/swift-crypto) on Linux for
+fingerprint hashes and QUIC/TLS decryption.)
 
 ## Examples
 
@@ -191,7 +209,8 @@ if let icmp = packet.layer(ICMPv4.self), icmp.isError {
 ## Reading & writing capture files (no libpcap)
 
 `CaptureFileReader` and `CaptureFileWriter` handle classic pcap **and** pcapng
-in pure Swift, so file-only tools need no system library:
+in pure Swift, so file-only tools need no system library. They live in
+`SwiftPacketCore`, so `import SwiftPacketCore` is enough:
 
 ```swift
 // Reads pcap or pcapng, autodetected; each packet carries its own link type.
@@ -206,7 +225,8 @@ for packet in packets { writer.write(packet) }
 writer.close()
 ```
 
-The libpcap-backed `PcapFileReader`/`PcapFileWriter` remain available.
+The libpcap-backed `PcapFileReader`/`PcapFileWriter` remain available in
+`SwiftPacketCapture`.
 
 ## Usage
 
@@ -233,14 +253,16 @@ for try await captured in reader.packets() {
 
 - macOS 13 or later
 - Swift 6 toolchain (Xcode 16 or a matching open-source toolchain)
-- libpcap (ships with macOS)
+- libpcap (ships with macOS; only `SwiftPacketCapture` uses it)
 
 ### Linux
 
 - A Swift 6 toolchain ([swift.org](https://www.swift.org/install/) or the
   `swift:6` container images)
 - libpcap development headers: `apt-get install libpcap-dev` (Debian/Ubuntu)
-  or `yum install libpcap-devel` (RHEL/Fedora)
+  or `yum install libpcap-devel` (RHEL/Fedora). Only `SwiftPacketCapture`
+  (and so the `SwiftPacket` umbrella) needs them; `SwiftPacketCore`,
+  `SwiftPacketReassembly`, and `SwiftPacketOUI` do not.
 - Hashing in the TLS/X.509 path uses [swift-crypto](https://github.com/apple/swift-crypto)
   on Linux (CryptoKit on Apple platforms); SwiftPM handles this automatically.
 
@@ -292,8 +314,11 @@ API docs are provided as a DocC catalog. Build them with the
 [Swift-DocC plugin](https://github.com/swiftlang/swift-docc-plugin):
 
 ```sh
-swift package generate-documentation --target SwiftPacket
+swift package generate-documentation --target SwiftPacketCore
 ```
+
+(The catalog lives in `SwiftPacketCore`, which owns nearly all the public
+symbols; `SwiftPacket` itself is only a re-exporting umbrella.)
 
 or in Xcode via **Product → Build Documentation**.
 

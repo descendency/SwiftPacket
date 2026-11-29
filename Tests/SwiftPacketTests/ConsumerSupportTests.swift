@@ -1,7 +1,9 @@
 import Foundation
 import Testing
 
-@testable import SwiftPacket
+import SwiftPacketCapture
+import SwiftPacketCore
+import SwiftPacketReassembly
 
 @Suite("SwiftFlow / SwiftBeat consumer library support")
 struct ConsumerSupportTests {
