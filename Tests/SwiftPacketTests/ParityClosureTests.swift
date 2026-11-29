@@ -37,10 +37,10 @@ struct ParityClosureTests {
         // Presence mask: bits 0 (TSFT), 1 (Flags), 2 (Rate), 3 (Channel), 4 (FHSS),
         // 5 (AntSignal), 6 (AntNoise), 7 (LockQual), 8 (TXAtten), 9 (dBTXAtten),
         // 10 (TXPower), 11 (Antenna), 12 (dBAntSignal), 13 (dBAntNoise), 14 (RXFlags), 19 (MCS)
-        let present: UInt32 =
-            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)
-            | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9)
-            | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 19)
+        // Built from a bit list rather than one long `|` chain: Swift 6.0/6.1
+        // give up type-checking the 16-operand literal expression.
+        let presentBits: [UInt32] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 19]
+        let present: UInt32 = presentBits.reduce(0) { $0 | (1 << $1) }
 
         var rt: [UInt8] = [
             0, 0,  // version, pad
