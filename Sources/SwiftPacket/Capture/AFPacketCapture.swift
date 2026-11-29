@@ -328,6 +328,23 @@
             }
         }
 
+        func nextBatch(maxCount: Int) async throws -> [CapturedPacket]? {
+            let limit = max(1, maxCount)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    queue.async { [self] in
+                        do {
+                            continuation.resume(returning: try readBatch(maxCount: limit))
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+            } onCancel: {
+                requestStop()
+            }
+        }
+
         func withNextBorrowedPacket<R: Sendable>(
             _ body: @Sendable @escaping (borrowing BorrowedPacketView) throws -> R
         ) async throws -> R? {
@@ -417,7 +434,31 @@
             ring != nil ? try readFromRing() : try readFromSocket()
         }
 
-        private func readFromRing() throws -> CapturedPacket? {
+        /// Runs on `queue`. Waits for one packet like ``readOne()``, then takes
+        /// whatever else is already in the ring/socket (zero-timeout polls)
+        /// up to `maxCount`, so one queue hop serves a burst.
+        private func readBatch(maxCount: Int) throws -> [CapturedPacket]? {
+            guard let first = try readOne() else { return nil }
+            var batch = [first]
+            batch.reserveCapacity(min(maxCount, 256))
+            while batch.count < maxCount {
+                // An error here ends the drain; it resurfaces on the next read
+                // instead of discarding the packets already copied out.
+                let more =
+                    ring != nil
+                    ? (try? readFromRing(timeout: 0, waitForPacket: false))
+                    : (try? readFromSocket(timeout: 0, waitForPacket: false))
+                guard let more else { break }
+                batch.append(more)
+            }
+            return batch
+        }
+
+        /// With `waitForPacket` false, makes a single attempt and returns `nil`
+        /// if nothing is available within `timeout` milliseconds.
+        private func readFromRing(
+            timeout: Int32? = nil, waitForPacket: Bool = true
+        ) throws -> CapturedPacket? {
             while true {
                 if isStopRequested { return nil }
 
@@ -430,9 +471,11 @@
                 var hasVLAN: Int32 = 0
                 let status = swiftpacket_ring_next(
                     ring, descriptor, &data, &captureLength, &wireLength,
-                    &timestamp, &vlanTPID, &vlanTCI, &hasVLAN, pollMilliseconds)
+                    &timestamp, &vlanTPID, &vlanTCI, &hasVLAN, timeout ?? pollMilliseconds)
 
-                if status == 0 { continue }  // timeout: check stop, wait again
+                if status == 0 {  // timeout: check stop, wait again
+                    if waitForPacket { continue } else { return nil }
+                }
                 guard status > 0, let data else {
                     throw PcapError(
                         message: "AF_PACKET ring read failed: \(Self.errorText(-status))",
@@ -465,7 +508,11 @@
             }
         }
 
-        private func readFromSocket() throws -> CapturedPacket? {
+        /// With `waitForPacket` false, makes a single attempt and returns `nil`
+        /// if nothing is available within `timeout` milliseconds.
+        private func readFromSocket(
+            timeout: Int32? = nil, waitForPacket: Bool = true
+        ) throws -> CapturedPacket? {
             while true {
                 if isStopRequested { return nil }
 
@@ -473,10 +520,12 @@
                 let wireLength = buffer.withUnsafeMutableBufferPointer { pointer in
                     swiftpacket_afpacket_recv(
                         descriptor, pointer.baseAddress, pointer.count,
-                        pollMilliseconds, &timestamp)
+                        timeout ?? pollMilliseconds, &timestamp)
                 }
 
-                if wireLength == 0 { continue }  // poll timeout: check stop, wait again
+                if wireLength == 0 {  // poll timeout: check stop, wait again
+                    if waitForPacket { continue } else { return nil }
+                }
                 guard wireLength > 0 else {
                     throw PcapError(
                         message: "AF_PACKET read failed: \(Self.errorText(Int32(-wireLength)))",

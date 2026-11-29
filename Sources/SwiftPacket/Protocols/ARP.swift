@@ -125,7 +125,6 @@ extension ARP {
             let targetHardware = try reader.readBytes(of: data, hardwareSize)
             let targetProtocol = try reader.readBytes(of: data, protocolSize)
 
-            let consumed = 8 + 2 * hardwareSize + 2 * protocolSize
             let layer = ARP(
                 hardwareType: hardwareType,
                 protocolType: protocolType,

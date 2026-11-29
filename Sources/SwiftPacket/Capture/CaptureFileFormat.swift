@@ -823,9 +823,26 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
         nextSynchronously()
     }
 
+    /// Every remaining packet in a file is "already available", so a batch is
+    /// simply the next `maxCount` packets, parsed under one lock.
+    func nextBatch(maxCount: Int) async throws -> [CapturedPacket]? {
+        nextBatchSynchronously(maxCount: max(1, maxCount))
+    }
+
     private func nextSynchronously() -> CapturedPacket? {
         lock.lock()
         defer { lock.unlock() }
         return cursor.next()
+    }
+
+    private func nextBatchSynchronously(maxCount: Int) -> [CapturedPacket]? {
+        lock.lock()
+        defer { lock.unlock() }
+        var batch: [CapturedPacket] = []
+        batch.reserveCapacity(maxCount)
+        while batch.count < maxCount, let packet = cursor.next() {
+            batch.append(packet)
+        }
+        return batch.isEmpty ? nil : batch
     }
 }

@@ -122,5 +122,53 @@ print(
         + String(format: "%.1f ms (%.0f MB/s)", streamMs, Double(response.count) / streamMs / 1000))
 sink &+= UInt64(bodyBytes)
 
+// MARK: - Capture read path
+
+// Per-packet overhead of the async capture sources (queue hop, continuation,
+// locking, copy-out) when reading a savefile: the same machinery as live
+// capture minus the kernel. 500k copies of `frame` in a temporary .pcap.
+let captureCount = 500_000
+let capturePath = FileManager.default.temporaryDirectory
+    .appendingPathComponent("packet-bench-\(getpid()).pcap").path
+do {
+    let writer = try PcapFileWriter(path: capturePath, linkType: .ethernet)
+    let info = CaptureInfo(timestamp: Date(), captureLength: frame.count, originalLength: frame.count)
+    for _ in 0..<captureCount {
+        writer.write(CapturedPacket(data: frame, info: info, linkType: .ethernet))
+    }
+    writer.close()
+}
+defer { try? FileManager.default.removeItem(atPath: capturePath) }
+
+func timeCapture(_ label: String, _ body: () async throws -> Int) async rethrows {
+    let start = DispatchTime.now().uptimeNanoseconds
+    let count = try await body()
+    let perPacket = Double(DispatchTime.now().uptimeNanoseconds - start) / Double(count)
+    let padded = label.padding(toLength: 22, withPad: " ", startingAt: 0)
+    print("\(padded) \(String(format: "%8.1f", perPacket)) ns/packet   (\(count) packets)")
+}
+
+print("")
+// Accumulate locally: touching the top-level `sink` (a main-actor global)
+// from inside the loop would add an actor hop per packet to the measurement.
+try await timeCapture("PcapFileReader") {
+    var count = 0
+    var bytes = 0
+    for try await packet in try PcapFileReader(path: capturePath).packets() {
+        count += 1
+        bytes &+= packet.data.count
+    }
+    return count &+ (bytes == .min ? 1 : 0)
+}
+try await timeCapture("CaptureFileReader") {
+    var count = 0
+    var bytes = 0
+    for try await packet in try CaptureFileReader(contentsOf: URL(fileURLWithPath: capturePath)).packets() {
+        count += 1
+        bytes &+= packet.data.count
+    }
+    return count &+ (bytes == .min ? 1 : 0)
+}
+
 // Keep `sink` observable so nothing is optimized away.
 if sink == .max { print("unreachable \(sink)") }
