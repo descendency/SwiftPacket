@@ -15,8 +15,10 @@ public struct Dot1Q: Layer {
     public let etherType: EtherType
     public let payload: Data
 
-    fileprivate let header: Data
-    public var layerContents: Data { header }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(4) }
     public var layerPayload: Data { payload }
 
     /// Creates an 802.1Q VLAN tag for packet crafting / serialization.
@@ -32,42 +34,43 @@ public struct Dot1Q: Layer {
         self.vlanID = vlanID
         self.etherType = etherType
         self.payload = payload
-        self.header = Data()
+        self.decodedBytes = Data()
     }
 
     fileprivate init(
         priority: UInt8, dropEligible: Bool, vlanID: UInt16,
-        etherType: EtherType, payload: Data, header: Data
+        etherType: EtherType, payload: Data, decodedBytes: Data
     ) {
         self.priority = priority
         self.dropEligible = dropEligible
         self.vlanID = vlanID
         self.etherType = etherType
         self.payload = payload
-        self.header = header
+        self.decodedBytes = decodedBytes
     }
 
     /// Concrete, non-boxing decode for ``StackDecoder``'s fast path.
     static func decodeValue(_ data: Data) throws -> (Dot1Q, NextDecode) {
-        var reader = ByteReader(data)
-        let tci = try reader.readUInt16()
-        let etherType = EtherType(rawValue: try reader.readUInt16())
-        let payload = reader.readRemaining()
+        try data.withByteReader { (reader: inout RawByteReader) -> (Dot1Q, NextDecode) in
+            let tci = try reader.readUInt16()
+            let etherType = EtherType(rawValue: try reader.readUInt16())
+            let payload = reader.readRemaining(of: data)
 
-        let layer = Dot1Q(
-            priority: UInt8(tci >> 13),
-            dropEligible: tci & 0x1000 != 0,
-            vlanID: tci & 0x0FFF,
-            etherType: etherType,
-            payload: payload,
-            header: data.prefix(4)
-        )
+            let layer = Dot1Q(
+                priority: UInt8(tci >> 13),
+                dropEligible: tci & 0x1000 != 0,
+                vlanID: tci & 0x0FFF,
+                etherType: etherType,
+                payload: payload,
+                decodedBytes: data
+            )
 
-        if payload.isEmpty {
-            return (layer, .done)
+            if payload.isEmpty {
+                return (layer, .done)
+            }
+            let next: LayerType = etherType.rawValue < 1536 ? .llc : etherNextLayerType(for: etherType)
+            return (layer, .next(next, payload))
         }
-        let next: LayerType = etherType.rawValue < 1536 ? .llc : etherNextLayerType(for: etherType)
-        return (layer, .next(next, payload))
     }
 }
 

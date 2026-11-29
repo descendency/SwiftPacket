@@ -87,6 +87,9 @@ extension Packet {
         layerLimit: Int = 32
     ) -> Packet {
         var layers: [any Layer] = []
+        // Typical stacks are 3–5 layers; one up-front allocation instead of
+        // growing 1 → 2 → 4 → 8.
+        layers.reserveCapacity(Swift.min(layerLimit, 8))
         var iterator = LayerIterator(data: data, first: first, registry: registry, limit: layerLimit)
         while let layer = iterator.next() {
             layers.append(layer)

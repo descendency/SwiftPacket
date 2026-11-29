@@ -20,8 +20,10 @@ public struct ARP: Layer {
     public let targetHardwareAddress: Data
     public let targetProtocolAddress: Data
 
-    fileprivate let contents: Data
-    public var layerContents: Data { contents }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(8 + 2 * hardwareSize + 2 * protocolSize) }
     public var layerPayload: Data { Data() }
 
     /// Creates an ARP message for packet crafting / serialization.
@@ -43,7 +45,7 @@ public struct ARP: Layer {
         self.senderProtocolAddress = Data(senderIPv4.octets)
         self.targetHardwareAddress = Data(targetMAC.bytes)
         self.targetProtocolAddress = Data(targetIPv4.octets)
-        self.contents = Data()
+        self.decodedBytes = Data()
     }
 
     /// Creates a generic ARP message with arbitrary address byte buffers.
@@ -65,13 +67,13 @@ public struct ARP: Layer {
         self.senderProtocolAddress = senderProtocolAddress
         self.targetHardwareAddress = targetHardwareAddress
         self.targetProtocolAddress = targetProtocolAddress
-        self.contents = Data()
+        self.decodedBytes = Data()
     }
 
     fileprivate init(
         hardwareType: UInt16, protocolType: UInt16, hardwareSize: Int, protocolSize: Int,
         operation: UInt16, senderHardwareAddress: Data, senderProtocolAddress: Data,
-        targetHardwareAddress: Data, targetProtocolAddress: Data, contents: Data
+        targetHardwareAddress: Data, targetProtocolAddress: Data, decodedBytes: Data
     ) {
         self.hardwareType = hardwareType
         self.protocolType = protocolType
@@ -82,7 +84,7 @@ public struct ARP: Layer {
         self.senderProtocolAddress = senderProtocolAddress
         self.targetHardwareAddress = targetHardwareAddress
         self.targetProtocolAddress = targetProtocolAddress
-        self.contents = contents
+        self.decodedBytes = decodedBytes
     }
 
     /// The operation as an enum, when recognized.
@@ -112,30 +114,31 @@ public struct ARPDecoder: LayerDecoder {
 extension ARP {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
     static func decodeValue(_ data: Data) throws -> (ARP, NextDecode) {
-        var reader = ByteReader(data)
-        let hardwareType = try reader.readUInt16()
-        let protocolType = try reader.readUInt16()
-        let hardwareSize = Int(try reader.readUInt8())
-        let protocolSize = Int(try reader.readUInt8())
-        let operation = try reader.readUInt16()
-        let senderHardware = try reader.readBytes(hardwareSize)
-        let senderProtocol = try reader.readBytes(protocolSize)
-        let targetHardware = try reader.readBytes(hardwareSize)
-        let targetProtocol = try reader.readBytes(protocolSize)
+        try data.withByteReader { (reader: inout RawByteReader) -> (ARP, NextDecode) in
+            let hardwareType = try reader.readUInt16()
+            let protocolType = try reader.readUInt16()
+            let hardwareSize = Int(try reader.readUInt8())
+            let protocolSize = Int(try reader.readUInt8())
+            let operation = try reader.readUInt16()
+            let senderHardware = try reader.readBytes(of: data, hardwareSize)
+            let senderProtocol = try reader.readBytes(of: data, protocolSize)
+            let targetHardware = try reader.readBytes(of: data, hardwareSize)
+            let targetProtocol = try reader.readBytes(of: data, protocolSize)
 
-        let consumed = 8 + 2 * hardwareSize + 2 * protocolSize
-        let layer = ARP(
-            hardwareType: hardwareType,
-            protocolType: protocolType,
-            hardwareSize: hardwareSize,
-            protocolSize: protocolSize,
-            operation: operation,
-            senderHardwareAddress: senderHardware,
-            senderProtocolAddress: senderProtocol,
-            targetHardwareAddress: targetHardware,
-            targetProtocolAddress: targetProtocol,
-            contents: data.prefix(consumed)
-        )
-        return (layer, .done)
+            let consumed = 8 + 2 * hardwareSize + 2 * protocolSize
+            let layer = ARP(
+                hardwareType: hardwareType,
+                protocolType: protocolType,
+                hardwareSize: hardwareSize,
+                protocolSize: protocolSize,
+                operation: operation,
+                senderHardwareAddress: senderHardware,
+                senderProtocolAddress: senderProtocol,
+                targetHardwareAddress: targetHardware,
+                targetProtocolAddress: targetProtocol,
+                decodedBytes: data
+            )
+            return (layer, .done)
+        }
     }
 }

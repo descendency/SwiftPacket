@@ -139,3 +139,144 @@ public struct ByteReader: Sendable {
         return data[cursor]
     }
 }
+
+// MARK: - Pointer-backed reader for hot decoders
+
+/// The hot-path counterpart to ``ByteReader``: the same method names, cursor
+/// semantics, and ``DecodingError`` behavior, but integer reads load bytes
+/// straight from a raw buffer pointer instead of going through `Data`'s
+/// subscript. Each `Data` subscript re-dispatches on `Data`'s internal
+/// representation and bounds-checks, which dominates decode time for small
+/// headers.
+///
+/// Only valid inside ``Foundation/Data/withByteReader(_:)``, which keeps the
+/// buffer alive. ``readBytes(of:_:)`` and ``readRemaining(of:)`` return
+/// `Data` slices of the original bytes (sharing storage), so decoded layers
+/// never hold the pointer.
+struct RawByteReader {
+    private let bytes: UnsafeRawBufferPointer
+    private var cursor: Int = 0
+
+    fileprivate init(bytes: UnsafeRawBufferPointer) {
+        self.bytes = bytes
+    }
+
+    /// Bytes consumed so far.
+    var bytesRead: Int { cursor }
+
+    /// Bytes not yet consumed.
+    var remaining: Int { bytes.count - cursor }
+
+    @inline(__always)
+    private func require(_ n: Int) throws {
+        // One predictable branch on the hot path; error construction lives
+        // out of line so the readers stay small enough to inline.
+        if _slowPath(n < 0 || remaining < n) { try Self.fail(needed: n, available: remaining) }
+    }
+
+    @inline(never)
+    private static func fail(needed n: Int, available: Int) throws -> Never {
+        guard n >= 0 else { throw DecodingError.invalidLength(n) }
+        throw DecodingError.insufficientBytes(needed: n, available: available)
+    }
+
+    /// Byte at `cursor + offset`; callers have already called `require`.
+    @inline(__always)
+    private func byte(_ offset: Int) -> UInt8 {
+        bytes.load(fromByteOffset: cursor + offset, as: UInt8.self)
+    }
+
+    @inline(__always)
+    mutating func readUInt8() throws -> UInt8 {
+        try require(1)
+        defer { cursor += 1 }
+        return byte(0)
+    }
+
+    @inline(__always)
+    mutating func readUInt16() throws -> UInt16 {
+        try require(2)
+        defer { cursor += 2 }
+        return UInt16(byte(0)) << 8 | UInt16(byte(1))
+    }
+
+    @inline(__always)
+    mutating func readUInt32() throws -> UInt32 {
+        try require(4)
+        defer { cursor += 4 }
+        return UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: cursor, as: UInt32.self))
+    }
+
+    @inline(__always)
+    mutating func readUInt64() throws -> UInt64 {
+        try require(8)
+        defer { cursor += 8 }
+        return UInt64(bigEndian: bytes.loadUnaligned(fromByteOffset: cursor, as: UInt64.self))
+    }
+
+    @inline(__always)
+    mutating func readMACAddress() throws -> MACAddress {
+        try require(6)
+        defer { cursor += 6 }
+        return MACAddress(byte(0), byte(1), byte(2), byte(3), byte(4), byte(5))
+    }
+
+    @inline(__always)
+    mutating func readIPv4Address() throws -> IPv4Address {
+        IPv4Address(rawValue: try readUInt32())
+    }
+
+    @inline(__always)
+    mutating func readIPv6Address() throws -> IPv6Address {
+        let high = try readUInt64()
+        let low = try readUInt64()
+        return IPv6Address(high: high, low: low)
+    }
+
+    /// Returns the next `n` bytes as a slice of `data` (the buffer this
+    /// reader was opened over), sharing its storage. Taking `data` here
+    /// rather than storing it avoids a retain/release per header.
+    @inline(__always)
+    mutating func readBytes(of data: Data, _ n: Int) throws -> Data {
+        try require(n)
+        let start = data.startIndex + cursor
+        cursor += n
+        return data[start..<(start + n)]
+    }
+
+    /// Returns all remaining bytes of `data` (the buffer this reader was
+    /// opened over) and advances the cursor to the end.
+    @inline(__always)
+    mutating func readRemaining(of data: Data) -> Data {
+        let start = data.startIndex + cursor
+        cursor = bytes.count
+        return data[start..<data.endIndex]
+    }
+
+    @inline(__always)
+    mutating func skip(_ n: Int) throws {
+        try require(n)
+        cursor += n
+    }
+}
+
+extension Data {
+    /// The first `count` bytes (clamped to what is available) as a slice
+    /// sharing this storage. A direct range subscript, avoiding the generic
+    /// `Collection.prefix(_:)` index walk.
+    @inline(__always)
+    func headSlice(_ count: Int) -> Data {
+        self[startIndex..<(startIndex + Swift.min(Swift.max(count, 0), self.count))]
+    }
+
+    /// Runs `body` with a ``RawByteReader`` positioned at the start of these
+    /// bytes. One `withUnsafeBytes` per header replaces a representation
+    /// dispatch per byte.
+    @inline(__always)
+    func withByteReader<R>(_ body: (inout RawByteReader) throws -> R) rethrows -> R {
+        try withUnsafeBytes { raw in
+            var reader = RawByteReader(bytes: raw)
+            return try body(&reader)
+        }
+    }
+}

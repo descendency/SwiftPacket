@@ -9,8 +9,10 @@ public struct Ethernet: Layer {
     public let etherType: EtherType
     public let payload: Data
 
-    fileprivate let header: Data
-    public var layerContents: Data { header }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(14) }
     public var layerPayload: Data { payload }
 
     /// Creates an Ethernet II header for packet crafting / serialization.
@@ -24,18 +26,18 @@ public struct Ethernet: Layer {
         self.source = source
         self.etherType = etherType
         self.payload = payload
-        self.header = Data()
+        self.decodedBytes = Data()
     }
 
     fileprivate init(
         destination: MACAddress, source: MACAddress, etherType: EtherType,
-        payload: Data, header: Data
+        payload: Data, decodedBytes: Data
     ) {
         self.destination = destination
         self.source = source
         self.etherType = etherType
         self.payload = payload
-        self.header = header
+        self.decodedBytes = decodedBytes
     }
 }
 
@@ -61,25 +63,26 @@ extension Ethernet {
     /// next, without boxing — the ``StackDecoder`` fast path. ``EthernetDecoder``
     /// wraps this for the general (boxed) decode chain.
     static func decodeValue(_ data: Data) throws -> (Ethernet, NextDecode) {
-        var reader = ByteReader(data)
-        let destination = try reader.readMACAddress()
-        let source = try reader.readMACAddress()
-        let etherType = EtherType(rawValue: try reader.readUInt16())
-        let payload = reader.readRemaining()
+        try data.withByteReader { (reader: inout RawByteReader) -> (Ethernet, NextDecode) in
+            let destination = try reader.readMACAddress()
+            let source = try reader.readMACAddress()
+            let etherType = EtherType(rawValue: try reader.readUInt16())
+            let payload = reader.readRemaining(of: data)
 
-        let layer = Ethernet(
-            destination: destination,
-            source: source,
-            etherType: etherType,
-            payload: payload,
-            header: data.prefix(14)
-        )
+            let layer = Ethernet(
+                destination: destination,
+                source: source,
+                etherType: etherType,
+                payload: payload,
+                decodedBytes: data
+            )
 
-        if payload.isEmpty {
-            return (layer, .done)
+            if payload.isEmpty {
+                return (layer, .done)
+            }
+            let next: LayerType =
+                etherType.rawValue < 1536 ? .llc : EthernetDecoder.nextLayerType(for: etherType)
+            return (layer, .next(next, payload))
         }
-        let next: LayerType =
-            etherType.rawValue < 1536 ? .llc : EthernetDecoder.nextLayerType(for: etherType)
-        return (layer, .next(next, payload))
     }
 }

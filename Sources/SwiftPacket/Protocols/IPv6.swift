@@ -14,8 +14,10 @@ public struct IPv6: Layer {
     public let destinationAddress: IPv6Address
     public let payload: Data
 
-    fileprivate let header: Data
-    public var layerContents: Data { header }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(40) }
     public var layerPayload: Data { payload }
 
     /// Creates an IPv6 header for packet crafting / serialization.
@@ -39,13 +41,13 @@ public struct IPv6: Layer {
         self.sourceAddress = sourceAddress
         self.destinationAddress = destinationAddress
         self.payload = payload
-        self.header = Data()
+        self.decodedBytes = Data()
     }
 
     fileprivate init(
         version: UInt8, trafficClass: UInt8, flowLabel: UInt32, payloadLength: Int,
         nextHeader: IPProtocol, hopLimit: UInt8, sourceAddress: IPv6Address,
-        destinationAddress: IPv6Address, payload: Data, header: Data
+        destinationAddress: IPv6Address, payload: Data, decodedBytes: Data
     ) {
         self.version = version
         self.trafficClass = trafficClass
@@ -56,7 +58,7 @@ public struct IPv6: Layer {
         self.sourceAddress = sourceAddress
         self.destinationAddress = destinationAddress
         self.payload = payload
-        self.header = header
+        self.decodedBytes = decodedBytes
     }
 }
 
@@ -74,47 +76,48 @@ public struct IPv6Decoder: LayerDecoder {
 extension IPv6 {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
     static func decodeValue(_ data: Data) throws -> (IPv6, NextDecode) {
-        var reader = ByteReader(data)
+        try data.withByteReader { (reader: inout RawByteReader) -> (IPv6, NextDecode) in
 
-        let word = try reader.readUInt32()
-        let version = UInt8(word >> 28)
-        guard version == 6 else {
-            throw DecodingError.invalidValue(field: "IP version", value: UInt64(version))
+            let word = try reader.readUInt32()
+            let version = UInt8(word >> 28)
+            guard version == 6 else {
+                throw DecodingError.invalidValue(field: "IP version", value: UInt64(version))
+            }
+            let trafficClass = UInt8((word >> 20) & 0xFF)
+            let flowLabel = word & 0x000F_FFFF
+
+            let payloadLength = Int(try reader.readUInt16())
+            let nextHeader = IPProtocol(rawValue: try reader.readUInt8())
+            let hopLimit = try reader.readUInt8()
+            let source = try reader.readIPv6Address()
+            let destination = try reader.readIPv6Address()
+
+            let base = data.startIndex
+            let available = data.count
+            let declaredEnd = 40 + payloadLength
+            // Clamp to declared payload length so trailing link padding is stripped.
+            // Only a jumbogram (payloadLength == 0 with Hop-by-Hop) runs to `available`.
+            let isPossibleJumbogram = (payloadLength == 0 && nextHeader == .hopByHop)
+            let end = (!isPossibleJumbogram && declaredEnd <= available) ? declaredEnd : available
+            let payload = data[(base + 40)..<(base + end)]
+
+            let layer = IPv6(
+                version: version,
+                trafficClass: trafficClass,
+                flowLabel: flowLabel,
+                payloadLength: payloadLength,
+                nextHeader: nextHeader,
+                hopLimit: hopLimit,
+                sourceAddress: source,
+                destinationAddress: destination,
+                payload: payload,
+                decodedBytes: data
+            )
+
+            if payload.isEmpty || nextHeader == .noNextHeader {
+                return (layer, .done)
+            }
+            return (layer, .next(ipNextLayerType(for: nextHeader), payload))
         }
-        let trafficClass = UInt8((word >> 20) & 0xFF)
-        let flowLabel = word & 0x000F_FFFF
-
-        let payloadLength = Int(try reader.readUInt16())
-        let nextHeader = IPProtocol(rawValue: try reader.readUInt8())
-        let hopLimit = try reader.readUInt8()
-        let source = try reader.readIPv6Address()
-        let destination = try reader.readIPv6Address()
-
-        let base = data.startIndex
-        let available = data.count
-        let declaredEnd = 40 + payloadLength
-        // Clamp to declared payload length so trailing link padding is stripped.
-        // Only a jumbogram (payloadLength == 0 with Hop-by-Hop) runs to `available`.
-        let isPossibleJumbogram = (payloadLength == 0 && nextHeader == .hopByHop)
-        let end = (!isPossibleJumbogram && declaredEnd <= available) ? declaredEnd : available
-        let payload = data[(base + 40)..<(base + end)]
-
-        let layer = IPv6(
-            version: version,
-            trafficClass: trafficClass,
-            flowLabel: flowLabel,
-            payloadLength: payloadLength,
-            nextHeader: nextHeader,
-            hopLimit: hopLimit,
-            sourceAddress: source,
-            destinationAddress: destination,
-            payload: payload,
-            header: data.prefix(40)
-        )
-
-        if payload.isEmpty || nextHeader == .noNextHeader {
-            return (layer, .done)
-        }
-        return (layer, .next(ipNextLayerType(for: nextHeader), payload))
     }
 }

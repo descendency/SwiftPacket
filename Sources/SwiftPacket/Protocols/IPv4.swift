@@ -24,8 +24,10 @@ public struct IPv4: Layer {
     public let options: Data
     public let payload: Data
 
-    fileprivate let header: Data
-    public var layerContents: Data { header }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(headerLength) }
     public var layerPayload: Data { payload }
 
     /// Creates an IPv4 header for packet crafting / serialization.
@@ -63,14 +65,14 @@ public struct IPv4: Layer {
         self.destinationAddress = destinationAddress
         self.options = options
         self.payload = payload
-        self.header = Data()
+        self.decodedBytes = Data()
     }
 
     fileprivate init(
         version: UInt8, headerLength: Int, dscp: UInt8, ecn: UInt8, totalLength: Int,
         identification: UInt16, dontFragment: Bool, moreFragments: Bool, fragmentOffset: UInt16,
         ttl: UInt8, proto: IPProtocol, headerChecksum: UInt16, sourceAddress: IPv4Address,
-        destinationAddress: IPv4Address, options: Data, payload: Data, header: Data
+        destinationAddress: IPv4Address, options: Data, payload: Data, decodedBytes: Data
     ) {
         self.version = version
         self.headerLength = headerLength
@@ -88,7 +90,7 @@ public struct IPv4: Layer {
         self.destinationAddress = destinationAddress
         self.options = options
         self.payload = payload
-        self.header = header
+        self.decodedBytes = decodedBytes
     }
 }
 
@@ -107,67 +109,68 @@ public struct IPv4Decoder: LayerDecoder {
 extension IPv4 {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
     static func decodeValue(_ data: Data) throws -> (IPv4, NextDecode) {
-        var reader = ByteReader(data)
+        try data.withByteReader { (reader: inout RawByteReader) -> (IPv4, NextDecode) in
 
-        let versionIHL = try reader.readUInt8()
-        let version = versionIHL >> 4
-        let ihl = Int(versionIHL & 0x0F)
-        guard version == 4 else {
-            throw DecodingError.invalidValue(field: "IP version", value: UInt64(version))
+            let versionIHL = try reader.readUInt8()
+            let version = versionIHL >> 4
+            let ihl = Int(versionIHL & 0x0F)
+            guard version == 4 else {
+                throw DecodingError.invalidValue(field: "IP version", value: UInt64(version))
+            }
+            guard ihl >= 5 else {
+                throw DecodingError.malformed("IPv4 IHL < 5")
+            }
+            let headerLength = ihl * 4
+
+            let tos = try reader.readUInt8()
+            let totalLength = Int(try reader.readUInt16())
+            let identification = try reader.readUInt16()
+            let flagsAndFragment = try reader.readUInt16()
+            let ttl = try reader.readUInt8()
+            let proto = IPProtocol(rawValue: try reader.readUInt8())
+            let checksum = try reader.readUInt16()
+            let source = try reader.readIPv4Address()
+            let destination = try reader.readIPv4Address()
+
+            let optionsLength = headerLength - 20
+            guard optionsLength >= 0 else {
+                throw DecodingError.malformed("IPv4 header length underflow")
+            }
+            let options = optionsLength > 0 ? try reader.readBytes(of: data, optionsLength) : Data()
+
+            let base = data.startIndex
+            let available = data.count
+            let end = (totalLength >= headerLength && totalLength <= available) ? totalLength : available
+            let payload = data[(base + headerLength)..<(base + end)]
+            let fragmentOffset = flagsAndFragment & 0x1FFF
+
+            let layer = IPv4(
+                version: version,
+                headerLength: headerLength,
+                dscp: tos >> 2,
+                ecn: tos & 0x03,
+                totalLength: totalLength,
+                identification: identification,
+                dontFragment: (flagsAndFragment & 0x4000) != 0,
+                moreFragments: (flagsAndFragment & 0x2000) != 0,
+                fragmentOffset: fragmentOffset,
+                ttl: ttl,
+                proto: proto,
+                headerChecksum: checksum,
+                sourceAddress: source,
+                destinationAddress: destination,
+                options: options,
+                payload: payload,
+                decodedBytes: data
+            )
+
+            if payload.isEmpty {
+                return (layer, .done)
+            }
+            // Non-initial fragments carry no clean transport header.
+            let next = fragmentOffset > 0 ? LayerType.payload : IPv4Decoder.nextLayerType(for: proto)
+            return (layer, .next(next, payload))
         }
-        guard ihl >= 5 else {
-            throw DecodingError.malformed("IPv4 IHL < 5")
-        }
-        let headerLength = ihl * 4
-
-        let tos = try reader.readUInt8()
-        let totalLength = Int(try reader.readUInt16())
-        let identification = try reader.readUInt16()
-        let flagsAndFragment = try reader.readUInt16()
-        let ttl = try reader.readUInt8()
-        let proto = IPProtocol(rawValue: try reader.readUInt8())
-        let checksum = try reader.readUInt16()
-        let source = try reader.readIPv4Address()
-        let destination = try reader.readIPv4Address()
-
-        let optionsLength = headerLength - 20
-        guard optionsLength >= 0 else {
-            throw DecodingError.malformed("IPv4 header length underflow")
-        }
-        let options = optionsLength > 0 ? try reader.readBytes(optionsLength) : Data()
-
-        let base = data.startIndex
-        let available = data.count
-        let end = (totalLength >= headerLength && totalLength <= available) ? totalLength : available
-        let payload = data[(base + headerLength)..<(base + end)]
-        let fragmentOffset = flagsAndFragment & 0x1FFF
-
-        let layer = IPv4(
-            version: version,
-            headerLength: headerLength,
-            dscp: tos >> 2,
-            ecn: tos & 0x03,
-            totalLength: totalLength,
-            identification: identification,
-            dontFragment: (flagsAndFragment & 0x4000) != 0,
-            moreFragments: (flagsAndFragment & 0x2000) != 0,
-            fragmentOffset: fragmentOffset,
-            ttl: ttl,
-            proto: proto,
-            headerChecksum: checksum,
-            sourceAddress: source,
-            destinationAddress: destination,
-            options: options,
-            payload: payload,
-            header: data.prefix(headerLength)
-        )
-
-        if payload.isEmpty {
-            return (layer, .done)
-        }
-        // Non-initial fragments carry no clean transport header.
-        let next = fragmentOffset > 0 ? LayerType.payload : IPv4Decoder.nextLayerType(for: proto)
-        return (layer, .next(next, payload))
     }
 }
 
