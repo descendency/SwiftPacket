@@ -176,7 +176,7 @@ func timeCapture(_ label: String, _ body: () async throws -> Int) async rethrows
     let start = DispatchTime.now().uptimeNanoseconds
     let count = try await body()
     let perPacket = Double(DispatchTime.now().uptimeNanoseconds - start) / Double(count)
-    let padded = label.padding(toLength: 22, withPad: " ", startingAt: 0)
+    let padded = label.padding(toLength: 30, withPad: " ", startingAt: 0)
     print("\(padded) \(String(format: "%8.1f", perPacket)) ns/packet   (\(count) packets)")
 }
 
@@ -196,6 +196,17 @@ try await timeCapture("CaptureFileReader") {
     var count = 0
     var bytes = 0
     for try await packet in try CaptureFileReader(contentsOf: URL(fileURLWithPath: capturePath)).packets() {
+        count += 1
+        bytes &+= packet.data.count
+    }
+    return count &+ (bytes == .min ? 1 : 0)
+}
+try await timeCapture("CaptureFileReader (no copy)") {
+    var count = 0
+    var bytes = 0
+    let reader = try CaptureFileReader(
+        contentsOf: URL(fileURLWithPath: capturePath), copiesPacketData: false)
+    for try await packet in reader.packets() {
         count += 1
         bytes &+= packet.data.count
     }
