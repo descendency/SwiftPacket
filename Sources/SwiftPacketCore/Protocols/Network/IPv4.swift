@@ -224,6 +224,10 @@ extension IPv4: SerializableLayer {
         var flagsAndFragment = fragmentOffset & 0x1FFF
         if dontFragment { flagsAndFragment |= 0x4000 }
         if moreFragments { flagsAndFragment |= 0x2000 }
+        // The reserved flag bit has no field; a decoded header keeps it.
+        if decodedBytes.count >= 7 {
+            flagsAndFragment |= UInt16(decodedBytes[decodedBytes.startIndex + 6] & 0x80) << 8
+        }
         writer.writeUInt16(flagsAndFragment)
 
         writer.writeUInt8(ttl)

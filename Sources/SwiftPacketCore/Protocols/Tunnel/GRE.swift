@@ -174,6 +174,13 @@ extension GRE: SerializableLayer {
             if keyPresent { writer.writeUInt32(key ?? 0) }
             if sequencePresent { writer.writeUInt32(sequenceNumber ?? 0) }
         }
-        buffer.prepend(writer.data)
+        var header = writer.data
+        // RFC 2784: the checksum covers the GRE header and payload.
+        if version == 0, checksumPresent, options.computeChecksums {
+            let value = internetChecksum(header: header, payload: buffer)
+            header[header.startIndex + 4] = UInt8(value >> 8)
+            header[header.startIndex + 5] = UInt8(value & 0xFF)
+        }
+        buffer.prepend(header)
     }
 }

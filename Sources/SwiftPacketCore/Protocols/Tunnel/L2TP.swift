@@ -119,16 +119,25 @@ public struct L2TPDecoder: LayerDecoder {
 
 extension L2TP: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        if !layerContents.isEmpty && !options.fixLengths {
-            buffer.prepend(layerContents)
+        if !layerContents.isEmpty {
+            // A decoded header replays its bytes (offset padding included),
+            // patching only the length when asked to fix lengths up.
+            var out = Data(layerContents)
+            if options.fixLengths, hasLength, out.count >= 4 {
+                let value = UInt16(truncatingIfNeeded: out.count + buffer.count)
+                out[2] = UInt8(value >> 8)
+                out[3] = UInt8(value & 0xFF)
+            }
+            buffer.prepend(out)
             return
         }
         var flags: UInt16 = UInt16(version & 0x0F)
         if isControl { flags |= 0x8000 }
         if hasLength { flags |= 0x4000 }
         if hasSequence { flags |= 0x0800 }
+        if hasOffset { flags |= 0x0200 }
         if isPriority { flags |= 0x0100 }
-        let headerLen = 6 + (hasLength ? 2 : 0) + (hasSequence ? 4 : 0)
+        let headerLen = 6 + (hasLength ? 2 : 0) + (hasSequence ? 4 : 0) + (hasOffset ? 2 : 0)
         let totalLen = options.fixLengths ? headerLen + buffer.count : Int(length ?? 0)
 
         var writer = ByteWriter(capacity: headerLen)
@@ -140,6 +149,7 @@ extension L2TP: SerializableLayer {
             writer.writeUInt16(ns ?? 0)
             writer.writeUInt16(nr ?? 0)
         }
+        if hasOffset { writer.writeUInt16(0) }  // offset size: no padding
         buffer.prepend(writer.data)
     }
 }

@@ -58,6 +58,10 @@ for try await captured in reader.packets() {
 ### Essentials
 
 - <doc:GettingStarted>
+- <doc:ChoosingADecodePath>
+- <doc:BytesAndLifetimes>
+- <doc:CaptureSources>
+- <doc:Reassembly>
 - <doc:ExtendingDecoding>
 
 ### Captured packets and capture files

@@ -128,8 +128,18 @@ public struct IGMPDecoder: LayerDecoder {
 
 extension IGMP: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        if !layerContents.isEmpty && !options.computeChecksums {
-            buffer.prepend(layerContents)
+        if !layerContents.isEmpty {
+            // A decoded message replays its bytes (v3 query fields and auxiliary data included); with
+            // checksums on, only the checksum is recomputed over them.
+            var out = Data(layerContents)
+            if options.computeChecksums, out.count >= 4 {
+                out[2] = 0
+                out[3] = 0
+                let value = internetChecksum(out)
+                out[2] = UInt8(value >> 8)
+                out[3] = UInt8(value & 0xFF)
+            }
+            buffer.prepend(out)
             return
         }
         var writer = ByteWriter(capacity: 16)

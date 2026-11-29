@@ -134,6 +134,6 @@ extension LayerType {
     public static let decodeFailure = LayerType(builtIn: 1, name: "DecodeFailure", category: .failure)
 
     // Protocol layer types (Ethernet, IPv4, TCP, …) are in
-    // Protocols/ProtocolTypes.swift (and LayerType.tls in TLS.swift), ids 2
+    // Protocols/ProtocolTypes.swift (and LayerType.tls in Protocols/Security/TLS.swift), ids 2
     // through `highestBuiltInID`. Add new built-ins to `allBuiltIn` too.
 }

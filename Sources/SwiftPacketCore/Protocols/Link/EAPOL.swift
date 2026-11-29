@@ -57,8 +57,16 @@ public struct EAPOLDecoder: LayerDecoder {
 
 extension EAPOL: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        if !layerContents.isEmpty && !options.fixLengths {
-            buffer.prepend(layerContents)
+        if !layerContents.isEmpty {
+            // A decoded header replays its bytes (the header has no other fix-ups),
+            // patching only the length when asked to fix lengths up.
+            var out = Data(layerContents)
+            if options.fixLengths, out.count >= 4 {
+                let value = UInt16(truncatingIfNeeded: buffer.count)
+                out[2] = UInt8(value >> 8)
+                out[3] = UInt8(value & 0xFF)
+            }
+            buffer.prepend(out)
             return
         }
         let bodyLen = options.fixLengths ? buffer.count : length

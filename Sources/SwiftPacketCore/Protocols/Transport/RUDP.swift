@@ -93,21 +93,25 @@ extension RUDP: SerializableLayer {
         if nul { flags |= 0x08 }
         if chk { flags |= 0x04 }
         if tcs { flags |= 0x02 }
-        var writer = ByteWriter(capacity: 6)
+        // Header bytes past the fixed six have no fields; a decoded header
+        // keeps them (and its declared length).
+        let extra = self.header.count > 6 ? self.header.dropFirst(6) : Data()
+        var writer = ByteWriter(capacity: 6 + extra.count)
         writer.writeUInt8(flags)
-        writer.writeUInt8(6)
+        writer.writeUInt8(UInt8(truncatingIfNeeded: 6 + extra.count))
         writer.writeUInt8(sequenceNumber)
         writer.writeUInt8(ackNumber)
         writer.writeUInt16(0)
-        var header = writer.data
+        writer.writeBytes(extra)
+        var out = writer.data
         let cksum: UInt16
         if options.computeChecksums {
-            cksum = internetChecksum(header: header, payload: buffer)
+            cksum = internetChecksum(header: out, payload: buffer)
         } else {
             cksum = checksum
         }
-        header[header.startIndex + 4] = UInt8(cksum >> 8)
-        header[header.startIndex + 5] = UInt8(cksum & 0xFF)
-        buffer.prepend(header)
+        out[out.startIndex + 4] = UInt8(cksum >> 8)
+        out[out.startIndex + 5] = UInt8(cksum & 0xFF)
+        buffer.prepend(out)
     }
 }

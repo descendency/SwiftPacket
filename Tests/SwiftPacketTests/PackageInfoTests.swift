@@ -2,7 +2,7 @@ import Testing
 @testable import SwiftPacket
 
 @Suite("Package version and libpcap linkage")
-struct BootstrapTests {
+struct PackageInfoTests {
 
     @Test("package version constant is exposed")
     func packageVersionExposed() {

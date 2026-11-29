@@ -99,7 +99,10 @@ extension MPLS: SerializableLayer {
         }
         var writer = ByteWriter(capacity: labels.count * 4)
         for (idx, entry) in labels.enumerated() {
-            let bos = entry.bottomOfStack || (idx == labels.count - 1)
+            // Bottom-of-stack is positional: set on the last entry only, so a
+            // stack built with the initializer's default (`true`) on every
+            // label still decodes as a stack.
+            let bos = idx == labels.count - 1
             let word =
                 ((entry.label & 0x000F_FFFF) << 12)
                 | (UInt32(entry.trafficClass & 0x07) << 9)

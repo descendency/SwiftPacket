@@ -95,6 +95,24 @@ extension Ethernet: SerializableLayer {
         writer.writeMACAddress(destination)
         writer.writeMACAddress(source)
         writer.writeUInt16(etherType.rawValue)
+        appendTrailer(to: &buffer)
         buffer.prepend(writer.data)
+    }
+
+    /// Re-attaches a decoded frame's trailing bytes (minimum-length padding,
+    /// an FCS) that no inner layer accounts for: when the inner layers
+    /// serialized to a strict prefix of the decoded payload, the rest of that
+    /// payload is appended, so decode → serialize reproduces the frame.
+    private func appendTrailer(to buffer: inout SerializeBuffer) {
+        let innerCount = buffer.count
+        guard !decodedBytes.isEmpty, innerCount < payload.count else { return }
+        let matches = buffer.withUnsafeBytes { inner in
+            payload.withUnsafeBytes { decoded in
+                innerCount == 0 || memcmp(inner.baseAddress!, decoded.baseAddress!, innerCount) == 0
+            }
+        }
+        if matches {
+            buffer.append(payload.suffix(from: payload.startIndex + innerCount))
+        }
     }
 }

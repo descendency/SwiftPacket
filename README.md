@@ -541,11 +541,17 @@ for try await captured in reader.packets() {
 
 ```sh
 swift build
-swift test
+swift test                                   # every test target
+swift test --filter SwiftPacketCoreTests     # one target (or a suite, e.g. VRRPTests)
+swift run -c release packet-bench            # decode / read / reassembly benchmarks
+Scripts/check-core-c-free.sh                 # on Linux without libpcap-dev: Core builds C-free
 ```
 
-CI builds and tests every push on both macOS and Linux
-(`.github/workflows/ci.yml`).
+CI (`.github/workflows/ci.yml`) builds and tests every push on macOS
+(Xcode 16.2, Swift 6.0) and on Linux with Swift 6.1 and 6.2 (the 6.2 leg is
+the one that compiles the `#if compiler(>=6.2)` paths), runs the tests under
+AddressSanitizer, builds in release, smoke-runs `packet-bench`, and builds
+`SwiftPacketCore` in a container that has no libpcap installed.
 
 Reading `.pcap` files needs no special permissions on either platform. Live
 capture does:
@@ -555,9 +561,44 @@ capture does:
 - **Linux** — root, or grant the binary raw-socket capabilities:
   `sudo setcap cap_net_raw,cap_net_admin+eip <binary>`.
 
-A design note for a native Linux `AF_PACKET` capture backend (kernel fanout,
-TPACKET_V3 rings) lives in [Docs/AFPacket.md](Docs/AFPacket.md); today live
-capture uses libpcap on both platforms.
+Live capture uses libpcap on both platforms (`LiveCapture`), or the native
+`AF_PACKET` backend on Linux (`AFPacketCapture`); its design notes are in
+[Docs/AFPacket.md](Docs/AFPacket.md).
+
+## Project layout
+
+```
+Sources/
+  SwiftPacketCore/        pure Swift, no C: decoding, protocols, serialization, capture files
+    Decode/               Packet, Layer, LayerType, DecoderRegistry and routing, StackDecoder, ByteReader
+    Protocols/            one file per protocol, by domain (see Protocols/README.md):
+                          Link/ Network/ Transport/ Tunnel/ Wireless/ Routing/ Application/ Security/
+    Serialize/            SerializeBuffer, ByteWriter, checksums and checksum validation
+    Capture/              CapturedPacket, CaptureInfo, LinkType, PacketSource, pcap/pcapng reader & writer
+    Utilities/            hexDump, ByteDiff
+    SwiftPacketCore.docc/ the DocC catalog
+  SwiftPacketCapture/     libpcap and AF_PACKET capture, PcapFileReader/Writer, BPF, PcapError
+  SwiftPacketReassembly/  IPDefragmenter, TCP reassembly, TLS/HTTP/SSH stream assemblers
+  SwiftPacket/            the umbrella module (re-exports the three above)
+  SwiftPacketOUI/         MAC vendor lookup
+  Cpcap/, CLinuxPacket/   C shims for libpcap and AF_PACKET
+  list-interfaces/, dump-pcap/, live-dump/, packet-bench/   example tools and the benchmark
+Tests/
+  SwiftPacketCoreTests/   mirrors the core: Decode/, Protocols/<Domain>/<Protocol>Tests.swift,
+                          Serialize/ (including RoundTripTests, which covers every SerializableLayer),
+                          Capture/, Utilities/, OUI/
+  SwiftPacketCaptureTests/, SwiftPacketReassemblyTests/   one file per source type or feature
+  SwiftPacketTests/       umbrella re-exports and cross-module integration tests
+  SwiftPacketTestSupport/ shared fixtures and builders (package access)
+Scripts/                  CI helper scripts
+Docs/                     design notes
+```
+
+A new protocol goes in `Sources/SwiftPacketCore/Protocols/<Domain>/Name.swift`
+with its decoder and, if it serializes, its `SerializableLayer` conformance;
+its tests go in `Tests/SwiftPacketCoreTests/Protocols/<Domain>/NameTests.swift`,
+and a new `SerializableLayer` needs a case in `RoundTripTests` (a test fails
+until it has one).
 
 ## Roadmap
 
@@ -577,7 +618,7 @@ capture uses libpcap on both platforms.
 - [x] **Phase 13** — Layer breadth: NDP/MLD (ICMPv6 accessors), CDP, EAP, OSPFv2, the Radiotap + 802.11 wireless stack, and serialization for VLAN/GRE/VXLAN/DHCP/NTP.
 - [x] **Phase 14** — Native Linux AF_PACKET capture (`TPACKET_V3` ring + `PACKET_FANOUT`), OUI vendor lookup, `live-dump` example.
 
-Full GoPacket parity is reached; remaining protocols (SIP, RADIUS, GTP, sFlow, BFD, …) are added on demand. Gap analysis: [Docs/GoPacketParity.md](Docs/GoPacketParity.md).
+Full GoPacket parity is reached, plus on-demand protocols (WireGuard, RADIUS, SIP, GTPv1-U, BFD, Syslog, NetFlow, sFlow, BGP, Modbus, and the enterprise, mail, and database framers). Gap analysis: [Docs/GoPacketParity.md](Docs/GoPacketParity.md).
 
 ## Documentation
 
@@ -589,7 +630,11 @@ swift package generate-documentation --target SwiftPacketCore
 ```
 
 (The catalog lives in `SwiftPacketCore`, which owns nearly all the public
-symbols; `SwiftPacket` itself is only a re-exporting umbrella.)
+symbols; `SwiftPacket` itself is only a re-exporting umbrella.) Besides the
+symbol reference it has articles on getting started, choosing a decode path
+(with measured costs), bytes and lifetimes (slices, borrowed views,
+`PacketBufferOwnership`), capture sources and errors, reassembly and packet
+time, and extending decoding.
 
 or in Xcode via **Product → Build Documentation**.
 

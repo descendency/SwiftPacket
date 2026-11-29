@@ -1,7 +1,7 @@
 import Foundation
 import SwiftPacketCore
 
-/// Shared SSH KEXINIT fixture builder (moved from `ConsumerUpdateTests`;
+/// Shared SSH KEXINIT fixture builder (originally in the old `ConsumerUpdateTests`;
 /// name kept so call sites are unchanged).
 package enum SSHKEXInitTests {
     package static func sampleKEXInit() -> SSHKEXInit {

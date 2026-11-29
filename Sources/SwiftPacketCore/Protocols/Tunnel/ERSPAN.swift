@@ -127,7 +127,15 @@ extension ERSPAN: SerializableLayer {
         if version == 2 {
             writer.writeUInt32(timestamp ?? 0)
             writer.writeUInt16(0)  // SGT
-            writer.writeUInt16((direction == true) ? 0x0008 : 0)
+            // A non-zero index travels in the optional platform subheader
+            // (O bit), which is where the decoder reads it from.
+            var flags: UInt16 = (direction == true) ? 0x0008 : 0
+            if index != 0 { flags |= 0x0001 }
+            writer.writeUInt16(flags)
+            if index != 0 {
+                writer.writeUInt32(0)  // platform id + info1
+                writer.writeUInt32(index)  // info2
+            }
         } else {
             writer.writeUInt32(index & 0x000F_FFFF)
         }

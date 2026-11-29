@@ -259,8 +259,20 @@ public struct SCTPDecoder: LayerDecoder {
 
 extension SCTP: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        if !layerContents.isEmpty && !options.computeChecksums {
-            buffer.prepend(layerContents)
+        if !layerContents.isEmpty {
+            // A decoded packet replays its bytes; with checksums on, only
+            // the CRC-32C is recomputed over them.
+            var out = Data(layerContents)
+            if options.computeChecksums, out.count >= 12 {
+                for i in 8..<12 { out[i] = 0 }
+                let crc = crc32c(out)
+                // SCTP stores CRC-32C little-endian at bytes 8..<12.
+                out[8] = UInt8(crc & 0xFF)
+                out[9] = UInt8((crc >> 8) & 0xFF)
+                out[10] = UInt8((crc >> 16) & 0xFF)
+                out[11] = UInt8((crc >> 24) & 0xFF)
+            }
+            buffer.prepend(out)
             return
         }
         var writer = ByteWriter(capacity: 32)

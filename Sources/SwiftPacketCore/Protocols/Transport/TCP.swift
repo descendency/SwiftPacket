@@ -304,6 +304,10 @@ extension TCP: SerializableLayer {
         if rst { offsetAndFlags |= 0x0004 }
         if syn { offsetAndFlags |= 0x0002 }
         if fin { offsetAndFlags |= 0x0001 }
+        // The three reserved bits have no field; a decoded header keeps them.
+        if decodedBytes.count >= 13 {
+            offsetAndFlags |= UInt16(decodedBytes[decodedBytes.startIndex + 12] & 0x0E) << 8
+        }
         writer.writeUInt16(offsetAndFlags)
 
         writer.writeUInt16(window)

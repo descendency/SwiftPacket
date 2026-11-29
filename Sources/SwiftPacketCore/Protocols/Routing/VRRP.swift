@@ -103,8 +103,18 @@ public struct VRRPDecoder: LayerDecoder {
 
 extension VRRP: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        if !layerContents.isEmpty && !options.computeChecksums {
-            buffer.prepend(layerContents)
+        if !layerContents.isEmpty {
+            // A decoded message replays its bytes (v2 authentication included); with
+            // checksums on, only the checksum is recomputed over them.
+            var out = Data(layerContents)
+            if options.computeChecksums, out.count >= 8 {
+                out[6] = 0
+                out[7] = 0
+                let value = internetChecksum(out)
+                out[6] = UInt8(value >> 8)
+                out[7] = UInt8(value & 0xFF)
+            }
+            buffer.prepend(out)
             return
         }
         var writer = ByteWriter(capacity: 16 + addresses.count * 4)

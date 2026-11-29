@@ -118,8 +118,16 @@ public struct GTPv1Decoder: LayerDecoder {
 
 extension GTPv1: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        if !layerContents.isEmpty && !options.fixLengths {
-            buffer.prepend(layerContents)
+        if !layerContents.isEmpty {
+            // A decoded header replays its bytes (extension headers included),
+            // patching only the length when asked to fix lengths up.
+            var out = Data(layerContents)
+            if options.fixLengths, out.count >= 8 {
+                let value = UInt16(truncatingIfNeeded: out.count - 8 + buffer.count)
+                out[2] = UInt8(value >> 8)
+                out[3] = UInt8(value & 0xFF)
+            }
+            buffer.prepend(out)
             return
         }
         let hasSeq = sequenceNumber != nil

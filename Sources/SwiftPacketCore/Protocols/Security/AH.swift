@@ -83,6 +83,12 @@ public struct AHDecoder: LayerDecoder {
 
 extension AH: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
+        // A decoded header replays its bytes, reserved bits included (they
+        // have no fields), and has nothing to fix up.
+        if !layerContents.isEmpty {
+            buffer.prepend(layerContents)
+            return
+        }
         var paddedICV = icv
         let pad = (4 - paddedICV.count % 4) % 4
         if pad > 0 { paddedICV.append(Data(repeating: 0, count: pad)) }
