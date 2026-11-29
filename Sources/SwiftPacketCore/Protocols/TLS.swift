@@ -7,7 +7,7 @@ import Foundation
 #endif
 
 extension LayerType {
-    public static let tls = LayerType(id: 13, name: "TLS", category: .application)
+    public static let tls = LayerType(builtIn: 13, name: "TLS", category: .application)
 }
 
 /// One TLS record (RFC 8446 §5.1): the five-byte header plus its fragment.
@@ -448,12 +448,15 @@ public struct TLSDecoder: LayerDecoder {
 
     /// Parses TLS content from `data`, which must start at a record boundary.
     public static func parse(_ data: Data) throws -> TLS {
-        let result = try TLSDecoder().decode(data)
-        // The decoder always returns a TLS layer.
-        return result.layer as! TLS
+        try TLSDecoder().decodeValue(data)
     }
 
     public func decode(_ data: Data) throws -> DecodeResult {
+        DecodeResult(layer: try decodeValue(data), next: .done)
+    }
+
+    /// Decodes `data` as a concrete ``TLS`` value (no boxing, no cast).
+    func decodeValue(_ data: Data) throws -> TLS {
         var reader = ByteReader(data)
         var records: [TLSRecord] = []
         var handshakeData = Data()
@@ -546,7 +549,7 @@ public struct TLSDecoder: LayerDecoder {
             isTruncated: truncated,
             bytes: data.prefix(consumed)
         )
-        return DecodeResult(layer: layer, next: .done)
+        return layer
     }
 
     // MARK: - Handshake bodies

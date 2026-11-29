@@ -41,7 +41,7 @@ func time(_ label: String, iterations: Int = iterations, _ body: () -> Void) -> 
     let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start)
     let perPacket = elapsed / Double(iterations)
     let perSecond = 1_000_000_000.0 / perPacket
-    let padded = label.padding(toLength: 16, withPad: " ", startingAt: 0)
+    let padded = label.padding(toLength: 30, withPad: " ", startingAt: 0)
     print(
         "\(padded) \(String(format: "%8.1f", perPacket)) ns/packet   \(String(format: "%10.0f", perSecond)) packets/sec"
     )
@@ -79,6 +79,101 @@ let fast = time("StackDecoder") {
 }
 
 print(String(format: "\nStackDecoder speedup: %.2fx", general / fast))
+
+// MARK: - UDP routing
+
+// An Ethernet / IPv4 / UDP datagram to an unassigned port (40000 → 9999) with
+// a small opaque payload: exercises the UDP port table's miss path and the
+// payload sniffers.
+func udpFrame() -> Data {
+    let payload = Array("hello, custom protocol".utf8)
+    let total = 20 + 8 + payload.count
+    var bytes: [UInt8] = [0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x08, 0x00]
+    bytes += [0x45, 0x00, UInt8(total >> 8), UInt8(total & 0xFF), 0, 0, 0x40, 0x00, 0x40, 0x11, 0, 0]
+    bytes += [10, 0, 0, 1, 10, 0, 0, 2]
+    bytes += [0x9C, 0x40, 0x27, 0x0F, 0x00, UInt8(8 + payload.count), 0x00, 0x00]
+    return Data(bytes + payload)
+}
+let udp = udpFrame()
+
+print("")
+_ = time("Packet.decode UDP") {
+    for _ in 0..<iterations {
+        let packet = Packet.decode(udp, startingAt: .ethernet, using: registry)
+        sink &+= UInt64(packet.layers.count)
+    }
+}
+_ = time("StackDecoder UDP") {
+    for _ in 0..<iterations {
+        stackDecoder.decode(udp, startingAt: .ethernet, into: &stack)
+        sink &+= UInt64(stack.layerTypes.count)
+    }
+}
+
+// The same frames through `.standard` plus one custom UDP route: what a
+// customized registry costs. A UDP route leaves TCP routing on the static
+// fast path; UDP resolution walks the (24-entry) port table instead. "miss"
+// routes a port this frame doesn't use, so the frame still ends in Payload
+// and only the table walk differs; "hit" routes the frame's port 9999 to a
+// trivial third-party layer, which StackDecoder decodes through the boxed
+// registry path.
+struct BenchProto: Layer {
+    static let layerType = LayerType(identifier: "dev.swiftpacket.bench", name: "BenchProto", category: .application)
+    let bytes: Data
+    var layerContents: Data { bytes }
+    var layerPayload: Data { Data() }
+}
+struct BenchProtoDecoder: LayerDecoder {
+    func decode(_ data: Data) throws -> DecodeResult { DecodeResult(layer: BenchProto(bytes: data), next: .done) }
+}
+func registry(routingUDPPort port: UInt16) -> DecoderRegistry {
+    var registry = DecoderRegistry.standard
+    registry.register(BenchProto.layerType, decoder: BenchProtoDecoder())
+    registry.route(udpPort: port, to: BenchProto.layerType)
+    return registry
+}
+let missRegistry = registry(routingUDPPort: 7777)
+let hitRegistry = registry(routingUDPPort: 9999)
+let missStackDecoder = StackDecoder(registry: missRegistry)
+let hitStackDecoder = StackDecoder(registry: hitRegistry)
+
+print("")
+_ = time("Packet.decode +UDP route") {
+    for _ in 0..<iterations {
+        let packet = Packet.decode(frame, startingAt: .ethernet, using: missRegistry)
+        sink &+= UInt64(packet.layer(TCP.self)?.destinationPort ?? 0)
+    }
+}
+_ = time("StackDecoder +UDP route") {
+    for _ in 0..<iterations {
+        missStackDecoder.decode(frame, startingAt: .ethernet, into: &stack)
+        sink &+= UInt64(stack.tcp?.destinationPort ?? 0)
+    }
+}
+_ = time("Packet.decode UDP route miss") {
+    for _ in 0..<iterations {
+        let packet = Packet.decode(udp, startingAt: .ethernet, using: missRegistry)
+        sink &+= UInt64(packet.layers.count)
+    }
+}
+_ = time("StackDecoder UDP route miss") {
+    for _ in 0..<iterations {
+        missStackDecoder.decode(udp, startingAt: .ethernet, into: &stack)
+        sink &+= UInt64(stack.layerTypes.count)
+    }
+}
+_ = time("Packet.decode UDP route hit") {
+    for _ in 0..<iterations {
+        let packet = Packet.decode(udp, startingAt: .ethernet, using: hitRegistry)
+        sink &+= UInt64(packet.layers.count)
+    }
+}
+_ = time("StackDecoder UDP route hit") {
+    for _ in 0..<iterations {
+        hitStackDecoder.decode(udp, startingAt: .ethernet, into: &stack)
+        sink &+= UInt64(stack.layerTypes.count)
+    }
+}
 
 // MARK: - Stream reassembly
 

@@ -28,7 +28,9 @@ struct ProtocolTests {
         #expect(layer.destination == MACAddress([0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA]))
         #expect(layer.source == MACAddress([0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB]))
         #expect(layer.etherType == .ipv4)
-        if case let .next(type, _) = result.next {
+        // Built-in decoders return a routing request; resolve it against the
+        // standard tables (what the decode drivers do).
+        if case let .next(type, _) = result.next.resolved() {
             #expect(type == .ipv4)
         } else {
             Issue.record("expected a next layer")

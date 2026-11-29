@@ -45,6 +45,22 @@ if let tcp = captured.firstLayer(TCP.self, using: .standard) {
 }
 ```
 
+## Decode your own protocol
+
+The registry routes payloads by EtherType, IP protocol, and UDP/TCP port.
+Copy ``DecoderRegistry/standard`` and add a route to plug in a decoder of
+your own:
+
+```swift
+var registry = DecoderRegistry.standard
+registry.register(.myProto, decoder: MyProtoDecoder())
+registry.route(udpPort: 9999, to: .myProto)
+let packet = captured.decoded(using: registry)
+```
+
+See <doc:ExtendingDecoding> for defining the layer type and decoder, sniffers,
+and how routes take precedence.
+
 ## Filter
 
 Filter in the kernel so non-matching packets never reach your process:

@@ -117,7 +117,7 @@ public struct IPv6HopByHopDecoder: LayerDecoder {
         if payload.isEmpty || nextHeader == .noNextHeader {
             return DecodeResult(layer: layer, next: .done)
         }
-        return DecodeResult(layer: layer, next: .next(ipNextLayerType(for: nextHeader), payload))
+        return DecodeResult(layer: layer, next: .ipProtocol(nextHeader, payload))
     }
 }
 
@@ -140,7 +140,7 @@ public struct IPv6RoutingDecoder: LayerDecoder {
         if payload.isEmpty || nextHeader == .noNextHeader {
             return DecodeResult(layer: layer, next: .done)
         }
-        return DecodeResult(layer: layer, next: .next(ipNextLayerType(for: nextHeader), payload))
+        return DecodeResult(layer: layer, next: .ipProtocol(nextHeader, payload))
     }
 }
 
@@ -161,6 +161,6 @@ public struct IPv6DestinationOptionsDecoder: LayerDecoder {
         if payload.isEmpty || nextHeader == .noNextHeader {
             return DecodeResult(layer: layer, next: .done)
         }
-        return DecodeResult(layer: layer, next: .next(ipNextLayerType(for: nextHeader), payload))
+        return DecodeResult(layer: layer, next: .ipProtocol(nextHeader, payload))
     }
 }

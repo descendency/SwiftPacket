@@ -50,7 +50,9 @@ public struct Dot1Q: Layer {
     }
 
     /// Concrete, non-boxing decode for ``StackDecoder``'s fast path.
-    static func decodeValue(_ data: Data) throws -> (Dot1Q, NextDecode) {
+    static func decodeValue<Router: NextLayerRouter>(
+        _ data: Data, routing: Router
+    ) throws -> (Dot1Q, NextDecode) {
         try data.withByteReader { (reader: inout RawByteReader) -> (Dot1Q, NextDecode) in
             let tci = try reader.readUInt16()
             let etherType = EtherType(rawValue: try reader.readUInt16())
@@ -68,8 +70,10 @@ public struct Dot1Q: Layer {
             if payload.isEmpty {
                 return (layer, .done)
             }
-            let next: LayerType = etherType.rawValue < 1536 ? .llc : etherNextLayerType(for: etherType)
-            return (layer, .next(next, payload))
+            if etherType.rawValue < 1536 {
+                return (layer, .next(.llc, payload))
+            }
+            return (layer, routing.etherType(etherType, payload))
         }
     }
 }
@@ -79,7 +83,7 @@ public struct Dot1QDecoder: LayerDecoder {
     public init() {}
 
     public func decode(_ data: Data) throws -> DecodeResult {
-        let (layer, next) = try Dot1Q.decodeValue(data)
+        let (layer, next) = try Dot1Q.decodeValue(data, routing: DeferredRouting())
         return DecodeResult(layer: layer, next: next)
     }
 }

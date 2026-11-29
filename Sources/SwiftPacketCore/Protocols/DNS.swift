@@ -329,8 +329,8 @@ public enum DNSTCPFramer {
         let length = Int(data[b]) << 8 | Int(data[b + 1])
         guard data.count >= 2 + length else { return .incomplete }
         let messageData = data[(b + 2)..<(b + 2 + length)]
-        let result = try DNSDecoder().decode(messageData)
-        return .message(result.layer as! DNS, bytesConsumed: 2 + length)
+        let message = try DNSDecoder().decodeValue(messageData)
+        return .message(message, bytesConsumed: 2 + length)
     }
 }
 
@@ -339,6 +339,11 @@ public struct DNSDecoder: LayerDecoder {
     public init() {}
 
     public func decode(_ data: Data) throws -> DecodeResult {
+        DecodeResult(layer: try decodeValue(data), next: .done)
+    }
+
+    /// Decodes `data` as a concrete ``DNS`` value (no boxing, no cast).
+    func decodeValue(_ data: Data) throws -> DNS {
         let base = data.startIndex
         var reader = ByteReader(data)
 
@@ -429,7 +434,7 @@ public struct DNSDecoder: LayerDecoder {
             additionals: additionals,
             message: data
         )
-        return DecodeResult(layer: layer, next: .done)
+        return layer
     }
 
     // MARK: - RDATA decoding

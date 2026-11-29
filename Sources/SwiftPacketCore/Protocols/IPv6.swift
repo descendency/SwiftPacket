@@ -68,14 +68,16 @@ public struct IPv6Decoder: LayerDecoder {
     public init() {}
 
     public func decode(_ data: Data) throws -> DecodeResult {
-        let (layer, next) = try IPv6.decodeValue(data)
+        let (layer, next) = try IPv6.decodeValue(data, routing: DeferredRouting())
         return DecodeResult(layer: layer, next: next)
     }
 }
 
 extension IPv6 {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
-    static func decodeValue(_ data: Data) throws -> (IPv6, NextDecode) {
+    static func decodeValue<Router: NextLayerRouter>(
+        _ data: Data, routing: Router
+    ) throws -> (IPv6, NextDecode) {
         try data.withByteReader { (reader: inout RawByteReader) -> (IPv6, NextDecode) in
 
             let word = try reader.readUInt32()
@@ -117,7 +119,7 @@ extension IPv6 {
             if payload.isEmpty || nextHeader == .noNextHeader {
                 return (layer, .done)
             }
-            return (layer, .next(ipNextLayerType(for: nextHeader), payload))
+            return (layer, routing.ipProtocol(nextHeader, payload))
         }
     }
 }

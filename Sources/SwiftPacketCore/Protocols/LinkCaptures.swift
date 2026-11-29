@@ -23,7 +23,9 @@ public struct LinuxSLL: Layer {
     public var layerPayload: Data { payload }
 
     /// Concrete, non-boxing decode for ``StackDecoder``'s fast path.
-    static func decodeValue(_ data: Data) throws -> (LinuxSLL, NextDecode) {
+    static func decodeValue<Router: NextLayerRouter>(
+        _ data: Data, routing: Router
+    ) throws -> (LinuxSLL, NextDecode) {
         try data.withByteReader { (reader: inout RawByteReader) -> (LinuxSLL, NextDecode) in
             let packetType = try reader.readUInt16()
             let hardwareType = try reader.readUInt16()
@@ -44,7 +46,7 @@ public struct LinuxSLL: Layer {
             if payload.isEmpty {
                 return (layer, .done)
             }
-            return (layer, .next(etherNextLayerType(for: protocolType), payload))
+            return (layer, routing.etherType(protocolType, payload))
         }
     }
 }
@@ -54,7 +56,7 @@ public struct LinuxSLLDecoder: LayerDecoder {
     public init() {}
 
     public func decode(_ data: Data) throws -> DecodeResult {
-        let (layer, next) = try LinuxSLL.decodeValue(data)
+        let (layer, next) = try LinuxSLL.decodeValue(data, routing: DeferredRouting())
         return DecodeResult(layer: layer, next: next)
     }
 }
@@ -83,7 +85,9 @@ public struct LinuxSLL2: Layer {
     public var layerPayload: Data { payload }
 
     /// Concrete, non-boxing decode for ``StackDecoder``'s fast path.
-    static func decodeValue(_ data: Data) throws -> (LinuxSLL2, NextDecode) {
+    static func decodeValue<Router: NextLayerRouter>(
+        _ data: Data, routing: Router
+    ) throws -> (LinuxSLL2, NextDecode) {
         try data.withByteReader { (reader: inout RawByteReader) -> (LinuxSLL2, NextDecode) in
             let protocolType = EtherType(rawValue: try reader.readUInt16())
             _ = try reader.readUInt16()  // reserved (MBZ)
@@ -107,7 +111,7 @@ public struct LinuxSLL2: Layer {
             if payload.isEmpty {
                 return (layer, .done)
             }
-            return (layer, .next(etherNextLayerType(for: protocolType), payload))
+            return (layer, routing.etherType(protocolType, payload))
         }
     }
 }
@@ -117,7 +121,7 @@ public struct LinuxSLL2Decoder: LayerDecoder {
     public init() {}
 
     public func decode(_ data: Data) throws -> DecodeResult {
-        let (layer, next) = try LinuxSLL2.decodeValue(data)
+        let (layer, next) = try LinuxSLL2.decodeValue(data, routing: DeferredRouting())
         return DecodeResult(layer: layer, next: next)
     }
 }

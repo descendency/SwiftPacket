@@ -141,7 +141,7 @@ public struct GREDecoder: LayerDecoder {
             return DecodeResult(layer: layer, next: .done)
         }
         return DecodeResult(
-            layer: layer, next: .next(etherNextLayerType(for: protocolType), payload))
+            layer: layer, next: .etherType(protocolType, payload))
     }
 }
 
@@ -468,7 +468,7 @@ public struct GeneveDecoder: LayerDecoder {
 
         if payload.isEmpty { return DecodeResult(layer: layer, next: .done) }
         return DecodeResult(
-            layer: layer, next: .next(etherNextLayerType(for: protocolType), payload))
+            layer: layer, next: .etherType(protocolType, payload))
     }
 }
 

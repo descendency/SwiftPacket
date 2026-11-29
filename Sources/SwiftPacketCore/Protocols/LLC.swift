@@ -93,7 +93,7 @@ public struct LLCDecoder: LayerDecoder {
         if dsap == 0x42, ssap == 0x42 {
             next = .stp
         } else if oui == 0, let snapType {
-            next = etherNextLayerType(for: snapType)
+            return DecodeResult(layer: layer, next: .etherType(snapType, payload))
         } else if oui == 0x00_000C, snapType?.rawValue == 0x2000 {
             next = .cdp  // Cisco SNAP OUI + CDP protocol id
         } else {

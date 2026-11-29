@@ -153,79 +153,93 @@ extension Packet {
 /// numbering begun by the built-in ``LayerType/payload`` (0) and
 /// ``LayerType/decodeFailure`` (1).
 extension LayerType {
-    public static let ethernet = LayerType(id: 2, name: "Ethernet", category: .link)
-    public static let loopback = LayerType(id: 3, name: "Loopback", category: .link)
-    public static let ipv4 = LayerType(id: 4, name: "IPv4", category: .network)
-    public static let ipv6 = LayerType(id: 5, name: "IPv6", category: .network)
-    public static let arp = LayerType(id: 6, name: "ARP", category: .network)
-    public static let tcp = LayerType(id: 7, name: "TCP", category: .transport)
-    public static let udp = LayerType(id: 8, name: "UDP", category: .transport)
-    public static let icmpv4 = LayerType(id: 9, name: "ICMPv4", category: .transport)
-    public static let icmpv6 = LayerType(id: 10, name: "ICMPv6", category: .transport)
-    public static let dns = LayerType(id: 11, name: "DNS", category: .application)
-    public static let rawIP = LayerType(id: 12, name: "RawIP", category: .network)
+    public static let ethernet = LayerType(builtIn: 2, name: "Ethernet", category: .link)
+    public static let loopback = LayerType(builtIn: 3, name: "Loopback", category: .link)
+    public static let ipv4 = LayerType(builtIn: 4, name: "IPv4", category: .network)
+    public static let ipv6 = LayerType(builtIn: 5, name: "IPv6", category: .network)
+    public static let arp = LayerType(builtIn: 6, name: "ARP", category: .network)
+    public static let tcp = LayerType(builtIn: 7, name: "TCP", category: .transport)
+    public static let udp = LayerType(builtIn: 8, name: "UDP", category: .transport)
+    public static let icmpv4 = LayerType(builtIn: 9, name: "ICMPv4", category: .transport)
+    public static let icmpv6 = LayerType(builtIn: 10, name: "ICMPv6", category: .transport)
+    public static let dns = LayerType(builtIn: 11, name: "DNS", category: .application)
+    public static let rawIP = LayerType(builtIn: 12, name: "RawIP", category: .network)
     // id 13 is LayerType.tls (declared alongside the TLS layer).
 
     // Link layers.
-    public static let vlan = LayerType(id: 14, name: "802.1Q", category: .link)
-    public static let mpls = LayerType(id: 15, name: "MPLS", category: .link)
-    public static let llc = LayerType(id: 16, name: "LLC", category: .link)
-    public static let stp = LayerType(id: 17, name: "STP", category: .link)
-    public static let lldp = LayerType(id: 18, name: "LLDP", category: .link)
-    public static let eapol = LayerType(id: 19, name: "EAPOL", category: .link)
-    public static let linuxSLL = LayerType(id: 20, name: "LinuxSLL", category: .link)
-    public static let pflog = LayerType(id: 21, name: "PFLog", category: .link)
+    public static let vlan = LayerType(builtIn: 14, name: "802.1Q", category: .link)
+    public static let mpls = LayerType(builtIn: 15, name: "MPLS", category: .link)
+    public static let llc = LayerType(builtIn: 16, name: "LLC", category: .link)
+    public static let stp = LayerType(builtIn: 17, name: "STP", category: .link)
+    public static let lldp = LayerType(builtIn: 18, name: "LLDP", category: .link)
+    public static let eapol = LayerType(builtIn: 19, name: "EAPOL", category: .link)
+    public static let linuxSLL = LayerType(builtIn: 20, name: "LinuxSLL", category: .link)
+    public static let pflog = LayerType(builtIn: 21, name: "PFLog", category: .link)
 
     // Tunnels and encapsulations.
-    public static let gre = LayerType(id: 22, name: "GRE", category: .network)
-    public static let vxlan = LayerType(id: 23, name: "VXLAN", category: .network)
-    public static let etherIP = LayerType(id: 24, name: "EtherIP", category: .network)
-    public static let erspan = LayerType(id: 25, name: "ERSPAN", category: .network)
-    public static let pppoe = LayerType(id: 26, name: "PPPoE", category: .link)
-    public static let ppp = LayerType(id: 27, name: "PPP", category: .link)
+    public static let gre = LayerType(builtIn: 22, name: "GRE", category: .network)
+    public static let vxlan = LayerType(builtIn: 23, name: "VXLAN", category: .network)
+    public static let etherIP = LayerType(builtIn: 24, name: "EtherIP", category: .network)
+    public static let erspan = LayerType(builtIn: 25, name: "ERSPAN", category: .network)
+    public static let pppoe = LayerType(builtIn: 26, name: "PPPoE", category: .link)
+    public static let ppp = LayerType(builtIn: 27, name: "PPP", category: .link)
 
     // IP-carried protocols.
-    public static let igmp = LayerType(id: 28, name: "IGMP", category: .transport)
-    public static let esp = LayerType(id: 29, name: "ESP", category: .transport)
-    public static let ah = LayerType(id: 30, name: "AH", category: .transport)
-    public static let sctp = LayerType(id: 31, name: "SCTP", category: .transport)
-    public static let udpLite = LayerType(id: 32, name: "UDPLite", category: .transport)
-    public static let vrrp = LayerType(id: 33, name: "VRRP", category: .transport)
+    public static let igmp = LayerType(builtIn: 28, name: "IGMP", category: .transport)
+    public static let esp = LayerType(builtIn: 29, name: "ESP", category: .transport)
+    public static let ah = LayerType(builtIn: 30, name: "AH", category: .transport)
+    public static let sctp = LayerType(builtIn: 31, name: "SCTP", category: .transport)
+    public static let udpLite = LayerType(builtIn: 32, name: "UDPLite", category: .transport)
+    public static let vrrp = LayerType(builtIn: 33, name: "VRRP", category: .transport)
 
     // UDP applications.
-    public static let dhcpv4 = LayerType(id: 34, name: "DHCPv4", category: .application)
-    public static let dhcpv6 = LayerType(id: 35, name: "DHCPv6", category: .application)
-    public static let ntp = LayerType(id: 36, name: "NTP", category: .application)
+    public static let dhcpv4 = LayerType(builtIn: 34, name: "DHCPv4", category: .application)
+    public static let dhcpv6 = LayerType(builtIn: 35, name: "DHCPv6", category: .application)
+    public static let ntp = LayerType(builtIn: 36, name: "NTP", category: .application)
 
     /// The IPv6 fragment extension header (next-header 44).
-    public static let ipv6Fragment = LayerType(id: 37, name: "IPv6Fragment", category: .network)
+    public static let ipv6Fragment = LayerType(builtIn: 37, name: "IPv6Fragment", category: .network)
 
     // Phase 13 breadth.
-    public static let cdp = LayerType(id: 38, name: "CDP", category: .link)
-    public static let eap = LayerType(id: 39, name: "EAP", category: .link)
-    public static let ospf = LayerType(id: 40, name: "OSPF", category: .network)
-    public static let radiotap = LayerType(id: 41, name: "Radiotap", category: .link)
-    public static let dot11 = LayerType(id: 42, name: "802.11", category: .link)
+    public static let cdp = LayerType(builtIn: 38, name: "CDP", category: .link)
+    public static let eap = LayerType(builtIn: 39, name: "EAP", category: .link)
+    public static let ospf = LayerType(builtIn: 40, name: "OSPF", category: .network)
+    public static let radiotap = LayerType(builtIn: 41, name: "Radiotap", category: .link)
+    public static let dot11 = LayerType(builtIn: 42, name: "802.11", category: .link)
 
     // IPv6 extension headers.
-    public static let ipv6HopByHop = LayerType(id: 43, name: "IPv6HopByHop", category: .network)
-    public static let ipv6Routing = LayerType(id: 44, name: "IPv6Routing", category: .network)
+    public static let ipv6HopByHop = LayerType(builtIn: 43, name: "IPv6HopByHop", category: .network)
+    public static let ipv6Routing = LayerType(builtIn: 44, name: "IPv6Routing", category: .network)
     public static let ipv6DestinationOptions = LayerType(
-        id: 45, name: "IPv6DestinationOptions", category: .network)
+        builtIn: 45, name: "IPv6DestinationOptions", category: .network)
 
     // Modern & on-demand protocols.
-    public static let quic = LayerType(id: 46, name: "QUIC", category: .application)
-    public static let wireGuard = LayerType(id: 47, name: "WireGuard", category: .application)
-    public static let radius = LayerType(id: 48, name: "RADIUS", category: .application)
-    public static let sip = LayerType(id: 49, name: "SIP", category: .application)
-    public static let gtpv1 = LayerType(id: 50, name: "GTPv1", category: .network)
-    public static let bfd = LayerType(id: 51, name: "BFD", category: .application)
-    public static let syslog = LayerType(id: 52, name: "Syslog", category: .application)
-    public static let netflow = LayerType(id: 53, name: "NetFlow", category: .application)
-    public static let sflow = LayerType(id: 54, name: "sFlow", category: .application)
-    public static let geneve = LayerType(id: 55, name: "Geneve", category: .network)
-    public static let l2tp = LayerType(id: 56, name: "L2TP", category: .network)
-    public static let rudp = LayerType(id: 57, name: "RUDP", category: .transport)
-    public static let dtls = LayerType(id: 58, name: "DTLS", category: .application)
-    public static let linuxSLL2 = LayerType(id: 59, name: "LinuxSLL2", category: .link)
+    public static let quic = LayerType(builtIn: 46, name: "QUIC", category: .application)
+    public static let wireGuard = LayerType(builtIn: 47, name: "WireGuard", category: .application)
+    public static let radius = LayerType(builtIn: 48, name: "RADIUS", category: .application)
+    public static let sip = LayerType(builtIn: 49, name: "SIP", category: .application)
+    public static let gtpv1 = LayerType(builtIn: 50, name: "GTPv1", category: .network)
+    public static let bfd = LayerType(builtIn: 51, name: "BFD", category: .application)
+    public static let syslog = LayerType(builtIn: 52, name: "Syslog", category: .application)
+    public static let netflow = LayerType(builtIn: 53, name: "NetFlow", category: .application)
+    public static let sflow = LayerType(builtIn: 54, name: "sFlow", category: .application)
+    public static let geneve = LayerType(builtIn: 55, name: "Geneve", category: .network)
+    public static let l2tp = LayerType(builtIn: 56, name: "L2TP", category: .network)
+    public static let rudp = LayerType(builtIn: 57, name: "RUDP", category: .transport)
+    public static let dtls = LayerType(builtIn: 58, name: "DTLS", category: .application)
+    public static let linuxSLL2 = LayerType(builtIn: 59, name: "LinuxSLL2", category: .link)
+}
+
+extension LayerType {
+    /// Every built-in layer type, in id order (ids `0...highestBuiltInID`).
+    /// `LayerTypeIdentityTests` checks this list against the source: every
+    /// `LayerType(builtIn:…)` declaration must appear here exactly once.
+    static let allBuiltIn: [LayerType] = [
+        .payload, .decodeFailure, .ethernet, .loopback, .ipv4, .ipv6, .arp, .tcp, .udp, .icmpv4,
+        .icmpv6, .dns, .rawIP, .tls, .vlan, .mpls, .llc, .stp, .lldp, .eapol, .linuxSLL, .pflog,
+        .gre, .vxlan, .etherIP, .erspan, .pppoe, .ppp, .igmp, .esp, .ah, .sctp, .udpLite, .vrrp,
+        .dhcpv4, .dhcpv6, .ntp, .ipv6Fragment, .cdp, .eap, .ospf, .radiotap, .dot11,
+        .ipv6HopByHop, .ipv6Routing, .ipv6DestinationOptions, .quic, .wireGuard, .radius, .sip,
+        .gtpv1, .bfd, .syslog, .netflow, .sflow, .geneve, .l2tp, .rudp, .dtls, .linuxSLL2,
+    ]
 }

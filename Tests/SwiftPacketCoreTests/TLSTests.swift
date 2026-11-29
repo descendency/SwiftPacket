@@ -111,7 +111,9 @@ struct TLSTests {
                 0x00, 0x50, 0x1F, 0x90, 0, 0, 0, 1, 0, 0, 0, 2,
                 0x50, 0x18, 0xFF, 0xFF, 0, 0, 0, 0,
             ] + Array("GET / HTTP/1.1\r\n".utf8)))
-        if case let .next(type, _) = result.next {
+        // Built-in decoders return a routing request; resolve it against the
+        // standard tables (what the decode drivers do).
+        if case let .next(type, _) = result.next.resolved() {
             #expect(type == .payload)
         } else {
             Issue.record("expected a next layer")

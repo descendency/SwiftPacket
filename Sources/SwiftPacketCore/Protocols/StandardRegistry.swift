@@ -17,9 +17,67 @@ public struct RawIPDecoder: LayerDecoder {
     }
 }
 
+// MARK: - Standard routing tables
+
+/// The standard UDP port routes, in precedence order. This list and the
+/// standard sniffers below are the table form of
+/// `UDPDecoder.nextLayerType(source:destination:payload:)`, which the
+/// decoders use as a static fast path while a registry's UDP table is
+/// unmodified; `RoutingTableTests` checks the two agree for every port pair.
+let standardUDPPortRoutes: [PortRoute] = [
+    PortRoute(port: 53, layerType: .dns),
+    PortRoute(port: 5353, layerType: .dns),
+    PortRoute(port: 5355, layerType: .dns),
+    PortRoute(port: 67, layerType: .dhcpv4),
+    PortRoute(port: 68, layerType: .dhcpv4),
+    PortRoute(port: 546, layerType: .dhcpv6),
+    PortRoute(port: 547, layerType: .dhcpv6),
+    PortRoute(port: 123, layerType: .ntp),
+    PortRoute(port: 4789, match: .destination, layerType: .vxlan),
+    PortRoute(port: 6081, match: .destination, layerType: .geneve),
+    PortRoute(port: 1701, layerType: .l2tp),
+    // 443 claims the port but leaves the decision to the QUIC and DTLS
+    // sniffers (anything else on 443 is opaque payload).
+    PortRoute(port: 443, layerType: .payload),
+    PortRoute(port: 51820, layerType: .wireGuard),
+    PortRoute(port: 1812, layerType: .radius),
+    PortRoute(port: 1813, layerType: .radius),
+    PortRoute(port: 5060, layerType: .sip),
+    PortRoute(port: 2152, layerType: .gtpv1),
+    PortRoute(port: 3784, match: .destination, layerType: .bfd),
+    PortRoute(port: 4784, match: .destination, layerType: .bfd),
+    PortRoute(port: 514, match: .destination, layerType: .syslog),
+    PortRoute(port: 2055, match: .destination, layerType: .netflow),
+    PortRoute(port: 6343, match: .destination, layerType: .sflow),
+]
+
+/// The standard UDP sniffers: QUIC long headers on port 443, then DTLS
+/// records on any port.
+let standardUDPSniffers: [PayloadSniffer] = [
+    PayloadSniffer(
+        name: "quic", layerType: .quic, phase: .afterPortRoutes, builtInID: 1,
+        matches: { payload, source, destination in
+            (source == 443 || destination == 443) && QUICDecoder.looksLikeQUICLongHeader(payload)
+        }),
+    PayloadSniffer(
+        name: "dtls", layerType: .dtls, phase: .afterPortRoutes, builtInID: 2,
+        matches: { payload, _, _ in DTLSDecoder.looksLikeDTLSRecord(payload) }),
+]
+
+/// The standard TCP sniffer: a TLS record header on any port.
+let standardTCPSniffers: [PayloadSniffer] = [
+    PayloadSniffer(
+        name: "tls", layerType: .tls, phase: .afterPortRoutes, builtInID: 3,
+        matches: { payload, _, _ in TLSDecoder.looksLikeTLSRecord(payload) })
+]
+
 extension DecoderRegistry {
     /// A registry wired for the protocols SwiftPacket decodes, with link-type
-    /// mappings for Ethernet, loopback, and raw-IP captures.
+    /// mappings for Ethernet, loopback, and raw-IP captures, and the standard
+    /// EtherType, IP protocol, UDP/TCP port, and sniffer routes.
+    ///
+    /// It is a value: copy it and customize the copy (see
+    /// <doc:ExtendingDecoding>); `standard` itself never changes.
     public static let standard: DecoderRegistry = {
         var registry = DecoderRegistry()
 

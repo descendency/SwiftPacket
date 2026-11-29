@@ -49,12 +49,8 @@ public struct EthernetDecoder: LayerDecoder {
     public init() {}
 
     public func decode(_ data: Data) throws -> DecodeResult {
-        let (layer, next) = try Ethernet.decodeValue(data)
+        let (layer, next) = try Ethernet.decodeValue(data, routing: DeferredRouting())
         return DecodeResult(layer: layer, next: next)
-    }
-
-    static func nextLayerType(for etherType: EtherType) -> LayerType {
-        etherNextLayerType(for: etherType)
     }
 }
 
@@ -62,7 +58,9 @@ extension Ethernet {
     /// Decodes an Ethernet frame into a concrete value plus what to decode
     /// next, without boxing — the ``StackDecoder`` fast path. ``EthernetDecoder``
     /// wraps this for the general (boxed) decode chain.
-    static func decodeValue(_ data: Data) throws -> (Ethernet, NextDecode) {
+    static func decodeValue<Router: NextLayerRouter>(
+        _ data: Data, routing: Router
+    ) throws -> (Ethernet, NextDecode) {
         try data.withByteReader { (reader: inout RawByteReader) -> (Ethernet, NextDecode) in
             let destination = try reader.readMACAddress()
             let source = try reader.readMACAddress()
@@ -80,9 +78,11 @@ extension Ethernet {
             if payload.isEmpty {
                 return (layer, .done)
             }
-            let next: LayerType =
-                etherType.rawValue < 1536 ? .llc : EthernetDecoder.nextLayerType(for: etherType)
-            return (layer, .next(next, payload))
+            // A type field below 1536 is an 802.3 length, not an EtherType.
+            if etherType.rawValue < 1536 {
+                return (layer, .next(.llc, payload))
+            }
+            return (layer, routing.etherType(etherType, payload))
         }
     }
 }

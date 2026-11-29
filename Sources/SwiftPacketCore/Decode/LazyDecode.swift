@@ -51,7 +51,10 @@ public struct LayerIterator: IteratorProtocol {
                 if rest.isEmpty {
                     finished = true
                 } else {
-                    currentType = nextType
+                    // Resolve routing requests through the registry's tables.
+                    currentType =
+                        nextType.isRoutingRequest
+                        ? registry.layerType(forRoutingRequestID: nextType.id, payload: rest) : nextType
                     currentData = rest
                 }
             }

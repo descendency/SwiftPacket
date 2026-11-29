@@ -52,6 +52,7 @@ for try await captured in reader.packets() {
 ### Essentials
 
 - <doc:GettingStarted>
+- <doc:ExtendingDecoding>
 
 ### Captured packets and capture files
 
@@ -71,6 +72,12 @@ for try await captured in reader.packets() {
 - ``LayerCategory``
 - ``DecoderRegistry``
 - ``LayerDecoder``
+- ``DecodeResult``
+- ``NextDecode``
+- ``PortRoute``
+- ``PayloadSniffer``
+- ``StackDecoder``
+- ``DecodedStack``
 - ``ByteReader``
 - ``DecodingError``
 - ``Payload``

@@ -101,14 +101,16 @@ public struct IPv4Decoder: LayerDecoder {
     public init() {}
 
     public func decode(_ data: Data) throws -> DecodeResult {
-        let (layer, next) = try IPv4.decodeValue(data)
+        let (layer, next) = try IPv4.decodeValue(data, routing: DeferredRouting())
         return DecodeResult(layer: layer, next: next)
     }
 }
 
 extension IPv4 {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
-    static func decodeValue(_ data: Data) throws -> (IPv4, NextDecode) {
+    static func decodeValue<Router: NextLayerRouter>(
+        _ data: Data, routing: Router
+    ) throws -> (IPv4, NextDecode) {
         try data.withByteReader { (reader: inout RawByteReader) -> (IPv4, NextDecode) in
 
             let versionIHL = try reader.readUInt8()
@@ -168,8 +170,10 @@ extension IPv4 {
                 return (layer, .done)
             }
             // Non-initial fragments carry no clean transport header.
-            let next = fragmentOffset > 0 ? LayerType.payload : IPv4Decoder.nextLayerType(for: proto)
-            return (layer, .next(next, payload))
+            if fragmentOffset > 0 {
+                return (layer, .next(.payload, payload))
+            }
+            return (layer, routing.ipProtocol(proto, payload))
         }
     }
 }
@@ -196,11 +200,5 @@ func ipNextLayerType(for proto: IPProtocol) -> LayerType {
     case .vrrp: return .vrrp
     case .ospf: return .ospf
     default: return .payload
-    }
-}
-
-extension IPv4Decoder {
-    static func nextLayerType(for proto: IPProtocol) -> LayerType {
-        ipNextLayerType(for: proto)
     }
 }

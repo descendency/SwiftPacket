@@ -174,6 +174,44 @@ for try await captured in reader.packets() {
 
 Measure it yourself: `swift run -c release packet-bench`.
 
+The fast path stays on for customized registries: routing (what comes after
+Ethernet, IP, UDP, TCP) is resolved through the registry's tables, with the
+untouched standard tables still resolved by static switches, and registering
+a decoder for a *new* layer type keeps the inline decoders. Only replacing the
+decoder for one of the inline layers (Ethernet, IPv4/IPv6, TCP, UDP, …) sends
+every layer through the registry.
+
+## Extending decoding
+
+Routing is data on the registry, not code in the decoders. Copy
+`DecoderRegistry.standard` and add routes by EtherType, IP protocol number,
+or UDP/TCP port, or a payload sniffer that recognizes your protocol's bytes:
+
+```swift
+extension LayerType {
+    // Ids are derived from the identifier (FNV-1a), outside SwiftPacket's
+    // reserved range 0..<65536, and stable across processes and platforms.
+    static let modbus = LayerType(identifier: "com.example.modbus", name: "Modbus", category: .application)
+}
+
+var registry = DecoderRegistry.standard
+registry.register(.modbus, decoder: ModbusDecoder())
+registry.route(tcpPort: 502, to: .modbus)
+registry.route(udpPort: 9999, to: .myProto)
+registry.route(etherType: EtherType(rawValue: 0x88B5), to: .myProto)
+registry.removeRoutes(udpPort: 53)                 // DNS port now decodes as Payload
+registry.addUDPSniffer(PayloadSniffer(name: "myproto", layerType: .myProto) { payload, _, _ in
+    payload.starts(with: [0x4D, 0x59, 0x50, 0x31])
+})
+
+let packet = captured.decoded(using: registry)     // StackDecoder(registry:) honours it too
+```
+
+Third-party decoders can route through the same tables by returning
+`.etherType(_:_:)`, `.ipProtocol(_:_:)`, `.udpPorts(source:destination:_:)`, or
+`.tcpPorts(source:destination:_:)` as their next decode. The DocC article
+*Extending decoding* covers precedence and sniffer phases.
+
 ## TLS & certificates
 
 TCP payloads that begin with a well-formed TLS record header decode as a

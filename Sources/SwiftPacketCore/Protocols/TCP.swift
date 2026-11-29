@@ -209,24 +209,30 @@ public struct TCP: Layer {
     }
 }
 
-/// Decodes a TCP header. The payload is delivered as opaque ``Payload``; the
-/// library does not infer an application protocol from TCP ports (DNS-over-TCP,
-/// for instance, has its own framing). The one exception is TLS, whose records
-/// are self-describing: a payload that begins with a well-formed record header
-/// (see ``TLSDecoder/looksLikeTLSRecord(_:)``) decodes as ``TLS`` regardless
-/// of port.
+/// Decodes a TCP header and hands the payload to the registry's TCP port
+/// routes and sniffers (``NextDecode/tcpPorts(source:destination:_:)``).
+///
+/// The standard registry has no TCP port routes: the library does not infer
+/// an application protocol from TCP ports (DNS-over-TCP, for instance, has
+/// its own framing), so payloads are opaque ``Payload``. The one exception is
+/// its `"tls"` sniffer: TLS records are self-describing, and a payload that
+/// begins with a well-formed record header (see
+/// ``TLSDecoder/looksLikeTLSRecord(_:)``) decodes as ``TLS`` regardless of
+/// port. Add routes with ``DecoderRegistry/route(tcpPort:matching:to:)``.
 public struct TCPDecoder: LayerDecoder {
     public init() {}
 
     public func decode(_ data: Data) throws -> DecodeResult {
-        let (layer, next) = try TCP.decodeValue(data)
+        let (layer, next) = try TCP.decodeValue(data, routing: DeferredRouting())
         return DecodeResult(layer: layer, next: next)
     }
 }
 
 extension TCP {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
-    static func decodeValue(_ data: Data) throws -> (TCP, NextDecode) {
+    static func decodeValue<Router: NextLayerRouter>(
+        _ data: Data, routing: Router
+    ) throws -> (TCP, NextDecode) {
         try data.withByteReader { (reader: inout RawByteReader) -> (TCP, NextDecode) in
             let sourcePort = try reader.readUInt16()
             let destinationPort = try reader.readUInt16()
@@ -267,8 +273,7 @@ extension TCP {
             if payload.isEmpty {
                 return (layer, .done)
             }
-            let next: LayerType = TLSDecoder.looksLikeTLSRecord(payload) ? .tls : .payload
-            return (layer, .next(next, payload))
+            return (layer, routing.tcpPorts(source: sourcePort, destination: destinationPort, payload))
         }
     }
 }

@@ -492,7 +492,11 @@ public struct StackDecoder: Sendable {
                 return
             case let .next(nextType, rest):
                 if rest.isEmpty { return }
-                type = nextType
+                if nextType.id < 0 {
+                    type = registry.layerType(forRoutingRequestID: nextType.id, payload: rest)
+                } else {
+                    type = nextType
+                }
                 current = rest
             }
         }
@@ -504,17 +508,34 @@ public struct StackDecoder: Sendable {
         }
     }
 
+    /// Whether ``step(_:_:into:)`` decodes `type` inline (with the built-in
+    /// decoder) when the registry's fast path is on. Registering a decoder
+    /// for one of these types turns the fast path off.
+    static func decodesInline(_ type: LayerType) -> Bool {
+        switch type.id {
+        case LayerType.ethernet.id, LayerType.loopback.id, LayerType.vlan.id, LayerType.linuxSLL.id,
+            LayerType.linuxSLL2.id, LayerType.ipv4.id, LayerType.ipv6.id, LayerType.arp.id,
+            LayerType.tcp.id, LayerType.udp.id, LayerType.icmpv4.id, LayerType.icmpv6.id,
+            LayerType.payload.id:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// Decodes exactly one layer, writing it into the right slot and returning
-    /// what to decode next. For the unmodified standard registry, hot layers
-    /// bypass dictionary lookup and boxing; custom registries always consult
-    /// `registry.decoder(for:)` so overrides are respected.
+    /// what to decode next. While the registry's decoders for the inline
+    /// types are the built-in ones, those layers bypass dictionary lookup and
+    /// boxing; otherwise every layer consults `registry.decoder(for:)` so
+    /// overrides are respected. Routing (what comes next) is resolved by the
+    /// caller through the registry's tables either way.
     private func step(_ type: LayerType, _ data: Data, into stack: inout DecodedStack) throws
         -> NextDecode
     {
         if registry.usesStandardFastPath {
             switch type.id {
             case LayerType.ethernet.id:
-                let (layer, next) = try Ethernet.decodeValue(data)
+                let (layer, next) = try Ethernet.decodeValue(data, routing: registry)
                 stack.ethernet = layer
                 stack.record(.ethernet)
                 return next
@@ -524,27 +545,27 @@ public struct StackDecoder: Sendable {
                 stack.record(.loopback)
                 return next
             case LayerType.vlan.id:
-                let (layer, next) = try Dot1Q.decodeValue(data)
+                let (layer, next) = try Dot1Q.decodeValue(data, routing: registry)
                 stack.noteVLAN(layer)
                 stack.record(.vlan)
                 return next
             case LayerType.linuxSLL.id:
-                let (layer, next) = try LinuxSLL.decodeValue(data)
+                let (layer, next) = try LinuxSLL.decodeValue(data, routing: registry)
                 stack.linuxSLL = layer
                 stack.record(.linuxSLL)
                 return next
             case LayerType.linuxSLL2.id:
-                let (layer, next) = try LinuxSLL2.decodeValue(data)
+                let (layer, next) = try LinuxSLL2.decodeValue(data, routing: registry)
                 stack.linuxSLL2 = layer
                 stack.record(.linuxSLL2)
                 return next
             case LayerType.ipv4.id:
-                let (layer, next) = try IPv4.decodeValue(data)
+                let (layer, next) = try IPv4.decodeValue(data, routing: registry)
                 stack.noteIPv4(layer)
                 stack.record(.ipv4)
                 return next
             case LayerType.ipv6.id:
-                let (layer, next) = try IPv6.decodeValue(data)
+                let (layer, next) = try IPv6.decodeValue(data, routing: registry)
                 stack.noteIPv6(layer)
                 stack.record(.ipv6)
                 return next
@@ -554,12 +575,12 @@ public struct StackDecoder: Sendable {
                 stack.record(.arp)
                 return next
             case LayerType.tcp.id:
-                let (layer, next) = try TCP.decodeValue(data)
+                let (layer, next) = try TCP.decodeValue(data, routing: registry)
                 stack.tcp = layer
                 stack.record(.tcp)
                 return next
             case LayerType.udp.id:
-                let (layer, next) = try UDP.decodeValue(data)
+                let (layer, next) = try UDP.decodeValue(data, routing: registry)
                 stack.udp = layer
                 stack.record(.udp)
                 return next
@@ -596,6 +617,17 @@ public struct StackDecoder: Sendable {
     /// Routes a boxed fallback layer into a typed slot when we recognize it,
     /// otherwise into `overflow`.
     private func place(_ layer: any Layer, type: LayerType, into stack: inout DecodedStack) {
+        let layerType = layer.layerType
+        // Only the built-in types below have typed slots (or extension-header
+        // bookkeeping); anything else — DNS, TLS, a third-party protocol —
+        // goes straight to `overflow` without running the cast chain. Each
+        // concrete built-in reports its own static layer type, so gating the
+        // casts on the id changes no outcome.
+        guard Self.hasTypedSlot(layerType) else {
+            stack.overflow.append(layer)
+            stack.record(layerType)
+            return
+        }
         switch layer {
         // The IP transports can arrive here — not just via the fast switch —
         // when a fallback decoder yields them: `.rawIP` (a defragmented,
@@ -641,6 +673,20 @@ public struct StackDecoder: Sendable {
         }
         // Record the concrete layer's type, not the requested one — e.g. a
         // `.rawIP` decode is really an IPv4/IPv6 layer, matching `Packet.decode`.
-        stack.record(layer.layerType)
+        stack.record(layerType)
+    }
+
+    /// The layer types ``place(_:type:into:)`` handles specially.
+    private static func hasTypedSlot(_ type: LayerType) -> Bool {
+        switch type.id {
+        case LayerType.ethernet.id, LayerType.vlan.id, LayerType.linuxSLL.id, LayerType.linuxSLL2.id,
+            LayerType.ipv4.id, LayerType.ipv6.id, LayerType.ipv6HopByHop.id, LayerType.ipv6Routing.id,
+            LayerType.ipv6DestinationOptions.id, LayerType.ipv6Fragment.id, LayerType.ah.id,
+            LayerType.tcp.id, LayerType.udp.id, LayerType.loopback.id, LayerType.arp.id,
+            LayerType.icmpv4.id, LayerType.icmpv6.id, LayerType.payload.id, LayerType.decodeFailure.id:
+            return true
+        default:
+            return false
+        }
     }
 }

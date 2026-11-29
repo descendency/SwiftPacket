@@ -75,8 +75,7 @@ public struct DTLSDecoder: LayerDecoder {
 
     /// Parses DTLS records directly from a datagram or concatenated flight.
     public static func parse(_ data: Data) throws -> DTLS {
-        let result = try DTLSDecoder().decode(data)
-        return result.layer as! DTLS
+        try DTLSDecoder().decodeValue(data)
     }
 
     private struct HandshakeReassembly {
@@ -111,6 +110,11 @@ public struct DTLSDecoder: LayerDecoder {
     }
 
     public func decode(_ data: Data) throws -> DecodeResult {
+        DecodeResult(layer: try decodeValue(data), next: .done)
+    }
+
+    /// Decodes `data` as a concrete ``DTLS`` value (no boxing, no cast).
+    func decodeValue(_ data: Data) throws -> DTLS {
         var reader = ByteReader(data)
         var records: [DTLSRecord] = []
         var alerts: [TLSAlert] = []
@@ -232,6 +236,6 @@ public struct DTLSDecoder: LayerDecoder {
             alerts: alerts,
             isTruncated: truncated,
             bytes: data.prefix(consumed))
-        return DecodeResult(layer: layer, next: .done)
+        return layer
     }
 }

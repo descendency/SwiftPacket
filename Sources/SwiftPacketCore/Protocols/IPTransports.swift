@@ -251,7 +251,7 @@ public struct AHDecoder: LayerDecoder {
         if payload.isEmpty {
             return DecodeResult(layer: layer, next: .done)
         }
-        return DecodeResult(layer: layer, next: .next(ipNextLayerType(for: nextHeader), payload))
+        return DecodeResult(layer: layer, next: .ipProtocol(nextHeader, payload))
     }
 }
 

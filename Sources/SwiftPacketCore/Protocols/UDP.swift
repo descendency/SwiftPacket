@@ -46,17 +46,25 @@ public struct UDP: Layer {
     }
 }
 
-/// Decodes a UDP header. Payloads are routed to application decoders by
-/// well-known port — DNS/mDNS/LLMNR (53/5353/5355), DHCPv4 (67/68),
-/// DHCPv6 (546/547), NTP (123), VXLAN (4789), QUIC (443 when the payload looks
-/// like a QUIC long header), WireGuard (51820), RADIUS (1812/1813), SIP (5060),
-/// GTPv1-U (2152), BFD (3784/4784), Syslog (514), NetFlow (2055), sFlow (6343);
-/// everything else becomes opaque ``Payload``.
+/// Decodes a UDP header and hands the payload to the registry's UDP port
+/// routes and sniffers (``NextDecode/udpPorts(source:destination:_:)``).
+///
+/// The standard routes (``DecoderRegistry/udpPortRoutes``) send well-known
+/// ports to application decoders — DNS/mDNS/LLMNR (53/5353/5355), DHCPv4
+/// (67/68), DHCPv6 (546/547), NTP (123), VXLAN (4789), Geneve (6081), L2TP
+/// (1701), WireGuard (51820), RADIUS (1812/1813), SIP (5060), GTPv1-U (2152),
+/// BFD (3784/4784), Syslog (514), NetFlow (2055), sFlow (6343) — and the
+/// standard sniffers recognize QUIC long headers on 443 and DTLS records on
+/// any port; everything else becomes opaque ``Payload``.
 public struct UDPDecoder: LayerDecoder {
     public init() {}
 
     static let dnsPort: UInt16 = 53
 
+    /// The standard UDP routing as a static switch: the fast path used while
+    /// a registry's UDP table is unmodified. Must stay equivalent to
+    /// `standardUDPPortRoutes` + `standardUDPSniffers` (see StandardRegistry.swift);
+    /// `RoutingTableTests` checks every port.
     static func nextLayerType(source: UInt16, destination: UInt16, payload: Data = Data()) -> LayerType {
         switch (source, destination) {
         case (dnsPort, _), (_, dnsPort), (5353, _), (_, 5353), (5355, _), (_, 5355): return .dns
@@ -83,14 +91,16 @@ public struct UDPDecoder: LayerDecoder {
     }
 
     public func decode(_ data: Data) throws -> DecodeResult {
-        let (layer, next) = try UDP.decodeValue(data)
+        let (layer, next) = try UDP.decodeValue(data, routing: DeferredRouting())
         return DecodeResult(layer: layer, next: next)
     }
 }
 
 extension UDP {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
-    static func decodeValue(_ data: Data) throws -> (UDP, NextDecode) {
+    static func decodeValue<Router: NextLayerRouter>(
+        _ data: Data, routing: Router
+    ) throws -> (UDP, NextDecode) {
         try data.withByteReader { (reader: inout RawByteReader) -> (UDP, NextDecode) in
             let sourcePort = try reader.readUInt16()
             let destinationPort = try reader.readUInt16()
@@ -114,9 +124,7 @@ extension UDP {
             if payload.isEmpty {
                 return (layer, .done)
             }
-            let next = UDPDecoder.nextLayerType(
-                source: sourcePort, destination: destinationPort, payload: payload)
-            return (layer, .next(next, payload))
+            return (layer, routing.udpPorts(source: sourcePort, destination: destinationPort, payload))
         }
     }
 }

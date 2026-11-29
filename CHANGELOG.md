@@ -11,6 +11,8 @@ All notable changes to SwiftPacket are documented here. The format follows
 - **The library is split into modules.** `SwiftPacket` is now an umbrella that `@_exported import`s three new modules, so code that says `import SwiftPacket` and depends on the `SwiftPacket` product keeps compiling unchanged. Things that can break:
   - Every public type now lives in (and is mangled under) `SwiftPacketCore`, `SwiftPacketCapture`, or `SwiftPacketReassembly` instead of `SwiftPacket`. This matters only to code that names the module explicitly in a type name or that relies on the old binary interface.
   - `SwiftPacketOUI` now depends on `SwiftPacketCore` instead of `SwiftPacket`. A target that listed only the `SwiftPacketOUI` product but also did `import SwiftPacket` (which only worked because the module was reachable transitively) must now add the `SwiftPacket` product, or import `SwiftPacketCore` instead.
+- **Built-in decoders return routing requests.** Calling a built-in decoder directly (`EthernetDecoder().decode(_:)`, `IPv4Decoder`, `IPv6Decoder` and its extension headers, `AHDecoder`, `Dot1QDecoder`, `LinuxSLLDecoder`, `LinuxSLL2Decoder`, `LLCDecoder` for SNAP, `GREDecoder`, `GeneveDecoder`, `UDPDecoder`, `TCPDecoder`) now yields `.next(type, bytes)` where `type.isRoutingRequest` is `true` instead of the concrete next layer type (e.g. `.ipv4`). Decoding through `Packet.decode`, `CapturedPacket.decoded(using:)`, lazy decoding, and `StackDecoder` is unaffected (they resolve the request). Code that inspects a decoder's `next` directly should call `result.next.resolved()` (or `resolved(using: registry)`). `NextDecode` itself still has exactly the cases `.done` and `.next`, so exhaustive `switch`es keep compiling.
+- **`LayerType(id:name:category:)` asserts in debug builds** when `id` is negative or equal to a built-in layer type's id (`0...LayerType.highestBuiltInID`, currently 0–59). Such a type silently *was* the built-in type before (identity is the id). Release builds are unchanged. Use `LayerType(identifier:name:category:)` or ids of at least 65 536.
 
 ### Added
 
@@ -20,11 +22,27 @@ All notable changes to SwiftPacket are documented here. The format follows
   - `SwiftPacketReassembly` (core only) holds `IPDefragmenter`, `TCPReassembler`, `TCPConnectionAssembler`, and the TLS / HTTP / SSH stream assemblers.
 - Tests are split to match: `SwiftPacketCoreTests` (which builds without libpcap, and fails to compile if `Cpcap` or `CLinuxPacket` ever becomes reachable from the core), `SwiftPacketCaptureTests`, `SwiftPacketReassemblyTests`, and `SwiftPacketTests` for the umbrella and cross-module tests. Shared fixtures moved to an internal `SwiftPacketTestSupport` target.
 - `SwiftPacketCaptureTests` checks every hard-coded `LinkType` constant and link-type name against libpcap.
+- **Configurable decode routing on `DecoderRegistry`.** What follows a layer is no longer hard-coded in the decoders; it is looked up in routing tables owned by the registry and honoured by both `Packet.decode` (and lazy decoding) and `StackDecoder`:
+  - EtherType: `route(etherType:to:)`, `removeRoute(etherType:)`, `layerType(forEtherType:)` (used by Ethernet, 802.1Q, Linux SLL/SLL2, LLC/SNAP, GRE, Geneve).
+  - IP protocol: `route(ipProtocol:to:)`, `removeRoute(ipProtocol:)`, `layerType(forIPProtocol:)` (IPv4, IPv6, IPv6 extension headers, AH).
+  - UDP / TCP ports: ordered `udpPortRoutes` / `tcpPortRoutes` of the new `PortRoute` (port, `.either` / `.source` / `.destination`, layer type), with `route(udpPort:matching:to:)`, `removeRoutes(udpPort:)`, and the TCP equivalents. First match wins; new routes go first, replacements keep their position.
+  - Payload sniffers: ordered `udpSniffers` / `tcpSniffers` of the new `PayloadSniffer` (name, layer type, phase `.beforePortRoutes` / `.afterPortRoutes`, predicate over payload and ports), with `addUDPSniffer(_:)`, `removeUDPSniffer(named:)`, and the TCP equivalents. The standard sniffers are `"quic"` and `"dtls"` (UDP) and `"tls"` (TCP).
+  - `layerType(forUDPSource:destination:payload:)` / `layerType(forTCPSource:destination:payload:)` expose the resolution.
+  - `DecoderRegistry.standard` is pre-populated so it decodes exactly as before (checked by a differential test against a golden recorded from the previous code over 5 700 generated packets). Every registry, including `DecoderRegistry()`, starts with the standard routes.
+- **Routing requests for third-party decoders**: `NextDecode.etherType(_:_:)`, `.ipProtocol(_:_:)`, `.udpPorts(source:destination:_:)`, `.tcpPorts(source:destination:_:)` let a decoder hand its payload to the registry's tables; `NextDecode.resolved(using:)` and `LayerType.isRoutingRequest` support calling decoders directly.
+- **`LayerType(identifier:name:category:)`** derives a stable id (FNV-1a 64 of the identifier, folded into `65_536...Int.max`) from a namespaced string such as `"com.example.myproto"`; `LayerType.derivedID(forIdentifier:)` returns it. `LayerType.reservedRange` (`0..<65_536`) and `LayerType.highestBuiltInID` document SwiftPacket's id space; existing built-in ids are unchanged.
+- DocC article *Extending decoding*; `packet-bench` gained UDP and customized-registry cases.
 
 ### Changed
 
 - `LinkType`'s named constants are integer literals (the stable `DLT_*` values) instead of being read from libpcap's headers, and `LinkType.description` uses a built-in copy of libpcap 1.10.1's link-type name table instead of calling `pcap_datalink_val_to_name`. Every value that libpcap 1.10.1 names prints the same as before; a value that only a newer libpcap names now prints as `DLT(n)`.
 - The DocC catalog moved to `Sources/SwiftPacketCore/SwiftPacketCore.docc` to follow its symbols; build it with `swift package generate-documentation --target SwiftPacketCore`.
+- `DecoderRegistry.register(_:decoder:)` no longer turns off `StackDecoder`'s inline fast path unless the type is one the fast path decodes inline (Ethernet, loopback, 802.1Q, Linux SLL/SLL2, IPv4, IPv6, ARP, TCP, UDP, ICMPv4, ICMPv6, Payload). Registering a new protocol, or replacing e.g. the DNS decoder, keeps it.
+- `StackDecoder` places layers without a typed slot (DNS, TLS, third-party layers, …) straight into `overflow` instead of trying ~20 casts first, which makes boxed layers noticeably cheaper.
+
+### Fixed
+
+- `DNSDecoder.parse(_:)` (TCP framing), `TLSDecoder.parse(_:)`, and `DTLSDecoder.parse(_:)` no longer force-cast the decoder's boxed result (`as!`); they build the concrete layer directly.
 
 ## [0.3.0] — 2026-11-28
 
