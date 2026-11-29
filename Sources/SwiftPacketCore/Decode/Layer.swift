@@ -110,3 +110,17 @@ public struct DecodeFailure: Layer {
     public var layerContents: Data { unconsumed }
     public var layerPayload: Data { Data() }
 }
+
+// MARK: - Serialization
+
+extension Payload: SerializableLayer {
+    public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
+        buffer.prepend(bytes)
+    }
+}
+
+extension DecodeFailure: SerializableLayer {
+    public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
+        buffer.prepend(unconsumed)
+    }
+}

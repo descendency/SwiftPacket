@@ -1,6 +1,5 @@
 import Foundation
 import Testing
-
 import SwiftPacketCapture
 @testable import SwiftPacketCore
 
@@ -70,5 +69,47 @@ struct CaptureReadAheadTests {
         while try await iterator.next() != nil { seen += 1 }
         #expect(seen == Self.count)
         #expect(try await iterator.next() == nil)
+    }
+
+    // Keeps the deprecated `withNextBorrowedPacket` covered.
+    @Test("SP-25 & SP-29: Batched pcap_dispatch reads and zero-copy BorrowedPacketView decoding")
+    @available(*, deprecated, message: "exercises deprecated withNextBorrowedPacket")
+    func batchedAndBorrowedPcapReads() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftpacket-sp25-\(UUID().uuidString).pcap")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let frame = try serializeLayers([
+            Ethernet(destination: .broadcast, source: .zero, etherType: .ipv4),
+            IPv4(ttl: 64, proto: .udp, sourceAddress: IPv4Address(10, 1, 2, 3), destinationAddress: IPv4Address(10, 1, 2, 4)),
+            UDP(sourcePort: 1111, destinationPort: 2222),
+            Payload(Data("batch-test".utf8)),
+        ])
+        let writer = try PcapFileWriter(path: tmp.path, linkType: .ethernet)
+        for i in 0..<5 {
+            writer.write(CapturedPacket(
+                data: frame,
+                info: CaptureInfo(timestamp: Date(timeIntervalSince1970: Double(1000 + i)), captureLength: frame.count, originalLength: frame.count),
+                linkType: .ethernet))
+        }
+        writer.close()
+
+        // SP-25: Batched read with maxCount = 2 -> [2, 2, 1]
+        let batchReader = try PcapFileReader(url: tmp)
+        var batchSizes: [Int] = []
+        for try await batch in batchReader.packetBatches(maxCount: 2) {
+            batchSizes.append(batch.count)
+        }
+        #expect(batchSizes == [2, 2, 1])
+
+        // SP-29: BorrowedPacketView + StackDecoder.decode(_:into:)
+        let borrowReader = try PcapFileReader(url: tmp)
+        let decoder = StackDecoder()
+        let firstPort: UInt16? = try await borrowReader.withNextBorrowedPacket { view in
+            var stack = DecodedStack()
+            decoder.decode(view, into: &stack)
+            return stack.udp?.destinationPort ?? 0
+        }
+        #expect(firstPort == 2222)
     }
 }

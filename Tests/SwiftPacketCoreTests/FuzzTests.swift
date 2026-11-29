@@ -1,7 +1,6 @@
 import Foundation
 import Testing
-
-import SwiftPacketCore
+@testable import SwiftPacketCore
 import SwiftPacketTestSupport
 
 /// Hardening tests: the decoder's core promise is that it never traps, no matter
@@ -9,7 +8,7 @@ import SwiftPacketTestSupport
 /// of random, truncated, and mutated bytes at the decode path. Because a trap
 /// aborts the whole test process, *reaching the assertions at all* is most of
 /// the guarantee; the assertions add invariant checks on top.
-@Suite("Phase 6 — fuzzing & hardening")
+@Suite("Decoder fuzzing and hardening")
 struct FuzzTests {
 
     private static let linkTypes: [LinkType] = [.ethernet, .raw, .null, .loop, LinkType(rawValue: 9999)]
@@ -110,6 +109,121 @@ struct FuzzTests {
                 bytes[index] = UInt8(rng.next() & 0xFF)
             }
             _ = try? DNSDecoder().decode(bytes)
+        }
+    }
+
+    @Test("Expanded fuzzing over ASN.1, HTTP, SSH, QUIC, and on-demand decoders never traps")
+    func expandedFuzz() {
+        var rng = SplitMix64(seed: 0xCAFE_BABE)
+        for _ in 0..<500 {
+            let len = Int(rng.next() % 128)
+            var bytes = Data(count: len)
+            for i in 0..<len { bytes[i] = UInt8(rng.next() & 0xFF) }
+            _ = try? ASN1Element.parse(bytes)
+            _ = try? X509Certificate(der: bytes)
+            _ = HTTPFramer.parse(bytes)
+            _ = SSHIdentification.parse(bytes)
+            _ = SSHKEXInit.parse(bytes)
+            _ = try? QUICDecoder().decode(bytes)
+            _ = try? WireGuardDecoder().decode(bytes)
+            _ = try? RADIUSDecoder().decode(bytes)
+            _ = try? SIPDecoder().decode(bytes)
+            _ = try? GTPv1Decoder().decode(bytes)
+            _ = try? BFDDecoder().decode(bytes)
+            _ = try? NetFlowDecoder().decode(bytes)
+            _ = try? SFlowDecoder().decode(bytes)
+            _ = BGPMessage.parse(bytes)
+            _ = ModbusTCPMessage.parse(bytes)
+        }
+    }
+
+    @Test("Deterministic fuzzing across DTLS, HTTP2/HPACK, HTTPChunk, SSH, SMB2/NTLM, Kerberos, LDAP, PG/MySQL/RESP, OSPFv3, LLDP never traps")
+    func fuzzNewParsers() {
+        var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func nextByte() -> UInt8 {
+            rng ^= rng << 13
+            rng ^= rng >> 7
+            rng ^= rng << 17
+            return UInt8(truncatingIfNeeded: rng)
+        }
+        for i in 0..<250 {
+            let len = i % 96
+            var bytes = [UInt8](repeating: 0, count: len)
+            for j in 0..<len { bytes[j] = nextByte() }
+            let data = Data(bytes)
+
+            _ = try? DTLSDecoder().decode(data)
+            _ = try? QUICDecoder().decode(data)
+            _ = QUICDecoder.decryptServerInitial(packet: data, clientDCID: data.prefix(8), version: 1)
+            _ = TLSClientHello.parse(data)
+            _ = TLSServerHello.parse(data)
+            _ = HTTPChunkFramer.parseChunk(data)
+            _ = HTTP2Framer.parseFrame(data)
+            var hpackTable = HPACKDynamicTable()
+            _ = try? HPACKDecoder.decode(data, dynamicTable: &hpackTable)
+            _ = SSHBinaryPacket.parse(data)
+            _ = SSHKEXDHReply.parsePayload(data)
+            _ = try? LinuxSLL2Decoder().decode(data)
+            _ = SMTPFramer.parse(data)
+            _ = FTPFramer.parse(data)
+            _ = IMAPFramer.parse(data)
+            _ = POP3Framer.parse(data)
+            _ = NTLMMessage.parse(data)
+            _ = SMB2Message.parse(data)
+            _ = KerberosMessage.parse(data)
+            _ = LDAPMessage.parse(data)
+            _ = PostgreSQLFramer.parseStartup(data)
+            _ = PostgreSQLFramer.parseMessage(data)
+            if let mp = MySQLPacket.parse(data) {
+                _ = mp.parseInitialHandshake()
+                _ = mp.parseHandshakeResponse()
+                _ = mp.comQuerySQL
+            }
+            _ = RESPFramer.parse(data)
+            _ = try? OSPFDecoder().decode(data)
+            _ = try? LLDPDecoder().decode(data)
+            _ = ICMPv6(type: 137, code: 0, payload: data).redirect
+            _ = ICMPv6(type: 134, code: 0, payload: data).routerAdvertisement
+        }
+    }
+
+    @Test("Fuzzing Geneve, L2TP, ERSPAN, RUDP, SCTP chunks, pcapng metadata, and ByteDiff never traps")
+    func fuzzNewDecoders() {
+        var state: UInt64 = 0x5EED_C0DE_1234_5678
+        func nextByte() -> UInt8 {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return UInt8(truncatingIfNeeded: state >> 56)
+        }
+        func randomData(length: Int) -> Data {
+            Data((0..<length).map { _ in nextByte() })
+        }
+
+        let startLayers: [LayerType] = [.geneve, .l2tp, .erspan, .rudp, .sctp, .radiotap, .dot11]
+        for i in 0..<400 {
+            let len = i % 96
+            let bytes = randomData(length: len)
+            let layer = startLayers[i % startLayers.count]
+            let pkt = Packet.decode(bytes, startingAt: layer, using: .standard)
+            _ = pkt.summary
+            if let sctp = pkt.layer(SCTP.self) {
+                _ = sctp.isChecksumValid
+                for chunk in sctp.chunks {
+                    _ = chunk.dataChunk
+                    _ = chunk.initChunk
+                    _ = chunk.sackChunk
+                }
+            }
+            if let dot11 = pkt.layer(Dot11.self) {
+                _ = dot11.subtypeName
+                _ = dot11.ssid
+            }
+            _ = try? CaptureFile.readPcapNGMetadata(bytes)
+        }
+
+        for i in 0..<50 {
+            let a = randomData(length: (i * 7) % 120)
+            let b = randomData(length: (i * 11) % 120)
+            _ = ByteDiff.diff(a, b)
         }
     }
 }

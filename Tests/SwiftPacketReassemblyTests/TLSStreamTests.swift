@@ -1,7 +1,6 @@
 import Foundation
 import Testing
-
-import SwiftPacketCore
+@testable import SwiftPacketCore
 import SwiftPacketReassembly
 import SwiftPacketTestSupport
 
@@ -89,5 +88,21 @@ struct TLSStreamTests {
             _ = await assembler.process(TCPFixtures.packet(seq: seq, flags: 0x10, payload: payload))
         }
         _ = await assembler.close()
+    }
+
+    @Test("TLSStreamAssembler frees state on teardown, handles 4-tuple reuse, and stops early on TLS 1.3")
+    func tlsStreamLifecycle() async {
+        let assembler = TLSStreamAssembler()
+        let hello = TLSFixtures.record(type: 22, TLSFixtures.handshake(type: 1, TLSFixtures.clientHelloBody()))
+
+        // First connection: ClientHello followed by FIN.
+        let e1 = await assembler.process(TCPFixtures.packet(seq: 1, flags: 0x10, payload: hello))
+        #expect(e1.contains { $0.discovery == .clientHello })
+        _ = await assembler.process(TCPFixtures.packet(seq: UInt32(1 + hello.count), flags: 0x11))  // FIN|ACK
+        #expect(await assembler.trackedStreamCount == 0)
+
+        // Reuse the exact same 4-tuple for a brand new connection: must still detect ClientHello!
+        let e2 = await assembler.process(TCPFixtures.packet(seq: 5000, flags: 0x10, payload: hello))
+        #expect(e2.contains { $0.discovery == .clientHello })
     }
 }

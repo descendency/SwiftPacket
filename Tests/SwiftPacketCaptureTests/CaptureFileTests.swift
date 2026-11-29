@@ -1,8 +1,7 @@
 import Foundation
 import Testing
-
 import SwiftPacketCapture
-import SwiftPacketCore
+@testable import SwiftPacketCore
 import SwiftPacketTestSupport
 
 @Suite("Pure-Swift capture file I/O (pcap & pcapng)")
@@ -178,5 +177,42 @@ struct CaptureFileTests {
                 _ = try? CaptureFile.read(Data(bytes))
             }
         }
+    }
+
+    @Test("CaptureFileWriter multi-interface pcapng, comments, ISB, timestamp carry & streaming reader")
+    func captureFileExtensions() async throws {
+        let url = TestFiles.temporaryURL("pcapng")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let writer = try CaptureFileWriter(
+            url: url, linkType: .ethernet, format: .pcapng,
+            timestampPrecision: .microsecond, interfaceName: "en0")
+        let rawIf = try writer.addInterface(linkType: .raw, name: "utun0")
+        #expect(rawIf == 1)
+
+        // Subsecond rounding boundary: 1700000000.9999999 should carry cleanly to 1700000001.0.
+        let edgeTime = Date(timeIntervalSince1970: 1_700_000_000.9999999)
+        let pkt0 = CapturedPacket(
+            data: Data([1, 2, 3, 4]),
+            info: CaptureInfo(timestamp: edgeTime, captureLength: 4, originalLength: 4),
+            linkType: .ethernet)
+        let pkt1 = CapturedPacket(
+            data: Data([5, 6, 7, 8]),
+            info: CaptureInfo(timestamp: edgeTime, captureLength: 4, originalLength: 4),
+            linkType: .raw)
+
+        try writer.write(pkt0, interfaceID: 0, comment: "eth frame")
+        try writer.write(pkt1, interfaceID: rawIf, comment: "tun packet")
+        try writer.writeStatistics(interfaceID: 0, received: 100, dropped: 2)
+        try writer.flush()
+        writer.close()
+
+        let reader = try CaptureFileReader(contentsOf: url)
+        var streamed: [CapturedPacket] = []
+        for try await p in reader.packets() { streamed.append(p) }
+        #expect(streamed.count == 2)
+        #expect(streamed[0].linkType == .ethernet)
+        #expect(streamed[1].linkType == .raw)
+        #expect(abs(streamed[0].info.timestamp.timeIntervalSince1970 - 1_700_000_001.0) < 1e-4)
     }
 }

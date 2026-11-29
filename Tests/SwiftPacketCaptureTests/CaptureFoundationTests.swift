@@ -4,7 +4,7 @@ import Testing
 import SwiftPacketCapture
 import SwiftPacketCore
 
-@Suite("Phase 1 — capture foundation")
+@Suite("Capture foundation — pcap files, devices, link-type names")
 struct CaptureFoundationTests {
 
     @Test("packets written to a .pcap file read back byte-for-byte")

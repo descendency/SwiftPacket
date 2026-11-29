@@ -1,7 +1,6 @@
 import Foundation
 import Testing
-
-import SwiftPacketCore
+@testable import SwiftPacketCore
 import SwiftPacketReassembly
 import SwiftPacketTestSupport
 
@@ -12,7 +11,7 @@ private let rst: UInt16 = 0x04
 private let ack: UInt16 = 0x10
 
 @Suite("TCP stream reassembly")
-struct TCPReassemblyTests {
+struct TCPReassemblyTests: TCPPacketBuilding, DocumentationAddresses {
 
     static func text(_ deliveries: [TCPSegmentDelivery]) -> String {
         deliveries.map { String(decoding: $0.data, as: UTF8.self) }.joined()
@@ -155,5 +154,56 @@ struct TCPReassemblyTests {
             _ = await reassembler.process(TCPFixtures.packet(seq: seq, flags: flags, payload: payload))
         }
         _ = await reassembler.close()
+    }
+
+    @Test("TCPReassembler enforces maximumBufferedBytes on ingest and frees streams on RST")
+    func tcpReassemblerBoundsAndRST() async {
+        let reassembler = TCPReassembler(configuration: .init(maximumBufferedBytes: 16))
+        _ = await reassembler.process(TCPFixtures.packet(seq: 100, flags: 0x02))  // SYN
+        // Send OOO segment exceeding 16 bytes -> must force gap-skip on ingest.
+        let delivered = await reassembler.process(
+            TCPFixtures.packet(seq: 110, flags: 0x10, payload: [UInt8](repeating: 0x41, count: 20)))
+        #expect(delivered.first?.hasGap == true)
+        #expect(delivered.first?.data.count == 20)
+
+        // Buffer another OOO segment, then RST -> stream must be evicted immediately.
+        _ = await reassembler.process(
+            TCPFixtures.packet(seq: 200, flags: 0x10, payload: Array("ooo".utf8)))
+        #expect(await reassembler.streamCount == 1)
+        let rstOut = await reassembler.process(TCPFixtures.packet(seq: 130, flags: 0x04))
+        #expect(rstOut.contains { $0.isEnd })
+        #expect(await reassembler.streamCount == 0)
+    }
+
+    @Test("TCPReassembler OverlapPolicy distinguishes firstWins and lastWins on buffered OOO overlaps")
+    func tcpReassemblerOverlapPolicy() async throws {
+        let pSyn = try tcpPacket(
+            srcIP: Self.ipA, dstIP: Self.ipB, srcPort: 1000, dstPort: 80, seq: 99, syn: true)
+        // Out-of-order segment at seq 104: "AAAAAA" (104..<110)
+        let pOOO1 = try tcpPacket(
+            srcIP: Self.ipA, dstIP: Self.ipB, srcPort: 1000, dstPort: 80,
+            seq: 104, ack: true, payload: Data("AAAAAA".utf8))
+        // Overlapping OOO segment at seq 106: "BB" (106..<108)
+        let pOOO2 = try tcpPacket(
+            srcIP: Self.ipA, dstIP: Self.ipB, srcPort: 1000, dstPort: 80,
+            seq: 106, ack: true, payload: Data("BB".utf8))
+        // In-order segment at seq 100: "1234" (100..<104) releases everything
+        let pInOrder = try tcpPacket(
+            srcIP: Self.ipA, dstIP: Self.ipB, srcPort: 1000, dstPort: 80,
+            seq: 100, ack: true, payload: Data("1234".utf8))
+
+        func assemble(_ policy: TCPReassembler.OverlapPolicy) async -> String {
+            let reassembler = TCPReassembler(configuration: .init(overlapPolicy: policy))
+            var out = Data()
+            for p in [pSyn, pOOO1, pOOO2, pInOrder] {
+                for d in await reassembler.process(p) {
+                    out.append(d.data)
+                }
+            }
+            return String(data: out, encoding: .utf8) ?? ""
+        }
+
+        #expect(await assemble(.firstWins) == "1234AAAAAA")
+        #expect(await assemble(.lastWins) == "1234AABBAA")
     }
 }

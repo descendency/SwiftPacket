@@ -66,7 +66,9 @@ let package = Package(
                 .product(
                     name: "Crypto", package: "swift-crypto",
                     condition: .when(platforms: [.linux])),
-            ]
+            ],
+            // Where each protocol lives, for contributors; not a source file.
+            exclude: ["Protocols/README.md"]
         ),
         // libpcap and AF_PACKET capture, libpcap file I/O, and BPF.
         .target(
