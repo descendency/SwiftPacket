@@ -118,7 +118,7 @@ public actor TLSStreamAssembler {
             if delivery.isEnd {
                 states[delivery.stream] = nil
             } else {
-                var dropped = states[delivery.stream] ?? StreamState(lastActivity: now)
+                var dropped = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
                 dropped.isTLS = false
                 dropped.buffer = Data()
                 dropped.lastActivity = now
@@ -127,7 +127,7 @@ public actor TLSStreamAssembler {
             return []
         }
 
-        var state = states[delivery.stream] ?? StreamState(lastActivity: now)
+        var state = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
         state.lastActivity = now
         if state.isTLS == false {
             if delivery.isEnd {

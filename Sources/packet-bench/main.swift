@@ -79,5 +79,48 @@ let fast = time("StackDecoder") {
 }
 
 print(String(format: "\nStackDecoder speedup: %.2fx", general / fast))
+
+// MARK: - Stream reassembly
+
+// Builds an Ethernet/IPv4/TCP frame carrying `payload` at sequence `seq`
+// (10.0.0.2:80 → 10.0.0.1:1234, ACK|PSH; checksums are not validated here).
+func tcpFrame(seq: UInt32, payload: [UInt8]) -> Data {
+    let total = 20 + 20 + payload.count
+    var bytes: [UInt8] = [0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x08, 0x00]
+    bytes += [0x45, 0x00, UInt8(total >> 8), UInt8(total & 0xFF), 0, 0, 0x40, 0x00, 0x40, 0x06, 0, 0]
+    bytes += [10, 0, 0, 2, 10, 0, 0, 1]
+    bytes += [0x00, 0x50, 0x04, 0xD2]
+    bytes += [UInt8(seq >> 24), UInt8((seq >> 16) & 0xFF), UInt8((seq >> 8) & 0xFF), UInt8(seq & 0xFF)]
+    bytes += [0, 0, 0, 1, 0x50, 0x18, 0xFF, 0xFF, 0, 0, 0, 0]
+    return Data(bytes + payload)
+}
+
+// One HTTP response with a ~1 MiB Content-Length body, delivered in-order as
+// 1400-byte segments. Exercises per-stream buffer growth in TCPReassembler and
+// HTTPStreamAssembler; this regresses to O(n²) if per-stream state is copied
+// out of its dictionary (or enum) before being appended to.
+let bodySize = (1 << 20) - 4096
+let response = Array("HTTP/1.1 200 OK\r\nContent-Length: \(bodySize)\r\n\r\n".utf8) + [UInt8](repeating: 0x61, count: bodySize)
+let segmentSize = 1400
+var streamPackets: [Packet] = []
+var seq: UInt32 = 1000
+for start in stride(from: 0, to: response.count, by: segmentSize) {
+    let chunk = Array(response[start..<min(start + segmentSize, response.count)])
+    streamPackets.append(Packet.decode(tcpFrame(seq: seq, payload: chunk), startingAt: .ethernet, using: registry))
+    seq &+= UInt32(chunk.count)
+}
+
+let streamStart = DispatchTime.now().uptimeNanoseconds
+let http = HTTPStreamAssembler()
+var bodyBytes = 0
+for packet in streamPackets {
+    for event in await http.process(packet) { bodyBytes += event.body.count }
+}
+let streamMs = Double(DispatchTime.now().uptimeNanoseconds - streamStart) / 1_000_000
+print(
+    "\nHTTPStreamAssembler: \(streamPackets.count) segments, \(bodyBytes) body bytes in "
+        + String(format: "%.1f ms (%.0f MB/s)", streamMs, Double(response.count) / streamMs / 1000))
+sink &+= UInt64(bodyBytes)
+
 // Keep `sink` observable so nothing is optimized away.
 if sink == .max { print("unreachable \(sink)") }

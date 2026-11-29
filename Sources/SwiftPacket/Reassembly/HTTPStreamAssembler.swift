@@ -111,7 +111,7 @@ public actor HTTPStreamAssembler {
             if delivery.isEnd {
                 states[delivery.stream] = nil
             } else {
-                var state = states[delivery.stream] ?? StreamState(lastActivity: now)
+                var state = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
                 state.phase = .ignored
                 state.buffer = Data()
                 state.lastActivity = now
@@ -133,7 +133,7 @@ public actor HTTPStreamAssembler {
             return []
         }
 
-        var state = states[delivery.stream] ?? StreamState(lastActivity: now)
+        var state = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
         state.lastActivity = now
 
         if case .ignored = state.phase {
@@ -206,6 +206,10 @@ public actor HTTPStreamAssembler {
                 }
 
             case .fixedBody(let message, var remaining, var body, var observed, var truncated):
+                // Drop the enum's reference to `body` before appending so the
+                // append is in place rather than a full copy of the body so far.
+                // Every path below reassigns `state.phase`.
+                state.phase = .header
                 if !state.buffer.isEmpty {
                     let take = min(remaining, state.buffer.count)
                     appendBody(
@@ -259,6 +263,7 @@ public actor HTTPStreamAssembler {
                 }
 
             case .chunkedData(let message, var remaining, var body, var observed, var truncated):
+                state.phase = .header  // release `body` for in-place append (see .fixedBody)
                 if !state.buffer.isEmpty {
                     let take = min(remaining, state.buffer.count)
                     appendBody(
@@ -319,6 +324,7 @@ public actor HTTPStreamAssembler {
                 }
 
             case .untilClose(let message, var body, var observed, var truncated):
+                state.phase = .header  // release `body` for in-place append (see .fixedBody)
                 if !state.buffer.isEmpty {
                     appendBody(
                         state.buffer, into: &body, observed: &observed, truncated: &truncated)

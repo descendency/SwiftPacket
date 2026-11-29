@@ -403,8 +403,11 @@ public actor IPDefragmenter {
             return .incomplete
         }
 
+        // Take the datagram out of the table (rather than copying it) so its
+        // `pieces` array is uniquely referenced and appends happen in place.
+        // Every path below either writes it back or intentionally drops it.
         var datagram =
-            datagrams[key]
+            datagrams.removeValue(forKey: key)
             ?? Datagram(
                 lastActivity: now, headerTemplate: headerTemplate, finalProtocol: finalProtocol)
         datagram.lastActivity = now
