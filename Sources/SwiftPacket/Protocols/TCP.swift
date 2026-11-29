@@ -61,8 +61,10 @@ public struct TCP: Layer {
     public var syn: Bool { flags.contains(.syn) }
     public var fin: Bool { flags.contains(.fin) }
 
-    fileprivate let header: Data
-    public var layerContents: Data { header }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(headerLength) }
     public var layerPayload: Data { payload }
 
     /// Parsed TCP header options (RFC 9293 §3.1) in wire order up to End-of-Options (kind 0).
@@ -155,7 +157,7 @@ public struct TCP: Layer {
             options: options,
             payload: payload,
             flags: flagSet,
-            header: Data())
+            decodedBytes: Data())
     }
 
     /// Creates a TCP header using a ``TCPFlags`` bitmask.
@@ -184,13 +186,13 @@ public struct TCP: Layer {
             options: options,
             payload: payload,
             flags: flags,
-            header: Data())
+            decodedBytes: Data())
     }
 
     fileprivate init(
         sourcePort: UInt16, destinationPort: UInt16, sequenceNumber: UInt32,
         acknowledgmentNumber: UInt32, headerLength: Int, window: UInt16, checksum: UInt16,
-        urgentPointer: UInt16, options: Data, payload: Data, flags: TCPFlags, header: Data
+        urgentPointer: UInt16, options: Data, payload: Data, flags: TCPFlags, decodedBytes: Data
     ) {
         self.sourcePort = sourcePort
         self.destinationPort = destinationPort
@@ -203,7 +205,7 @@ public struct TCP: Layer {
         self.options = options
         self.payload = payload
         self.flags = flags
-        self.header = header
+        self.decodedBytes = decodedBytes
     }
 }
 
@@ -225,47 +227,48 @@ public struct TCPDecoder: LayerDecoder {
 extension TCP {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
     static func decodeValue(_ data: Data) throws -> (TCP, NextDecode) {
-        var reader = ByteReader(data)
-        let sourcePort = try reader.readUInt16()
-        let destinationPort = try reader.readUInt16()
-        let sequence = try reader.readUInt32()
-        let acknowledgment = try reader.readUInt32()
-        let offsetAndFlags = try reader.readUInt16()
-        let window = try reader.readUInt16()
-        let checksum = try reader.readUInt16()
-        let urgentPointer = try reader.readUInt16()
+        try data.withByteReader { (reader: inout RawByteReader) -> (TCP, NextDecode) in
+            let sourcePort = try reader.readUInt16()
+            let destinationPort = try reader.readUInt16()
+            let sequence = try reader.readUInt32()
+            let acknowledgment = try reader.readUInt32()
+            let offsetAndFlags = try reader.readUInt16()
+            let window = try reader.readUInt16()
+            let checksum = try reader.readUInt16()
+            let urgentPointer = try reader.readUInt16()
 
-        let dataOffset = Int((offsetAndFlags >> 12) & 0x0F)
-        guard dataOffset >= 5 else {
-            throw DecodingError.malformed("TCP data offset < 5")
-        }
-        let headerLength = dataOffset * 4
-        let optionsLength = headerLength - 20
-        guard optionsLength >= 0 else {
-            throw DecodingError.malformed("TCP header length underflow")
-        }
-        let options = optionsLength > 0 ? try reader.readBytes(optionsLength) : Data()
-        let payload = reader.readRemaining()
+            let dataOffset = Int((offsetAndFlags >> 12) & 0x0F)
+            guard dataOffset >= 5 else {
+                throw DecodingError.malformed("TCP data offset < 5")
+            }
+            let headerLength = dataOffset * 4
+            let optionsLength = headerLength - 20
+            guard optionsLength >= 0 else {
+                throw DecodingError.malformed("TCP header length underflow")
+            }
+            let options = optionsLength > 0 ? try reader.readBytes(of: data, optionsLength) : Data()
+            let payload = reader.readRemaining(of: data)
 
-        let layer = TCP(
-            sourcePort: sourcePort,
-            destinationPort: destinationPort,
-            sequenceNumber: sequence,
-            acknowledgmentNumber: acknowledgment,
-            headerLength: headerLength,
-            window: window,
-            checksum: checksum,
-            urgentPointer: urgentPointer,
-            options: options,
-            payload: payload,
-            flags: TCPFlags(rawValue: offsetAndFlags & 0x01FF),
-            header: data.prefix(headerLength)
-        )
+            let layer = TCP(
+                sourcePort: sourcePort,
+                destinationPort: destinationPort,
+                sequenceNumber: sequence,
+                acknowledgmentNumber: acknowledgment,
+                headerLength: headerLength,
+                window: window,
+                checksum: checksum,
+                urgentPointer: urgentPointer,
+                options: options,
+                payload: payload,
+                flags: TCPFlags(rawValue: offsetAndFlags & 0x01FF),
+                decodedBytes: data
+            )
 
-        if payload.isEmpty {
-            return (layer, .done)
+            if payload.isEmpty {
+                return (layer, .done)
+            }
+            let next: LayerType = TLSDecoder.looksLikeTLSRecord(payload) ? .tls : .payload
+            return (layer, .next(next, payload))
         }
-        let next: LayerType = TLSDecoder.looksLikeTLSRecord(payload) ? .tls : .payload
-        return (layer, .next(next, payload))
     }
 }

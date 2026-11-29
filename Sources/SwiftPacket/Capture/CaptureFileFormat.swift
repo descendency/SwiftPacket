@@ -149,26 +149,75 @@ struct EndianReader: Sendable {
 
     mutating func seek(to newOffset: Int) { offset = newOffset }
 
+    /// One unaligned load at `offset` (relative to the start of `data`),
+    /// instead of a `Data` subscript — and its representation dispatch —
+    /// per byte. Callers have bounds-checked.
+    @inline(__always)
+    private func load<T: FixedWidthInteger>(_: T.Type, at byteOffset: Int) -> T {
+        data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: byteOffset, as: T.self) }
+    }
+
     mutating func u16() -> UInt16? {
         guard remaining >= 2 else { return nil }
-        let i = base + offset
         defer { offset += 2 }
-        return bigEndian
-            ? UInt16(data[i]) << 8 | UInt16(data[i + 1])
-            : UInt16(data[i + 1]) << 8 | UInt16(data[i])
+        let raw = load(UInt16.self, at: offset)
+        return bigEndian ? UInt16(bigEndian: raw) : UInt16(littleEndian: raw)
     }
 
     mutating func u32() -> UInt32? {
         guard remaining >= 4 else { return nil }
-        let i = base + offset
         defer { offset += 4 }
-        let b0 = UInt32(data[i])
-        let b1 = UInt32(data[i + 1])
-        let b2 = UInt32(data[i + 2])
-        let b3 = UInt32(data[i + 3])
-        return bigEndian
-            ? b0 << 24 | b1 << 16 | b2 << 8 | b3
-            : b3 << 24 | b2 << 16 | b1 << 8 | b0
+        let raw = load(UInt32.self, at: offset)
+        return bigEndian ? UInt32(bigEndian: raw) : UInt32(littleEndian: raw)
+    }
+
+    /// Reads `N` consecutive `UInt32`s with one buffer access — the fixed
+    /// fields of a pcap record header or pcapng Enhanced Packet Block — and
+    /// advances past them; `nil` (without advancing) if too few bytes remain.
+    @inline(__always)
+    private mutating func u32s(_ count: Int, into body: (UnsafeRawBufferPointer, Int, Bool) -> Void) -> Bool {
+        guard remaining >= 4 * count else { return false }
+        let start = offset
+        let big = bigEndian
+        data.withUnsafeBytes { body($0, start, big) }
+        offset += 4 * count
+        return true
+    }
+
+    @inline(__always)
+    private static func word(_ raw: UnsafeRawBufferPointer, _ at: Int, _ big: Bool) -> UInt32 {
+        let value = raw.loadUnaligned(fromByteOffset: at, as: UInt32.self)
+        return big ? UInt32(bigEndian: value) : UInt32(littleEndian: value)
+    }
+
+    /// Four `UInt32`s (a classic pcap record header) in one buffer access.
+    mutating func u32x4() -> (UInt32, UInt32, UInt32, UInt32)? {
+        var result: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
+        let ok = u32s(4) { raw, at, big in
+            result = (
+                Self.word(raw, at, big), Self.word(raw, at + 4, big),
+                Self.word(raw, at + 8, big), Self.word(raw, at + 12, big))
+        }
+        return ok ? result : nil
+    }
+
+    /// Five `UInt32`s (the fixed part of an Enhanced Packet Block body).
+    mutating func u32x5() -> (UInt32, UInt32, UInt32, UInt32, UInt32)? {
+        var result: (UInt32, UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0, 0)
+        let ok = u32s(5) { raw, at, big in
+            result = (
+                Self.word(raw, at, big), Self.word(raw, at + 4, big), Self.word(raw, at + 8, big),
+                Self.word(raw, at + 12, big), Self.word(raw, at + 16, big))
+        }
+        return ok ? result : nil
+    }
+
+    /// The four bytes at the cursor read big-endian (`asBigEndian`) or
+    /// little-endian, without advancing; `nil` if fewer than four remain.
+    func peekU32(asBigEndian: Bool) -> UInt32? {
+        guard remaining >= 4 else { return nil }
+        let raw = load(UInt32.self, at: offset)
+        return asBigEndian ? UInt32(bigEndian: raw) : UInt32(littleEndian: raw)
     }
 
     mutating func bytes(_ count: Int) -> Data? {
@@ -203,6 +252,10 @@ struct CaptureFileCursor: Sendable {
 
     let format: CaptureFileFormat
     private(set) var linkType: LinkType
+    /// Whether each packet's bytes are copied out (`true`) or returned as a
+    /// slice sharing the file's storage (`false`); see
+    /// ``CaptureFileReader/init(data:copiesPacketData:)``.
+    let copiesPacketData: Bool
 
     private var reader: EndianReader
     // Classic pcap state.
@@ -210,7 +263,8 @@ struct CaptureFileCursor: Sendable {
     // PcapNG state.
     private var interfaces: [Interface] = []
 
-    init(data: Data) throws {
+    init(data: Data, copiesPacketData: Bool = true) throws {
+        self.copiesPacketData = copiesPacketData
         guard let detected = CaptureFile.detectFormat(data) else {
             throw CaptureFileError.unrecognizedFormat
         }
@@ -264,15 +318,13 @@ struct CaptureFileCursor: Sendable {
     // MARK: - Classic pcap
 
     private mutating func nextClassic() -> CapturedPacket? {
-        guard reader.remaining >= 16 else { return nil }
-        guard let seconds = reader.u32(), let subseconds = reader.u32(),
-            let capturedLength = reader.u32(), let originalLength = reader.u32()
+        guard let (seconds, subseconds, capturedLength, originalLength) = reader.u32x4()
         else { return nil }
         guard let payload = reader.bytes(Int(capturedLength)) else { return nil }
 
         let timestamp = Double(seconds) + Double(subseconds) / classicFraction
         return CapturedPacket(
-            data: Data(payload),
+            data: copiesPacketData ? Data(payload) : payload,
             info: CaptureInfo(
                 timestamp: Date(timeIntervalSince1970: timestamp),
                 captureLength: Int(capturedLength),
@@ -294,15 +346,10 @@ struct CaptureFileCursor: Sendable {
     }
 
     private func peekBlockType() -> UInt32? {
-        guard reader.remaining >= 12 else { return nil }
-        let b = reader.data.startIndex + reader.offset
-        let d = reader.data
+        guard reader.remaining >= 12, let be = reader.peekU32(asBigEndian: true) else { return nil }
         // SHB magic 0x0A0D0D0A is palindromic across byte orders.
-        let be = UInt32(d[b]) << 24 | UInt32(d[b + 1]) << 16 | UInt32(d[b + 2]) << 8 | UInt32(d[b + 3])
         if be == 0x0A0D_0D0A { return be }
-        return reader.bigEndian
-            ? be
-            : (UInt32(d[b + 3]) << 24 | UInt32(d[b + 2]) << 16 | UInt32(d[b + 1]) << 8 | UInt32(d[b]))
+        return reader.bigEndian ? be : be.byteSwapped
     }
 
     private mutating func consumeNonPacketBlock() -> Bool {
@@ -358,10 +405,12 @@ struct CaptureFileCursor: Sendable {
                 }
             case 0x0000_0006:  // Enhanced Packet Block
                 emitted = Self.parseEnhancedPacket(
-                    &reader, bodyLength: bodyLength, interfaces: interfaces)
+                    &reader, bodyLength: bodyLength, interfaces: interfaces,
+                    copiesPacketData: copiesPacketData)
             case 0x0000_0003:  // Simple Packet Block
                 emitted = Self.parseSimplePacket(
-                    &reader, bodyLength: bodyLength, interfaces: interfaces)
+                    &reader, bodyLength: bodyLength, interfaces: interfaces,
+                    copiesPacketData: copiesPacketData)
             case 0x0A0D_0D0A:  // new Section Header Block: interfaces reset
                 interfaces.removeAll()
             default:
@@ -400,12 +449,12 @@ struct CaptureFileCursor: Sendable {
     }
 
     private static func parseEnhancedPacket(
-        _ reader: inout EndianReader, bodyLength: Int, interfaces: [Interface]
+        _ reader: inout EndianReader, bodyLength: Int, interfaces: [Interface],
+        copiesPacketData: Bool
     ) -> CapturedPacket? {
         let bodyStart = reader.offset
         guard bodyLength >= 20,
-            let interfaceID = reader.u32(), let tsHigh = reader.u32(), let tsLow = reader.u32(),
-            let capturedLength = reader.u32(), let originalLength = reader.u32(),
+            let (interfaceID, tsHigh, tsLow, capturedLength, originalLength) = reader.u32x5(),
             Int(capturedLength) <= bodyLength - 20,
             let payload = reader.bytes(Int(capturedLength))
         else { return nil }
@@ -448,7 +497,7 @@ struct CaptureFileCursor: Sendable {
         let seconds = Double(ticks) * (interface?.tickSeconds ?? 1e-6)
 
         return CapturedPacket(
-            data: Data(payload),
+            data: copiesPacketData ? Data(payload) : payload,
             info: CaptureInfo(
                 timestamp: Date(timeIntervalSince1970: seconds),
                 captureLength: Int(capturedLength),
@@ -460,14 +509,15 @@ struct CaptureFileCursor: Sendable {
     }
 
     private static func parseSimplePacket(
-        _ reader: inout EndianReader, bodyLength: Int, interfaces: [Interface]
+        _ reader: inout EndianReader, bodyLength: Int, interfaces: [Interface],
+        copiesPacketData: Bool
     ) -> CapturedPacket? {
         guard bodyLength >= 4, let originalLength = reader.u32() else { return nil }
         let available = bodyLength - 4
         let captured = Swift.min(Int(originalLength), Swift.max(0, available))
         guard let payload = reader.bytes(captured) else { return nil }
         return CapturedPacket(
-            data: Data(payload),
+            data: copiesPacketData ? Data(payload) : payload,
             info: CaptureInfo(
                 timestamp: Date(timeIntervalSince1970: 0),
                 captureLength: captured, originalLength: Int(originalLength)),
@@ -823,9 +873,26 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
         nextSynchronously()
     }
 
+    /// Every remaining packet in a file is "already available", so a batch is
+    /// simply the next `maxCount` packets, parsed under one lock.
+    func nextBatch(maxCount: Int) async throws -> [CapturedPacket]? {
+        nextBatchSynchronously(maxCount: max(1, maxCount))
+    }
+
     private func nextSynchronously() -> CapturedPacket? {
         lock.lock()
         defer { lock.unlock() }
         return cursor.next()
+    }
+
+    private func nextBatchSynchronously(maxCount: Int) -> [CapturedPacket]? {
+        lock.lock()
+        defer { lock.unlock() }
+        var batch: [CapturedPacket] = []
+        batch.reserveCapacity(maxCount)
+        while batch.count < maxCount, let packet = cursor.next() {
+            batch.append(packet)
+        }
+        return batch.isEmpty ? nil : batch
     }
 }

@@ -6,63 +6,93 @@ import Foundation
 /// Computing the checksum over a buffer that already contains its correct
 /// checksum yields `0`, which is the basis for verification.
 public func internetChecksum(_ data: Data) -> UInt16 {
-    var sum: UInt32 = 0
-    var index = data.startIndex
-    let end = data.endIndex
+    var accumulator = InternetChecksumAccumulator()
+    accumulator.update(data)
+    return accumulator.finalize()
+}
 
-    while index + 1 < end {
-        sum &+= UInt32(data[index]) << 8 | UInt32(data[index + 1])
-        index += 2
-    }
-    if index < end {  // trailing odd byte, padded with zero
-        sum &+= UInt32(data[index]) << 8
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) &+ (sum >> 16)
-    }
-    return ~UInt16(truncatingIfNeeded: sum)
+/// ``internetChecksum(_:)`` over a byte array, without wrapping it in `Data`.
+func internetChecksum(_ bytes: [UInt8]) -> UInt16 {
+    var accumulator = InternetChecksumAccumulator()
+    accumulator.update(bytes)
+    return accumulator.finalize()
 }
 
 /// The source and destination addresses of the enclosing network layer, used to
-/// build a transport-layer pseudo-header for TCP/UDP checksums.
-struct PseudoHeaderSource {
-    let source: Data
-    let destination: Data
-    let isIPv6: Bool
-}
+/// build a transport-layer pseudo-header for TCP/UDP checksums. Holds the
+/// addresses themselves, so deriving it allocates nothing.
+enum PseudoHeaderSource: Sendable {
+    case ipv4(source: IPv4Address, destination: IPv4Address)
+    case ipv6(source: IPv6Address, destination: IPv6Address)
 
-/// Builds the transport-checksum pseudo-header (12 bytes for IPv4, 40 for IPv6).
-func pseudoHeaderBytes(
-    _ source: PseudoHeaderSource,
-    protocolNumber: UInt8,
-    transportLength: Int
-) -> Data {
-    var writer = ByteWriter()
-    writer.writeBytes(source.source)
-    writer.writeBytes(source.destination)
-    if source.isIPv6 {
-        writer.writeUInt32(UInt32(transportLength))
-        writer.writeUInt8(0)
-        writer.writeUInt8(0)
-        writer.writeUInt8(0)
-        writer.writeUInt8(protocolNumber)
-    } else {
-        writer.writeUInt8(0)
-        writer.writeUInt8(protocolNumber)
-        writer.writeUInt16(UInt16(transportLength & 0xFFFF))
+    var isIPv6: Bool {
+        if case .ipv6 = self { return true }
+        return false
     }
-    return writer.data
+
+    /// Adds the pseudo-header (12 bytes for IPv4, 40 for IPv6) to `accumulator`.
+    func accumulate(
+        into accumulator: inout InternetChecksumAccumulator,
+        protocolNumber: UInt8, transportLength: Int
+    ) {
+        switch self {
+        case let .ipv4(source, destination):
+            accumulator.updateIPv4PseudoHeader(
+                source: source, destination: destination,
+                protocolNumber: protocolNumber, transportLength: transportLength & 0xFFFF)
+        case let .ipv6(source, destination):
+            accumulator.updateIPv6PseudoHeader(
+                source: source, destination: destination,
+                protocolNumber: protocolNumber, transportLength: transportLength)
+        }
+    }
 }
 
-/// Computes a transport checksum over the pseudo-header plus `segment` (the
-/// transport header — with its checksum field zeroed — followed by the payload).
+/// The checksum over `header` followed by the bytes already in `payload`
+/// (the serialized inner layers), without concatenating them.
+///
+/// `header` must have its checksum field zeroed. With `coveredLength`, only
+/// that many leading bytes of header + payload are summed (UDP-Lite).
+func internetChecksum(
+    header: Data, payload: SerializeBuffer, coveredLength: Int? = nil
+) -> UInt16 {
+    var accumulator = InternetChecksumAccumulator()
+    accumulate(header: header, payload: payload, coveredLength: coveredLength, into: &accumulator)
+    return accumulator.finalize()
+}
+
+/// The transport checksum over the pseudo-header, `header` (checksum field
+/// zeroed), and the bytes already in `payload`, without building any
+/// intermediate buffer.
 func transportChecksum(
     pseudo: PseudoHeaderSource,
     protocolNumber: UInt8,
     transportLength: Int,
-    segment: Data
+    header: Data,
+    payload: SerializeBuffer,
+    coveredLength: Int? = nil
 ) -> UInt16 {
-    var buffer = pseudoHeaderBytes(pseudo, protocolNumber: protocolNumber, transportLength: transportLength)
-    buffer.append(segment)
-    return internetChecksum(buffer)
+    var accumulator = InternetChecksumAccumulator()
+    pseudo.accumulate(
+        into: &accumulator, protocolNumber: protocolNumber, transportLength: transportLength)
+    accumulate(header: header, payload: payload, coveredLength: coveredLength, into: &accumulator)
+    return accumulator.finalize()
+}
+
+private func accumulate(
+    header: Data, payload: SerializeBuffer, coveredLength: Int?,
+    into accumulator: inout InternetChecksumAccumulator
+) {
+    let covered = coveredLength ?? (header.count + payload.count)
+    if covered >= header.count {
+        accumulator.update(header)
+    } else {
+        accumulator.update(header.prefix(max(0, covered)))
+        return
+    }
+    let fromPayload = min(covered - header.count, payload.count)
+    guard fromPayload > 0 else { return }
+    payload.withUnsafeBytes { raw in
+        accumulator.update(UnsafeRawBufferPointer(rebasing: raw[..<fromPayload]))
+    }
 }

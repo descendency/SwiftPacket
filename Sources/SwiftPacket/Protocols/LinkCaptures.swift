@@ -16,33 +16,36 @@ public struct LinuxSLL: Layer {
     public let protocolType: EtherType
     public let payload: Data
 
-    fileprivate let header: Data
-    public var layerContents: Data { header }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(16) }
     public var layerPayload: Data { payload }
 
     /// Concrete, non-boxing decode for ``StackDecoder``'s fast path.
     static func decodeValue(_ data: Data) throws -> (LinuxSLL, NextDecode) {
-        var reader = ByteReader(data)
-        let packetType = try reader.readUInt16()
-        let hardwareType = try reader.readUInt16()
-        let addressLength = Int(try reader.readUInt16())
-        let addressField = try reader.readBytes(8)
-        let protocolType = EtherType(rawValue: try reader.readUInt16())
+        try data.withByteReader { (reader: inout RawByteReader) -> (LinuxSLL, NextDecode) in
+            let packetType = try reader.readUInt16()
+            let hardwareType = try reader.readUInt16()
+            let addressLength = Int(try reader.readUInt16())
+            let addressField = try reader.readBytes(of: data, 8)
+            let protocolType = EtherType(rawValue: try reader.readUInt16())
 
-        let payload = reader.readRemaining()
-        let layer = LinuxSLL(
-            packetType: packetType,
-            hardwareType: hardwareType,
-            address: addressField.prefix(min(addressLength, 8)),
-            protocolType: protocolType,
-            payload: payload,
-            header: data.prefix(16)
-        )
+            let payload = reader.readRemaining(of: data)
+            let layer = LinuxSLL(
+                packetType: packetType,
+                hardwareType: hardwareType,
+                address: addressField.prefix(min(addressLength, 8)),
+                protocolType: protocolType,
+                payload: payload,
+                decodedBytes: data
+            )
 
-        if payload.isEmpty {
-            return (layer, .done)
+            if payload.isEmpty {
+                return (layer, .done)
+            }
+            return (layer, .next(etherNextLayerType(for: protocolType), payload))
         }
-        return (layer, .next(etherNextLayerType(for: protocolType), payload))
     }
 }
 
@@ -73,36 +76,39 @@ public struct LinuxSLL2: Layer {
     public let address: Data
     public let payload: Data
 
-    fileprivate let header: Data
-    public var layerContents: Data { header }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(20) }
     public var layerPayload: Data { payload }
 
     /// Concrete, non-boxing decode for ``StackDecoder``'s fast path.
     static func decodeValue(_ data: Data) throws -> (LinuxSLL2, NextDecode) {
-        var reader = ByteReader(data)
-        let protocolType = EtherType(rawValue: try reader.readUInt16())
-        _ = try reader.readUInt16()  // reserved (MBZ)
-        let interfaceIndex = try reader.readUInt32()
-        let hardwareType = try reader.readUInt16()
-        let packetType = try reader.readUInt8()
-        let addressLength = Int(try reader.readUInt8())
-        let addressField = try reader.readBytes(8)
+        try data.withByteReader { (reader: inout RawByteReader) -> (LinuxSLL2, NextDecode) in
+            let protocolType = EtherType(rawValue: try reader.readUInt16())
+            _ = try reader.readUInt16()  // reserved (MBZ)
+            let interfaceIndex = try reader.readUInt32()
+            let hardwareType = try reader.readUInt16()
+            let packetType = try reader.readUInt8()
+            let addressLength = Int(try reader.readUInt8())
+            let addressField = try reader.readBytes(of: data, 8)
 
-        let payload = reader.readRemaining()
-        let layer = LinuxSLL2(
-            protocolType: protocolType,
-            interfaceIndex: interfaceIndex,
-            hardwareType: hardwareType,
-            packetType: packetType,
-            address: addressField.prefix(min(addressLength, 8)),
-            payload: payload,
-            header: data.prefix(20)
-        )
+            let payload = reader.readRemaining(of: data)
+            let layer = LinuxSLL2(
+                protocolType: protocolType,
+                interfaceIndex: interfaceIndex,
+                hardwareType: hardwareType,
+                packetType: packetType,
+                address: addressField.prefix(min(addressLength, 8)),
+                payload: payload,
+                decodedBytes: data
+            )
 
-        if payload.isEmpty {
-            return (layer, .done)
+            if payload.isEmpty {
+                return (layer, .done)
+            }
+            return (layer, .next(etherNextLayerType(for: protocolType), payload))
         }
-        return (layer, .next(etherNextLayerType(for: protocolType), payload))
     }
 }
 

@@ -65,7 +65,7 @@ extension EAPOL: SerializableLayer {
             buffer.prepend(layerContents)
             return
         }
-        let bodyLen = options.fixLengths ? buffer.bytes.count : length
+        let bodyLen = options.fixLengths ? buffer.count : length
         var writer = ByteWriter(capacity: 4)
         writer.writeUInt8(version)
         writer.writeUInt8(packetType)
@@ -160,7 +160,7 @@ extension L2TP: SerializableLayer {
         if hasSequence { flags |= 0x0800 }
         if isPriority { flags |= 0x0100 }
         let headerLen = 6 + (hasLength ? 2 : 0) + (hasSequence ? 4 : 0)
-        let totalLen = options.fixLengths ? headerLen + buffer.bytes.count : Int(length ?? 0)
+        let totalLen = options.fixLengths ? headerLen + buffer.count : Int(length ?? 0)
 
         var writer = ByteWriter(capacity: headerLen)
         writer.writeUInt16(flags)
@@ -177,7 +177,7 @@ extension L2TP: SerializableLayer {
 
 extension PPPoE: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        let len = options.fixLengths ? buffer.bytes.count : length
+        let len = options.fixLengths ? buffer.count : length
         var writer = ByteWriter(capacity: 6)
         writer.writeUInt8(((version & 0x0F) << 4) | (type & 0x0F))
         writer.writeUInt8(code)
@@ -212,7 +212,7 @@ extension GTPv1: SerializableLayer {
         if protocolType { flags |= 0x10 }
         if hasSeq { flags |= 0x02 }
         if hasNPDU { flags |= 0x01 }
-        let msgLen = options.fixLengths ? (buffer.bytes.count + (hasOpt ? 4 : 0)) : Int(messageLength)
+        let msgLen = options.fixLengths ? (buffer.count + (hasOpt ? 4 : 0)) : Int(messageLength)
         var writer = ByteWriter(capacity: hasOpt ? 12 : 8)
         writer.writeUInt8(flags)
         writer.writeUInt8(messageType)
@@ -277,7 +277,7 @@ extension ESP: SerializableLayer {
         var writer = ByteWriter(capacity: 8)
         writer.writeUInt32(spi)
         writer.writeUInt32(sequenceNumber)
-        if buffer.bytes.isEmpty && !encrypted.isEmpty {
+        if buffer.isEmpty && !encrypted.isEmpty {
             writer.writeBytes(encrypted)
         }
         buffer.prepend(writer.data)
@@ -334,7 +334,6 @@ extension SCTP: SerializableLayer {
 
 extension UDPLite: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        let payload = buffer.bytes
         let coverage = checksumCoverage
         var writer = ByteWriter(capacity: 8)
         writer.writeUInt16(sourcePort)
@@ -348,12 +347,11 @@ extension UDPLite: SerializableLayer {
             guard let pseudo = context.pseudoHeader else {
                 throw SerializationError.missingNetworkLayerForChecksum
             }
-            var segment = header
-            segment.append(payload)
-            let coveredLen = (coverage == 0 || coverage >= segment.count) ? segment.count : max(8, coverage)
+            let total = header.count + buffer.count
+            let coveredLen = (coverage == 0 || coverage >= total) ? total : max(8, coverage)
             let computed = transportChecksum(
-                pseudo: pseudo, protocolNumber: 136,
-                transportLength: segment.count, segment: segment.prefix(coveredLen))
+                pseudo: pseudo, protocolNumber: 136, transportLength: total,
+                header: header, payload: buffer, coveredLength: coveredLen)
             checksumValue = computed == 0 ? 0xFFFF : computed
         } else {
             checksumValue = checksum
@@ -411,9 +409,7 @@ extension RUDP: SerializableLayer {
         var header = writer.data
         let cksum: UInt16
         if options.computeChecksums {
-            var full = header
-            full.append(buffer.bytes)
-            cksum = internetChecksum(full)
+            cksum = internetChecksum(header: header, payload: buffer)
         } else {
             cksum = checksum
         }
@@ -465,11 +461,11 @@ extension Dot11: SerializableLayer {
         var writer = ByteWriter(capacity: 26)
         writer.writeUInt16LE(fc)
         writer.writeUInt16LE(durationID)
-        if let a1 = address1 { writer.writeBytes(Data(a1.bytes)) }
-        if let a2 = address2 { writer.writeBytes(Data(a2.bytes)) }
-        if let a3 = address3 { writer.writeBytes(Data(a3.bytes)) }
+        if let a1 = address1 { writer.writeMACAddress(a1) }
+        if let a2 = address2 { writer.writeMACAddress(a2) }
+        if let a3 = address3 { writer.writeMACAddress(a3) }
         if let seq = sequenceControl { writer.writeUInt16LE(seq) }
-        if let a4 = address4 { writer.writeBytes(Data(a4.bytes)) }
+        if let a4 = address4 { writer.writeMACAddress(a4) }
         if let qos = qosControl { writer.writeUInt16LE(qos) }
         buffer.prepend(writer.data)
     }

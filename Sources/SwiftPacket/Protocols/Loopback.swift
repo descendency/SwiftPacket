@@ -8,21 +8,23 @@ public struct Loopback: Layer {
     public let family: UInt32
     public let payload: Data
 
-    fileprivate let header: Data
-    public var layerContents: Data { header }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(4) }
     public var layerPayload: Data { payload }
 
     /// Creates a BSD loopback header for packet crafting / serialization.
     public init(family: UInt32, payload: Data = Data()) {
         self.family = family
         self.payload = payload
-        self.header = Data()
+        self.decodedBytes = Data()
     }
 
-    fileprivate init(family: UInt32, payload: Data, header: Data) {
+    fileprivate init(family: UInt32, payload: Data, decodedBytes: Data) {
         self.family = family
         self.payload = payload
-        self.header = header
+        self.decodedBytes = decodedBytes
     }
 }
 
@@ -56,25 +58,26 @@ public struct LoopbackDecoder: LayerDecoder {
 extension Loopback {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
     static func decodeValue(_ data: Data) throws -> (Loopback, NextDecode) {
-        var reader = ByteReader(data)
-        let networkOrder = try reader.readUInt32()
-        let hostOrder = networkOrder.byteSwapped
+        try data.withByteReader { (reader: inout RawByteReader) -> (Loopback, NextDecode) in
+            let networkOrder = try reader.readUInt32()
+            let hostOrder = networkOrder.byteSwapped
 
-        let family: UInt32
-        if LoopbackDecoder.isRecognized(hostOrder) {
-            family = hostOrder
-        } else if LoopbackDecoder.isRecognized(networkOrder) {
-            family = networkOrder
-        } else {
-            family = hostOrder  // best effort; likely maps to Payload below
+            let family: UInt32
+            if LoopbackDecoder.isRecognized(hostOrder) {
+                family = hostOrder
+            } else if LoopbackDecoder.isRecognized(networkOrder) {
+                family = networkOrder
+            } else {
+                family = hostOrder  // best effort; likely maps to Payload below
+            }
+
+            let payload = reader.readRemaining(of: data)
+            let layer = Loopback(family: family, payload: payload, decodedBytes: data)
+
+            if payload.isEmpty {
+                return (layer, .done)
+            }
+            return (layer, .next(LoopbackDecoder.nextLayerType(for: family), payload))
         }
-
-        let payload = reader.readRemaining()
-        let layer = Loopback(family: family, payload: payload, header: data.prefix(4))
-
-        if payload.isEmpty {
-            return (layer, .done)
-        }
-        return (layer, .next(LoopbackDecoder.nextLayerType(for: family), payload))
     }
 }

@@ -97,29 +97,41 @@ ssize_t swiftpacket_afpacket_recv(int fd,
                                   size_t capacity,
                                   int timeout_milliseconds,
                                   swiftpacket_timestamp *timestamp) {
-    struct pollfd descriptor = {.fd = fd, .events = POLLIN, .revents = 0};
-    int ready = poll(&descriptor, 1, timeout_milliseconds);
-    if (ready < 0) {
-        return (errno == EINTR) ? 0 : -errno;  // treat EINTR as a timeout tick
-    }
-    if (ready == 0) {
-        return 0;  // timeout: no packet
-    }
-
     struct iovec iov = {.iov_base = buffer, .iov_len = capacity};
     uint8_t control[512];
     struct msghdr message;
-    memset(&message, 0, sizeof(message));
-    message.msg_iov = &iov;
-    message.msg_iovlen = 1;
-    message.msg_control = control;
-    message.msg_controllen = sizeof(control);
+    ssize_t received;
 
-    // MSG_TRUNC makes the return value the packet's original wire length
-    // even when it exceeded `capacity` — exactly pcap's caplen/len split.
-    ssize_t received = recvmsg(fd, &message, MSG_TRUNC | MSG_DONTWAIT);
-    if (received < 0) {
-        return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -errno;
+    // Try the non-blocking read first and poll only when the socket is
+    // empty, so a busy socket costs one syscall per packet instead of two.
+    for (int attempt = 0;; attempt++) {
+        memset(&message, 0, sizeof(message));
+        message.msg_iov = &iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control;
+        message.msg_controllen = sizeof(control);
+
+        // MSG_TRUNC makes the return value the packet's original wire length
+        // even when it exceeded `capacity` — exactly pcap's caplen/len split.
+        received = recvmsg(fd, &message, MSG_TRUNC | MSG_DONTWAIT);
+        if (received >= 0) {
+            break;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            return -errno;
+        }
+        if (attempt > 0) {
+            return 0;  // woke without data (or EINTR): treat as a timeout tick
+        }
+
+        struct pollfd descriptor = {.fd = fd, .events = POLLIN, .revents = 0};
+        int ready = poll(&descriptor, 1, timeout_milliseconds);
+        if (ready < 0) {
+            return (errno == EINTR) ? 0 : -errno;  // treat EINTR as a timeout tick
+        }
+        if (ready == 0) {
+            return 0;  // timeout: no packet
+        }
     }
 
     if (timestamp != NULL) {

@@ -11,8 +11,10 @@ public struct ICMPv4: Layer {
     public let restOfHeader: UInt32
     public let payload: Data
 
-    fileprivate let header: Data
-    public var layerContents: Data { header }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(8) }
     public var layerPayload: Data { payload }
 
     /// Creates an ICMPv4 header for packet crafting / serialization.
@@ -28,7 +30,7 @@ public struct ICMPv4: Layer {
         self.checksum = checksum
         self.restOfHeader = restOfHeader
         self.payload = payload
-        self.header = Data()
+        self.decodedBytes = Data()
     }
 
     /// Convenience initializer for an ICMPv4 Echo Request or Echo Reply.
@@ -49,14 +51,14 @@ public struct ICMPv4: Layer {
 
     fileprivate init(
         type: UInt8, code: UInt8, checksum: UInt16, restOfHeader: UInt32,
-        payload: Data, header: Data
+        payload: Data, decodedBytes: Data
     ) {
         self.type = type
         self.code = code
         self.checksum = checksum
         self.restOfHeader = restOfHeader
         self.payload = payload
-        self.header = header
+        self.decodedBytes = decodedBytes
     }
 
     public var isEchoRequest: Bool { type == 8 }
@@ -202,22 +204,23 @@ public struct ICMPv4Decoder: LayerDecoder {
 extension ICMPv4 {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
     static func decodeValue(_ data: Data) throws -> (ICMPv4, NextDecode) {
-        var reader = ByteReader(data)
-        let type = try reader.readUInt8()
-        let code = try reader.readUInt8()
-        let checksum = try reader.readUInt16()
-        let restOfHeader = try reader.readUInt32()
-        let payload = reader.readRemaining()
+        try data.withByteReader { (reader: inout RawByteReader) -> (ICMPv4, NextDecode) in
+            let type = try reader.readUInt8()
+            let code = try reader.readUInt8()
+            let checksum = try reader.readUInt16()
+            let restOfHeader = try reader.readUInt32()
+            let payload = reader.readRemaining(of: data)
 
-        let layer = ICMPv4(
-            type: type,
-            code: code,
-            checksum: checksum,
-            restOfHeader: restOfHeader,
-            payload: payload,
-            header: data.prefix(8)
-        )
-        return (layer, payload.isEmpty ? .done : .next(.payload, payload))
+            let layer = ICMPv4(
+                type: type,
+                code: code,
+                checksum: checksum,
+                restOfHeader: restOfHeader,
+                payload: payload,
+                decodedBytes: data
+            )
+            return (layer, payload.isEmpty ? .done : .next(.payload, payload))
+        }
     }
 }
 
@@ -230,8 +233,10 @@ public struct ICMPv6: Layer {
     public let checksum: UInt16
     public let payload: Data
 
-    fileprivate let header: Data
-    public var layerContents: Data { header }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(4) }
     public var layerPayload: Data { payload }
 
     /// Creates an ICMPv6 header for packet crafting / serialization.
@@ -240,15 +245,15 @@ public struct ICMPv6: Layer {
         self.code = code
         self.checksum = checksum
         self.payload = payload
-        self.header = Data()
+        self.decodedBytes = Data()
     }
 
-    fileprivate init(type: UInt8, code: UInt8, checksum: UInt16, payload: Data, header: Data) {
+    fileprivate init(type: UInt8, code: UInt8, checksum: UInt16, payload: Data, decodedBytes: Data) {
         self.type = type
         self.code = code
         self.checksum = checksum
         self.payload = payload
-        self.header = header
+        self.decodedBytes = decodedBytes
     }
 
     public var isEchoRequest: Bool { type == 128 }
@@ -386,19 +391,20 @@ public struct ICMPv6Decoder: LayerDecoder {
 extension ICMPv6 {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
     static func decodeValue(_ data: Data) throws -> (ICMPv6, NextDecode) {
-        var reader = ByteReader(data)
-        let type = try reader.readUInt8()
-        let code = try reader.readUInt8()
-        let checksum = try reader.readUInt16()
-        let payload = reader.readRemaining()
+        try data.withByteReader { (reader: inout RawByteReader) -> (ICMPv6, NextDecode) in
+            let type = try reader.readUInt8()
+            let code = try reader.readUInt8()
+            let checksum = try reader.readUInt16()
+            let payload = reader.readRemaining(of: data)
 
-        let layer = ICMPv6(
-            type: type,
-            code: code,
-            checksum: checksum,
-            payload: payload,
-            header: data.prefix(4)
-        )
-        return (layer, payload.isEmpty ? .done : .next(.payload, payload))
+            let layer = ICMPv6(
+                type: type,
+                code: code,
+                checksum: checksum,
+                payload: payload,
+                decodedBytes: data
+            )
+            return (layer, payload.isEmpty ? .done : .next(.payload, payload))
+        }
     }
 }

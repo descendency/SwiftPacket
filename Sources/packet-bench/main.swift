@@ -35,7 +35,7 @@ let registry = DecoderRegistry.standard
 // work.
 var sink: UInt64 = 0
 
-func time(_ label: String, _ body: () -> Void) -> Double {
+func time(_ label: String, iterations: Int = iterations, _ body: () -> Void) -> Double {
     let start = DispatchTime.now().uptimeNanoseconds
     body()
     let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start)
@@ -79,5 +79,139 @@ let fast = time("StackDecoder") {
 }
 
 print(String(format: "\nStackDecoder speedup: %.2fx", general / fast))
+
+// MARK: - Stream reassembly
+
+// Builds an Ethernet/IPv4/TCP frame carrying `payload` at sequence `seq`
+// (10.0.0.2:80 → 10.0.0.1:1234, ACK|PSH; checksums are not validated here).
+func tcpFrame(seq: UInt32, payload: [UInt8]) -> Data {
+    let total = 20 + 20 + payload.count
+    var bytes: [UInt8] = [0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x08, 0x00]
+    bytes += [0x45, 0x00, UInt8(total >> 8), UInt8(total & 0xFF), 0, 0, 0x40, 0x00, 0x40, 0x06, 0, 0]
+    bytes += [10, 0, 0, 2, 10, 0, 0, 1]
+    bytes += [0x00, 0x50, 0x04, 0xD2]
+    bytes += [UInt8(seq >> 24), UInt8((seq >> 16) & 0xFF), UInt8((seq >> 8) & 0xFF), UInt8(seq & 0xFF)]
+    bytes += [0, 0, 0, 1, 0x50, 0x18, 0xFF, 0xFF, 0, 0, 0, 0]
+    return Data(bytes + payload)
+}
+
+// One HTTP response with a ~1 MiB Content-Length body, delivered in-order as
+// 1400-byte segments. Exercises per-stream buffer growth in TCPReassembler and
+// HTTPStreamAssembler; this regresses to O(n²) if per-stream state is copied
+// out of its dictionary (or enum) before being appended to.
+let bodySize = (1 << 20) - 4096
+let response = Array("HTTP/1.1 200 OK\r\nContent-Length: \(bodySize)\r\n\r\n".utf8) + [UInt8](repeating: 0x61, count: bodySize)
+let segmentSize = 1400
+var streamPackets: [Packet] = []
+var seq: UInt32 = 1000
+for start in stride(from: 0, to: response.count, by: segmentSize) {
+    let chunk = Array(response[start..<min(start + segmentSize, response.count)])
+    streamPackets.append(Packet.decode(tcpFrame(seq: seq, payload: chunk), startingAt: .ethernet, using: registry))
+    seq &+= UInt32(chunk.count)
+}
+
+let streamStart = DispatchTime.now().uptimeNanoseconds
+let http = HTTPStreamAssembler()
+var bodyBytes = 0
+for packet in streamPackets {
+    for event in await http.process(packet) { bodyBytes += event.body.count }
+}
+let streamMs = Double(DispatchTime.now().uptimeNanoseconds - streamStart) / 1_000_000
+print(
+    "\nHTTPStreamAssembler: \(streamPackets.count) segments, \(bodyBytes) body bytes in "
+        + String(format: "%.1f ms (%.0f MB/s)", streamMs, Double(response.count) / streamMs / 1000))
+sink &+= UInt64(bodyBytes)
+
+// MARK: - Serialization and checksums
+
+// Crafting an Ethernet/IPv4/TCP packet with a 1400-byte payload and computed
+// checksums (the injection path), and validating a decoded segment's TCP
+// checksum (the monitoring path).
+let bulkPayload = Data((0..<1400).map { UInt8(truncatingIfNeeded: $0) })
+let craftedLayers: [any SerializableLayer] = [
+    Ethernet(destination: .broadcast, source: .zero, etherType: .ipv4),
+    IPv4(proto: .tcp, sourceAddress: IPv4Address(10, 0, 0, 1), destinationAddress: IPv4Address(10, 0, 0, 2)),
+    TCP(sourcePort: 1234, destinationPort: 80, sequenceNumber: 1, ack: true),
+    Payload(bulkPayload),
+]
+let serializeIterations = max(1, iterations / 10)
+var serialized = Data()
+print("")
+_ = time("serializeLayers", iterations: serializeIterations) {
+    for _ in 0..<serializeIterations {
+        serialized = try! serializeLayers(craftedLayers)
+        sink &+= UInt64(serialized.count)
+    }
+}
+let decodedBulk = Packet.decode(serialized, startingAt: .ethernet, using: registry)
+let bulkIP = decodedBulk.layer(IPv4.self)!
+let bulkTCP = decodedBulk.layer(TCP.self)!
+_ = time("TCP checksum", iterations: serializeIterations) {
+    for _ in 0..<serializeIterations {
+        if bulkTCP.isChecksumValid(source: bulkIP.sourceAddress, destination: bulkIP.destinationAddress) {
+            sink &+= 1
+        }
+    }
+}
+
+// MARK: - Capture read path
+
+// Per-packet overhead of the async capture sources (queue hop, continuation,
+// locking, copy-out) when reading a savefile: the same machinery as live
+// capture minus the kernel. 500k copies of `frame` in a temporary .pcap.
+let captureCount = 500_000
+let capturePath = FileManager.default.temporaryDirectory
+    .appendingPathComponent("packet-bench-\(getpid()).pcap").path
+do {
+    let writer = try PcapFileWriter(path: capturePath, linkType: .ethernet)
+    let info = CaptureInfo(timestamp: Date(), captureLength: frame.count, originalLength: frame.count)
+    for _ in 0..<captureCount {
+        writer.write(CapturedPacket(data: frame, info: info, linkType: .ethernet))
+    }
+    writer.close()
+}
+defer { try? FileManager.default.removeItem(atPath: capturePath) }
+
+func timeCapture(_ label: String, _ body: () async throws -> Int) async rethrows {
+    let start = DispatchTime.now().uptimeNanoseconds
+    let count = try await body()
+    let perPacket = Double(DispatchTime.now().uptimeNanoseconds - start) / Double(count)
+    let padded = label.padding(toLength: 30, withPad: " ", startingAt: 0)
+    print("\(padded) \(String(format: "%8.1f", perPacket)) ns/packet   (\(count) packets)")
+}
+
+print("")
+// Accumulate locally: touching the top-level `sink` (a main-actor global)
+// from inside the loop would add an actor hop per packet to the measurement.
+try await timeCapture("PcapFileReader") {
+    var count = 0
+    var bytes = 0
+    for try await packet in try PcapFileReader(path: capturePath).packets() {
+        count += 1
+        bytes &+= packet.data.count
+    }
+    return count &+ (bytes == .min ? 1 : 0)
+}
+try await timeCapture("CaptureFileReader") {
+    var count = 0
+    var bytes = 0
+    for try await packet in try CaptureFileReader(contentsOf: URL(fileURLWithPath: capturePath)).packets() {
+        count += 1
+        bytes &+= packet.data.count
+    }
+    return count &+ (bytes == .min ? 1 : 0)
+}
+try await timeCapture("CaptureFileReader (no copy)") {
+    var count = 0
+    var bytes = 0
+    let reader = try CaptureFileReader(
+        contentsOf: URL(fileURLWithPath: capturePath), copiesPacketData: false)
+    for try await packet in reader.packets() {
+        count += 1
+        bytes &+= packet.data.count
+    }
+    return count &+ (bytes == .min ? 1 : 0)
+}
+
 // Keep `sink` observable so nothing is optimized away.
 if sink == .max { print("unreachable \(sink)") }

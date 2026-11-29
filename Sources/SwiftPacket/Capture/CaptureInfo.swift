@@ -14,7 +14,15 @@ public enum PacketDirection: Sendable, Hashable {
 /// `struct pcap_pkthdr` plus optional pcapng Enhanced Packet Block metadata.
 public struct CaptureInfo: Hashable, Sendable {
     /// The time the packet was captured.
-    public let timestamp: Date
+    public var timestamp: Date { Date(timeIntervalSinceReferenceDate: referenceInterval) }
+
+    /// `timestamp` as stored by `Date` itself (seconds since 2001-01-01), so
+    /// the round trip through ``timestamp`` is exact. Storing the plain
+    /// `Double` rather than a `Date` gives `CaptureInfo` — and so
+    /// ``CapturedPacket`` — a layout fixed at compile time: `Date` is a
+    /// resilient Foundation type, which forced every copy, move, and
+    /// `Optional` wrap of a packet through generic value-witness calls.
+    private let referenceInterval: TimeInterval
 
     /// The number of bytes actually captured and present in the packet data.
     /// This is less than ``originalLength`` when a snapshot length truncated
@@ -45,7 +53,7 @@ public struct CaptureInfo: Hashable, Sendable {
         comment: String? = nil,
         direction: PacketDirection? = nil
     ) {
-        self.timestamp = timestamp
+        self.referenceInterval = timestamp.timeIntervalSinceReferenceDate
         self.captureLength = captureLength
         self.originalLength = originalLength
         self.interfaceID = interfaceID

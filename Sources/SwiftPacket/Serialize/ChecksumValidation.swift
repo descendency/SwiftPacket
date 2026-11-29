@@ -7,17 +7,46 @@ import Foundation
 // can validate checksums on every packet at minimal cost.
 
 /// Zero-allocation streaming RFC 1071 Internet checksum accumulator.
+///
+/// The one's-complement sum of 16-bit words doesn't depend on which 16-bit
+/// lane of a wider word each one sits in, so bytes are summed eight at a time
+/// as big-endian `UInt64` lanes with end-around carry, then folded to 16 bits
+/// in ``finalize()``. A 64-bit accumulator with end-around carry also cannot
+/// overflow, however long the input (a 32-bit sum of 16-bit words silently
+/// wrapped past ~128 KiB, e.g. TSO/GRO-coalesced segments or jumbograms).
+///
+/// Input split across `update` calls at odd offsets is handled by carrying
+/// the pending byte, so callers can stream header, pseudo-header and payload
+/// separately.
 struct InternetChecksumAccumulator {
-    private var sum: UInt32 = 0
+    private var sum: UInt64 = 0
     private var pendingByte: UInt8 = 0
     private var hasPendingByte = false
 
+    /// One's-complement add: wraps the carry back into bit 0.
+    @inline(__always)
+    private mutating func add(_ value: UInt64) {
+        let (partial, overflow) = sum.addingReportingOverflow(value)
+        sum = partial &+ (overflow ? 1 : 0)
+    }
+
     mutating func update(uint16 value: UInt16) {
         if hasPendingByte {
-            sum &+= UInt32(pendingByte) << 8 | UInt32(value >> 8)
+            add(UInt64(pendingByte) << 8 | UInt64(value >> 8))
             pendingByte = UInt8(value & 0xFF)
         } else {
-            sum &+= UInt32(value)
+            add(UInt64(value))
+        }
+    }
+
+    /// Adds eight bytes in network order (e.g. half of an IPv6 address).
+    mutating func update(uint64 value: UInt64) {
+        if hasPendingByte {
+            withUnsafeBytes(of: value.bigEndian) { raw in
+                update(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), count: 8)
+            }
+        } else {
+            add(value)
         }
     }
 
@@ -37,16 +66,47 @@ struct InternetChecksumAccumulator {
         }
     }
 
+    mutating func update(_ raw: UnsafeRawBufferPointer) {
+        guard let base = raw.baseAddress, raw.count > 0 else { return }
+        update(base.assumingMemoryBound(to: UInt8.self), count: raw.count)
+    }
+
     mutating func update(_ ptr: UnsafePointer<UInt8>, count: Int) {
         guard count > 0 else { return }
         var index = 0
         if hasPendingByte {
-            sum &+= UInt32(pendingByte) << 8 | UInt32(ptr[0])
+            add(UInt64(pendingByte) << 8 | UInt64(ptr[0]))
             hasPendingByte = false
             index = 1
         }
+        let raw = UnsafeRawPointer(ptr)
+        // Four independent accumulators per 32-byte stride hide the carry
+        // chain latency; they're combined (with end-around carry) after.
+        if count - index >= 32 {
+            var a: UInt64 = 0, b: UInt64 = 0, c: UInt64 = 0, d: UInt64 = 0
+            var ca: UInt64 = 0, cb: UInt64 = 0, cc: UInt64 = 0, cd: UInt64 = 0
+            while index + 32 <= count {
+                let (ra, oa) = a.addingReportingOverflow(
+                    UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: index, as: UInt64.self)))
+                let (rb, ob) = b.addingReportingOverflow(
+                    UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: index + 8, as: UInt64.self)))
+                let (rc, oc) = c.addingReportingOverflow(
+                    UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: index + 16, as: UInt64.self)))
+                let (rd, od) = d.addingReportingOverflow(
+                    UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: index + 24, as: UInt64.self)))
+                a = ra; b = rb; c = rc; d = rd
+                ca &+= oa ? 1 : 0; cb &+= ob ? 1 : 0; cc &+= oc ? 1 : 0; cd &+= od ? 1 : 0
+                index += 32
+            }
+            add(a); add(b); add(c); add(d)
+            add(ca &+ cb &+ cc &+ cd)
+        }
+        while index + 8 <= count {
+            add(UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: index, as: UInt64.self)))
+            index += 8
+        }
         while index + 1 < count {
-            sum &+= UInt32(ptr[index]) << 8 | UInt32(ptr[index + 1])
+            add(UInt64(ptr[index]) << 8 | UInt64(ptr[index + 1]))
             index += 2
         }
         if index < count {
@@ -69,8 +129,11 @@ struct InternetChecksumAccumulator {
     mutating func updateIPv6PseudoHeader(
         source: IPv6Address, destination: IPv6Address, protocolNumber: UInt8, transportLength: Int
     ) {
-        update(source.bytes)
-        update(destination.bytes)
+        // Address halves directly: no `bytes` array allocation per call.
+        update(uint64: source.high)
+        update(uint64: source.low)
+        update(uint64: destination.high)
+        update(uint64: destination.low)
         let len = UInt32(truncatingIfNeeded: transportLength)
         update(uint16: UInt16(len >> 16))
         update(uint16: UInt16(len & 0xFFFF))
@@ -80,10 +143,12 @@ struct InternetChecksumAccumulator {
     func finalize() -> UInt16 {
         var total = sum
         if hasPendingByte {
-            total &+= UInt32(pendingByte) << 8
+            let (partial, overflow) = total.addingReportingOverflow(UInt64(pendingByte) << 8)
+            total = partial &+ (overflow ? 1 : 0)
         }
+        // Fold 64 → 16 bits with end-around carry.
         while total > 0xFFFF {
-            total = (total & 0xFFFF) + (total >> 16)
+            total = (total & 0xFFFF) &+ (total >> 16)
         }
         return ~UInt16(truncatingIfNeeded: total)
     }

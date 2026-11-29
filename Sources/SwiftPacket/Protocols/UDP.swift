@@ -11,8 +11,10 @@ public struct UDP: Layer {
     public let checksum: UInt16
     public let payload: Data
 
-    fileprivate let header: Data
-    public var layerContents: Data { header }
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(8) }
     public var layerPayload: Data { payload }
 
     /// Creates a UDP header for packet crafting / serialization.
@@ -28,19 +30,19 @@ public struct UDP: Layer {
         self.length = length ?? (8 + payload.count)
         self.checksum = checksum
         self.payload = payload
-        self.header = Data()
+        self.decodedBytes = Data()
     }
 
     fileprivate init(
         sourcePort: UInt16, destinationPort: UInt16, length: Int,
-        checksum: UInt16, payload: Data, header: Data
+        checksum: UInt16, payload: Data, decodedBytes: Data
     ) {
         self.sourcePort = sourcePort
         self.destinationPort = destinationPort
         self.length = length
         self.checksum = checksum
         self.payload = payload
-        self.header = header
+        self.decodedBytes = decodedBytes
     }
 }
 
@@ -89,31 +91,32 @@ public struct UDPDecoder: LayerDecoder {
 extension UDP {
     /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
     static func decodeValue(_ data: Data) throws -> (UDP, NextDecode) {
-        var reader = ByteReader(data)
-        let sourcePort = try reader.readUInt16()
-        let destinationPort = try reader.readUInt16()
-        let length = Int(try reader.readUInt16())
-        let checksum = try reader.readUInt16()
+        try data.withByteReader { (reader: inout RawByteReader) -> (UDP, NextDecode) in
+            let sourcePort = try reader.readUInt16()
+            let destinationPort = try reader.readUInt16()
+            let length = Int(try reader.readUInt16())
+            let checksum = try reader.readUInt16()
 
-        let base = data.startIndex
-        let available = data.count
-        let end = (length >= 8 && length <= available) ? base + length : data.endIndex
-        let payload = data[(base + 8)..<end]
+            let base = data.startIndex
+            let available = data.count
+            let end = (length >= 8 && length <= available) ? base + length : data.endIndex
+            let payload = data[(base + 8)..<end]
 
-        let layer = UDP(
-            sourcePort: sourcePort,
-            destinationPort: destinationPort,
-            length: length,
-            checksum: checksum,
-            payload: payload,
-            header: data.prefix(8)
-        )
+            let layer = UDP(
+                sourcePort: sourcePort,
+                destinationPort: destinationPort,
+                length: length,
+                checksum: checksum,
+                payload: payload,
+                decodedBytes: data
+            )
 
-        if payload.isEmpty {
-            return (layer, .done)
+            if payload.isEmpty {
+                return (layer, .done)
+            }
+            let next = UDPDecoder.nextLayerType(
+                source: sourcePort, destination: destinationPort, payload: payload)
+            return (layer, .next(next, payload))
         }
-        let next = UDPDecoder.nextLayerType(
-            source: sourcePort, destination: destinationPort, payload: payload)
-        return (layer, .next(next, payload))
     }
 }

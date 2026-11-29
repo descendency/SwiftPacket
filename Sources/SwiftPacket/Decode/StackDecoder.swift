@@ -58,24 +58,27 @@ public struct DecodedStack: Sendable {
 
     /// Clears every slot for reuse, keeping array capacity.
     public mutating func reset() {
-        ethernet = nil
-        loopback = nil
-        vlan = nil
-        innerVLAN = nil
-        linuxSLL = nil
-        linuxSLL2 = nil
-        ipv4 = nil
-        ipv6 = nil
-        outerIPv4 = nil
-        outerIPv6 = nil
-        arp = nil
-        tcp = nil
-        udp = nil
-        icmpv4 = nil
-        icmpv6 = nil
-        payload = nil
-        decodeFailure = nil
-        overflow.removeAll(keepingCapacity: true)
+        // Only clear slots that hold a value. A typical packet fills two or
+        // three of these, and assigning `nil` to an occupied-or-not slot runs
+        // a generic, metadata-driven destroy of the old value every time.
+        if ethernet != nil { ethernet = nil }
+        if loopback != nil { loopback = nil }
+        if vlan != nil { vlan = nil }
+        if innerVLAN != nil { innerVLAN = nil }
+        if linuxSLL != nil { linuxSLL = nil }
+        if linuxSLL2 != nil { linuxSLL2 = nil }
+        if ipv4 != nil { ipv4 = nil }
+        if ipv6 != nil { ipv6 = nil }
+        if outerIPv4 != nil { outerIPv4 = nil }
+        if outerIPv6 != nil { outerIPv6 = nil }
+        if arp != nil { arp = nil }
+        if tcp != nil { tcp = nil }
+        if udp != nil { udp = nil }
+        if icmpv4 != nil { icmpv4 = nil }
+        if icmpv6 != nil { icmpv6 = nil }
+        if payload != nil { payload = nil }
+        if decodeFailure != nil { decodeFailure = nil }
+        if !overflow.isEmpty { overflow.removeAll(keepingCapacity: true) }
         layerTypes.removeAll(keepingCapacity: true)
         lastIPVersion = 0
         resolvedIPv6Protocol = nil
@@ -477,7 +480,7 @@ public struct StackDecoder: Sendable {
             do {
                 next = try step(type, current, into: &stack)
             } catch {
-                let failure = DecodeFailure(unconsumed: current, reason: String(describing: error))
+                let failure = DecodeFailure(unconsumed: current, error: error)
                 stack.decodeFailure = failure
                 stack.record(.decodeFailure)
                 return

@@ -95,7 +95,7 @@ public actor SSHStreamAssembler {
             if delivery.isEnd {
                 states[delivery.stream] = nil
             } else {
-                var dropped = states[delivery.stream] ?? StreamState(lastActivity: now)
+                var dropped = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
                 dropped.phase = .done
                 dropped.buffer = Data()
                 dropped.lastActivity = now
@@ -104,7 +104,7 @@ public actor SSHStreamAssembler {
             return []
         }
 
-        var state = states[delivery.stream] ?? StreamState(lastActivity: now)
+        var state = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
         state.lastActivity = now
 
         if case .done = state.phase {

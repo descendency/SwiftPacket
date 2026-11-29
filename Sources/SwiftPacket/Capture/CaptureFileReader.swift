@@ -22,6 +22,9 @@ import Foundation
 public final class CaptureFileReader: PacketSource, Sendable {
     private let data: Data
     private let engine: StreamingCaptureEngine
+    /// The pcapng metadata blocks, scanned once on first access (each
+    /// property used to rescan the whole file every time it was read).
+    private let metadata = MetadataCache()
 
     /// The container format detected for this file.
     public let format: CaptureFileFormat
@@ -42,41 +45,55 @@ public final class CaptureFileReader: PacketSource, Sendable {
     /// including `if_name`, `if_description`, `if_os`, and `if_tsresol`
     /// (empty for classic `.pcap`).
     public var interfaceDescriptions: [PcapNGInterfaceDescription] {
-        guard format == .pcapng else { return [] }
-        return (try? CaptureFile.readPcapNGFullMetadata(data).interfaceDescriptions) ?? []
+        pcapNGMetadata?.interfaceDescriptions ?? []
     }
 
     /// All Interface Statistics Blocks (ISB) present in a pcapng file
     /// (empty for classic `.pcap`).
     public var interfaceStatistics: [PcapNGInterfaceStatistics] {
-        guard format == .pcapng else { return [] }
-        return (try? CaptureFile.readPcapNGFullMetadata(data).interfaceStatistics) ?? []
+        pcapNGMetadata?.interfaceStatistics ?? []
     }
 
     /// All Name Resolution Block (NRB) host records present in a pcapng file
     /// (empty for classic `.pcap`).
     public var nameRecords: [PcapNGNameRecord] {
-        guard format == .pcapng else { return [] }
-        return (try? CaptureFile.readPcapNGMetadata(data).nameRecords) ?? []
+        pcapNGMetadata?.nameRecords ?? []
     }
 
     /// All Decryption Secrets Blocks (DSB) present in a pcapng file (such as
     /// embedded TLS key logs; empty for classic `.pcap`).
     public var decryptionSecrets: [PcapNGDecryptionSecrets] {
-        guard format == .pcapng else { return [] }
-        return (try? CaptureFile.readPcapNGMetadata(data).decryptionSecrets) ?? []
+        pcapNGMetadata?.decryptionSecrets ?? []
+    }
+
+    /// Every pcapng metadata block, from a single scan cached on first use;
+    /// `nil` for classic pcap or if the scan fails.
+    private var pcapNGMetadata: PcapNGMetadata? {
+        guard format == .pcapng else { return nil }
+        return metadata.value { try? CaptureFile.readPcapNGFullMetadata(data) }
     }
 
     /// Opens the capture file at `url` using memory mapping.
+    ///
+    /// - Parameter copiesPacketData: See ``init(data:copiesPacketData:)``.
     /// - Throws: ``CaptureFileError`` if the format is unrecognized or the
     ///   header is truncated.
-    public convenience init(contentsOf url: URL) throws {
-        try self.init(data: Data(contentsOf: url, options: .mappedIfSafe))
+    public convenience init(contentsOf url: URL, copiesPacketData: Bool = true) throws {
+        try self.init(
+            data: Data(contentsOf: url, options: .mappedIfSafe), copiesPacketData: copiesPacketData)
     }
 
     /// Opens an in-memory capture buffer for streaming.
-    public init(data: Data) throws {
-        let cursor = try CaptureFileCursor(data: data)
+    ///
+    /// - Parameter copiesPacketData: With the default `true`, each packet's
+    ///   ``CapturedPacket/data`` is a fresh copy whose indices start at 0.
+    ///   Pass `false` to skip that per-packet allocation and copy: `data` is
+    ///   then a slice sharing the capture's (memory-mapped) storage, so
+    ///   **index it from `data.startIndex`, not 0**, and note that retaining
+    ///   any packet keeps the whole capture buffer alive. The library's own
+    ///   decoders handle slices.
+    public init(data: Data, copiesPacketData: Bool = true) throws {
+        let cursor = try CaptureFileCursor(data: data, copiesPacketData: copiesPacketData)
         self.data = data
         self.format = cursor.format
         self.engine = StreamingCaptureEngine(cursor: cursor)
@@ -84,5 +101,22 @@ public final class CaptureFileReader: PacketSource, Sendable {
 
     public func packets() -> PacketSequence {
         PacketSequence(engine: engine)
+    }
+}
+
+/// A lazily computed, thread-safe, compute-once value.
+private final class MetadataCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var computed = false
+    private var stored: PcapNGMetadata?
+
+    func value(_ compute: () -> PcapNGMetadata?) -> PcapNGMetadata? {
+        lock.lock()
+        defer { lock.unlock() }
+        if !computed {
+            stored = compute()
+            computed = true
+        }
+        return stored
     }
 }

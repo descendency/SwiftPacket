@@ -21,7 +21,8 @@ import Foundation
 /// - For live captures, `pcap_get_selectable_fd` is paired with a self-pipe
 ///   (`pipe` + `poll`) so cancellation or `close()` wakes an idle interface in
 ///   microseconds instead of waiting out libpcap's read timeout, in addition to
-///   calling `pcap_breakloop`.
+///   calling `pcap_breakloop`. The handle is put in non-blocking mode, so reads
+///   drain libpcap's buffer directly and `poll` runs only once it is empty.
 /// - Closing happens once, either after the read loop ends or in `deinit`.
 ///   Because each queued read block retains `self`, `deinit` cannot run while a
 ///   read is in flight, so closing never races a read.
@@ -41,6 +42,10 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// Self-pipe fds used to wake `poll()` immediately on cancellation/close.
     private var wakeReadFD: Int32 = -1
     private var wakeWriteFD: Int32 = -1
+    /// Whether the live handle is in non-blocking mode. Then reads are tried
+    /// first and `poll()` runs only when the buffer is empty, rather than a
+    /// `poll()` syscall before every packet. Set once in `init`.
+    private let nonBlocking: Bool
 
     /// The link-layer type reported by the handle.
     var linkType: LinkType {
@@ -55,6 +60,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         self._linkType = LinkType(rawValue: pcap_datalink(handle))
         self.queue = DispatchQueue(label: "com.swiftpacket.capture")
 
+        var nonBlocking = false
         if isLive {
             let sfd = pcap_get_selectable_fd(handle)
             self.selectableFD = sfd
@@ -65,11 +71,18 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                     _ = fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK)
                     self.wakeReadFD = fds[0]
                     self.wakeWriteFD = fds[1]
+                    // Only with a pollable fd and a wake pipe: otherwise an
+                    // empty non-blocking read would have nothing to wait on.
+                    // On failure, stay in blocking mode (reads wait out the
+                    // capture timeout, as before).
+                    var errbuf = [CChar](repeating: 0, count: Int(PCAP_ERRBUF_SIZE))
+                    nonBlocking = pcap_setnonblock(handle, 1, &errbuf) == 0
                 }
             }
         } else {
             self.selectableFD = -1
         }
+        self.nonBlocking = nonBlocking
     }
 
     deinit {
@@ -301,33 +314,52 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         }
     }
 
-    /// Waits on `[selectableFD, wakeReadFD]` using `poll` when live-capturing
-    /// so cancellation wakes an idle interface in microseconds (SP-26).
-    /// Returns `false` if stop/close was requested while waiting.
-    private func waitReadableIfLive() -> Bool {
-        guard isLive, selectableFD >= 0 else { return !(isStopRequested || isClosed) }
+    /// Whether a stop or close has been requested — one lock acquisition.
+    private var shouldStop: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopRequested || closed
+    }
+
+    /// Called only when a non-blocking read found nothing buffered: waits on
+    /// `[selectableFD, wakeReadFD]` so new traffic resumes reading promptly
+    /// and cancellation wakes an idle interface in microseconds (SP-26).
+    /// Returns `false` if stop/close was requested.
+    private func waitForTraffic() -> Bool {
         lock.lock()
         let rfd = wakeReadFD
         let stopped = stopRequested || closed
         lock.unlock()
-        if stopped { return false }
-        guard rfd >= 0 else { return true }
+        if stopped || rfd < 0 { return !stopped }
 
-        var fds: [pollfd] = [
+        // Stack storage: no per-wait array allocation.
+        var fds = (
             pollfd(fd: selectableFD, events: Int16(POLLIN), revents: 0),
-            pollfd(fd: rfd, events: Int16(POLLIN), revents: 0),
-        ]
+            pollfd(fd: rfd, events: Int16(POLLIN), revents: 0)
+        )
         // Bounded 50ms timeout so BSD BPF read timeouts still flush buffered
         // packets even when BIOCIMMEDIATE is off, while wakeReadFD wakes in µs.
-        _ = poll(&fds, nfds_t(fds.count), 50)
-        return !(isStopRequested || isClosed)
+        _ = withUnsafeMutablePointer(to: &fds) { pair in
+            pair.withMemoryRebound(to: pollfd.self, capacity: 2) { poll($0, 2, 50) }
+        }
+        return !shouldStop
     }
+
+    /// Handles a read that produced no packet (`pcap_next_ex`/`pcap_dispatch`
+    /// returning 0): a non-blocking handle waits for traffic; a blocking one
+    /// already waited out its timeout inside libpcap. Returns `false` to stop.
+    private func idle() -> Bool {
+        nonBlocking ? waitForTraffic() : !shouldStop
+    }
+
+    // The read loops below run only on `queue`, the same queue `setDatalink`
+    // writes `_linkType` on, so they read it without taking the lock.
 
     /// Runs on `queue`. Loops past live-capture timeouts until it produces a
     /// packet, reaches the end of the source, or is asked to stop.
     private func readOne() throws -> CapturedPacket? {
         while true {
-            if !waitReadableIfLive() { return nil }
+            if shouldStop { return nil }
 
             var headerPtr: UnsafeMutablePointer<pcap_pkthdr>?
             var dataPtr: UnsafePointer<UInt8>?
@@ -342,10 +374,10 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                 return CapturedPacket(
                     data: bytes,
                     info: CaptureInfo(header),
-                    linkType: linkType
+                    linkType: _linkType
                 )
-            case 0:  // live-capture timeout: no packet yet, keep waiting
-                continue
+            case 0:  // nothing buffered (non-blocking) or live timeout: wait
+                if !idle() { return nil }
             case -2:  // PCAP_ERROR_BREAK: end of a savefile, or pcap_breakloop
                 return nil
             default:  // -1 PCAP_ERROR and anything else
@@ -359,7 +391,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         _ body: (borrowing BorrowedPacketView) throws -> R
     ) throws -> R? {
         while true {
-            if !waitReadableIfLive() { return nil }
+            if shouldStop { return nil }
 
             var headerPtr: UnsafeMutablePointer<pcap_pkthdr>?
             var dataPtr: UnsafePointer<UInt8>?
@@ -373,11 +405,11 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                 let view = BorrowedPacketView(
                     buffer: buf,
                     info: CaptureInfo(header),
-                    linkType: linkType
+                    linkType: _linkType
                 )
                 return try body(view)
             case 0:
-                continue
+                if !idle() { return nil }
             case -2:
                 return nil
             default:
@@ -388,11 +420,11 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     }
 
     private func readBatch(maxCount: Int) throws -> [CapturedPacket]? {
-        let collector = PcapBatchCollector(capacity: min(maxCount, 256), linkType: linkType)
+        let collector = PcapBatchCollector(capacity: min(maxCount, 256), linkType: _linkType)
         let cnt = Int32(min(maxCount, Int(Int32.max)))
 
         while true {
-            if !waitReadableIfLive() {
+            if shouldStop {
                 return collector.packets.isEmpty ? nil : collector.packets
             }
 
@@ -413,7 +445,8 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                 if !collector.packets.isEmpty {
                     return collector.packets
                 }
-                // Live read timeout with 0 packets: keep waiting until stopped or packets arrive.
+                // Nothing buffered yet: wait until packets arrive or we're stopped.
+                if !idle() { return nil }
                 continue
             }
             if status == -2 {  // PCAP_ERROR_BREAK
@@ -422,12 +455,6 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
             let text = pcap_geterr(handle).map { String(cString: $0) } ?? "pcap_dispatch error"
             throw PcapError(message: text, code: status)
         }
-    }
-
-    private var isStopRequested: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return stopRequested
     }
 
     private var isClosed: Bool {

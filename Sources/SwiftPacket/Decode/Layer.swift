@@ -49,11 +49,38 @@ public struct DecodeFailure: Layer {
     public let unconsumed: Data
 
     /// A human-readable description of the decoding error.
-    public let reason: String
+    ///
+    /// Rendered on first access rather than at decode time: formatting the
+    /// error is the most expensive part of handling a malformed packet, and
+    /// most consumers never read it.
+    public var reason: String {
+        switch cause {
+        case let .text(text): return text
+        case let .decoding(error): return error.description
+        }
+    }
+
+    private enum Cause: Sendable {
+        case text(String)
+        case decoding(DecodingError)
+    }
+
+    private let cause: Cause
 
     public init(unconsumed: Data, reason: String) {
         self.unconsumed = unconsumed
-        self.reason = reason
+        self.cause = .text(reason)
+    }
+
+    /// Records `error` without formatting it; ``reason`` renders it on demand
+    /// (identically to `String(describing: error)`).
+    init(unconsumed: Data, error: any Error) {
+        self.unconsumed = unconsumed
+        if let decoding = error as? DecodingError {
+            self.cause = .decoding(decoding)
+        } else {
+            self.cause = .text(String(describing: error))
+        }
     }
 
     public var layerContents: Data { unconsumed }

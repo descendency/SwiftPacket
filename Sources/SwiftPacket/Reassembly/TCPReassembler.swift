@@ -177,7 +177,10 @@ struct TCPReassemblerCore: Sendable {
         else { return [] }
 
         let key = TCPStreamKey(network: network, transport: transport)
-        var stream = streams[key] ?? HalfStream(lastActivity: now)
+        // Take the stream out (not a copy) so `buffered` stays uniquely
+        // referenced and is mutated in place; both branches below write back
+        // or drop it.
+        var stream = streams.removeValue(forKey: key) ?? HalfStream(lastActivity: now)
         stream.lastActivity = now
 
         let deliveries = ingest(into: &stream, key: key, tcp: tcp)
@@ -353,14 +356,19 @@ struct TCPReassemblerCore: Sendable {
         var out: [TCPSegmentDelivery] = []
         let deadline = now.addingTimeInterval(-configuration.streamTimeout)
 
-        for (key, var stream) in streams {
+        // Iterate a snapshot of the keys and take each stream out of the
+        // dictionary before mutating it, so its `buffered` array is uniquely
+        // referenced and `skipGap` edits it in place instead of copying it
+        // (and so writing back doesn't copy a dictionary we're iterating).
+        for key in Array(streams.keys) {
+            guard var stream = streams.removeValue(forKey: key) else { continue }
             let idle = stream.lastActivity < deadline
             let overCap = stream.bufferedBytes > configuration.maximumBufferedBytes
             if force || idle || overCap {
                 out.append(contentsOf: skipGap(&stream, key: key, drainAll: idle))
             }
             if stream.closed && stream.buffered.isEmpty {
-                streams[key] = nil
+                continue  // already removed above
             } else if idle && stream.buffered.isEmpty {
                 if !stream.closed {
                     stream.closed = true
@@ -370,7 +378,7 @@ struct TCPReassemblerCore: Sendable {
                             sequenceNumber: stream.nextSequence ?? 0,
                             gapLength: 0, isEnd: true))
                 }
-                streams[key] = nil
+                // already removed above
             } else {
                 streams[key] = stream
             }

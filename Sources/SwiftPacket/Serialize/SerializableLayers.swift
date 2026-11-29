@@ -1,28 +1,12 @@
 import Foundation
 
-// MARK: - Address bytes
-
-extension IPv4Address {
-    /// The address as four bytes, most-significant first.
-    var dataBytes: Data {
-        var writer = ByteWriter()
-        writer.writeUInt32(rawValue)
-        return writer.data
-    }
-}
-
-extension IPv6Address {
-    /// The address as sixteen bytes.
-    var dataBytes: Data { Data(bytes) }
-}
-
 // MARK: - Link layer
 
 extension Ethernet: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
         var writer = ByteWriter()
-        writer.writeBytes(Data(destination.bytes))
-        writer.writeBytes(Data(source.bytes))
+        writer.writeMACAddress(destination)
+        writer.writeMACAddress(source)
         writer.writeUInt16(etherType.rawValue)
         buffer.prepend(writer.data)
     }
@@ -32,7 +16,7 @@ extension Ethernet: SerializableLayer {
 
 extension IPv4: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        let payloadLength = buffer.bytes.count
+        let payloadLength = buffer.count
         var paddedOptions = self.options
         let padCount = (4 - paddedOptions.count % 4) % 4
         if padCount > 0 { paddedOptions.append(Data(repeating: 0, count: padCount)) }
@@ -68,15 +52,17 @@ extension IPv4: SerializableLayer {
 
 extension IPv6: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        let length = options.fixLengths ? buffer.bytes.count : payloadLength
+        let length = options.fixLengths ? buffer.count : payloadLength
         var writer = ByteWriter(capacity: 40)
         let word = (UInt32(version) << 28) | (UInt32(trafficClass) << 20) | (flowLabel & 0x000F_FFFF)
         writer.writeUInt32(word)
         writer.writeUInt16(UInt16(length & 0xFFFF))
         writer.writeUInt8(nextHeader.rawValue)
         writer.writeUInt8(hopLimit)
-        writer.writeBytes(Data(sourceAddress.bytes))
-        writer.writeBytes(Data(destinationAddress.bytes))
+        writer.writeUInt64(sourceAddress.high)
+        writer.writeUInt64(sourceAddress.low)
+        writer.writeUInt64(destinationAddress.high)
+        writer.writeUInt64(destinationAddress.low)
         buffer.prepend(writer.data)
     }
 }
@@ -105,8 +91,7 @@ extension ARP: SerializableLayer {
 
 extension UDP: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        let payload = buffer.bytes
-        let udpLength = options.fixLengths ? 8 + payload.count : length
+        let udpLength = options.fixLengths ? 8 + buffer.count : length
 
         var writer = ByteWriter()
         writer.writeUInt16(sourcePort)
@@ -120,9 +105,9 @@ extension UDP: SerializableLayer {
             guard let pseudo = context.pseudoHeader else {
                 throw SerializationError.missingNetworkLayerForChecksum
             }
-            var segment = header
-            segment.append(payload)
-            let computed = transportChecksum(pseudo: pseudo, protocolNumber: 17, transportLength: udpLength, segment: segment)
+            let computed = transportChecksum(
+                pseudo: pseudo, protocolNumber: 17, transportLength: udpLength,
+                header: header, payload: buffer)
             checksumValue = computed == 0 ? 0xFFFF : computed  // 0 means "no checksum" in UDP
         } else {
             checksumValue = checksum
@@ -135,7 +120,6 @@ extension UDP: SerializableLayer {
 
 extension TCP: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        let payload = buffer.bytes
         var paddedOptions = self.options
         let padCount = (4 - paddedOptions.count % 4) % 4
         if padCount > 0 { paddedOptions.append(Data(repeating: 0, count: padCount)) }
@@ -171,9 +155,9 @@ extension TCP: SerializableLayer {
             guard let pseudo = context.pseudoHeader else {
                 throw SerializationError.missingNetworkLayerForChecksum
             }
-            var segment = header
-            segment.append(payload)
-            checksumValue = transportChecksum(pseudo: pseudo, protocolNumber: 6, transportLength: segment.count, segment: segment)
+            checksumValue = transportChecksum(
+                pseudo: pseudo, protocolNumber: 6, transportLength: header.count + buffer.count,
+                header: header, payload: buffer)
         } else {
             checksumValue = checksum
         }
@@ -194,9 +178,7 @@ extension ICMPv4: SerializableLayer {
 
         let checksumValue: UInt16
         if options.computeChecksums {
-            var message = header
-            message.append(buffer.bytes)
-            checksumValue = internetChecksum(message)
+            checksumValue = internetChecksum(header: header, payload: buffer)
         } else {
             checksumValue = checksum
         }
@@ -219,10 +201,9 @@ extension ICMPv6: SerializableLayer {
             guard let pseudo = context.pseudoHeader else {
                 throw SerializationError.missingNetworkLayerForChecksum
             }
-            var message = header
-            message.append(buffer.bytes)
             checksumValue = transportChecksum(
-                pseudo: pseudo, protocolNumber: 58, transportLength: message.count, segment: message)
+                pseudo: pseudo, protocolNumber: 58, transportLength: header.count + buffer.count,
+                header: header, payload: buffer)
         } else {
             checksumValue = checksum
         }

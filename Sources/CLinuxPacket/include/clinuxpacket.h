@@ -43,7 +43,8 @@ int swiftpacket_afpacket_set_fanout(int fd, uint16_t group_id, uint16_t mode);
 /// -errno.
 int swiftpacket_afpacket_attach_filter(int fd, const void *insns, uint16_t count);
 
-/// Waits up to `timeout_milliseconds` for a packet, then reads one.
+/// Reads one packet, waiting up to `timeout_milliseconds` only if none is
+/// already queued (a busy socket is never polled).
 /// Returns the packet's ORIGINAL wire length (which may exceed `capacity`;
 /// only `capacity` bytes are stored — MSG_TRUNC semantics), 0 on timeout,
 /// or -errno on failure. Fills `timestamp` from SO_TIMESTAMPNS, falling
