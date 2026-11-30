@@ -388,10 +388,11 @@ public struct DecodedStack: Sendable {
             seed: seed)
     }
 
-    /// Whether the transport checksum (TCP, UDP, UDP-Lite, ICMPv4, ICMPv6, or
-    /// SCTP CRC-32C) is correct, pairing the decoded transport with its
-    /// innermost enclosing IP addresses; `nil` if there is no checksummed
-    /// transport.
+    /// Whether the transport checksum (TCP, UDP, UDP-Lite, ICMPv4, ICMPv6,
+    /// VRRP, or SCTP CRC-32C) is correct, pairing the decoded transport with
+    /// its innermost enclosing IP addresses; `nil` if there is no checksummed
+    /// transport. VRRP follows the same rules as
+    /// ``Packet/isTransportChecksumValid``.
     public var isTransportChecksumValid: Bool? {
         if lastIPVersion == 6, let ipv6 {
             if let tcp { return tcp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
@@ -401,6 +402,9 @@ public struct DecodedStack: Sendable {
                 if let sctp = candidate as? SCTP { return sctp.isChecksumValid }
                 if let udpLite = candidate as? UDPLite {
                     return udpLite.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress)
+                }
+                if let vrrp = candidate as? VRRP {
+                    return vrrp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress)
                 }
             }
             return nil
@@ -414,6 +418,9 @@ public struct DecodedStack: Sendable {
                 if let udpLite = candidate as? UDPLite {
                     return udpLite.isChecksumValid(source: ipv4.sourceAddress, destination: ipv4.destinationAddress)
                 }
+                if let vrrp = candidate as? VRRP {
+                    return vrrp.isChecksumAcceptable(source: ipv4.sourceAddress, destination: ipv4.destinationAddress)
+                }
             }
             return nil
         }
@@ -425,6 +432,9 @@ public struct DecodedStack: Sendable {
                 if let sctp = candidate as? SCTP { return sctp.isChecksumValid }
                 if let udpLite = candidate as? UDPLite {
                     return udpLite.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress)
+                }
+                if let vrrp = candidate as? VRRP {
+                    return vrrp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress)
                 }
             }
             return nil

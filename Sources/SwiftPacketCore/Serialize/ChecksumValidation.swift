@@ -292,11 +292,16 @@ extension Packet {
         layer(IPv4.self)?.isChecksumValid
     }
 
-    /// Whether the transport checksum (TCP, UDP, UDP-Lite, ICMPv4, ICMPv6, or
-    /// SCTP CRC-32C) is correct, pairing each transport layer with its
+    /// Whether the transport checksum (TCP, UDP, UDP-Lite, ICMPv4, ICMPv6,
+    /// VRRP, or SCTP CRC-32C) is correct, pairing each transport layer with its
     /// immediately enclosing IP layer (so tunneled packets verify against the
     /// right header); `nil` if there is no checksummed transport over a
     /// recognized IP layer.
+    ///
+    /// VRRP version 3 over IPv4 counts as valid under either the RFC 9568 rule
+    /// (no pseudo-header) or the older reading some implementations still send
+    /// (an IPv4 pseudo-header); see
+    /// ``VRRP/isChecksumValidWithIPv4PseudoHeader(source:destination:)``.
     public var isTransportChecksumValid: Bool? {
         var enclosingV4: IPv4?
         var enclosingV6: IPv6?
@@ -335,6 +340,14 @@ extension Packet {
                 result = icmpv6.isChecksumValid(source: v6.sourceAddress, destination: v6.destinationAddress)
             } else if let sctp = layer as? SCTP {
                 result = sctp.isChecksumValid
+            } else if let vrrp = layer as? VRRP {
+                if let v4 = enclosingV4 {
+                    result = vrrp.isChecksumAcceptable(
+                        source: v4.sourceAddress, destination: v4.destinationAddress)
+                } else if let v6 = enclosingV6 {
+                    result = vrrp.isChecksumValid(
+                        source: v6.sourceAddress, destination: v6.destinationAddress)
+                }
             }
         }
         return result

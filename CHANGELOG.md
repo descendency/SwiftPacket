@@ -50,6 +50,8 @@ The library is split into a C-free core plus capture and reassembly modules; dec
 
 ### Added
 
+- **VRRPv3 over IPv6, and VRRP checksum validation** (RFC 9568, which obsoletes RFC 5798). `VRRP.ipv6Addresses`, `VRRP.addressFamily`, and an initializer taking `ipv6Addresses:`. `VRRPDecoder(addressFamily:)` forces the family; by default it is inferred from the message length (eight bytes plus the address count times 4 or 16). `VRRP.isChecksumValid` (version 2, and version 3 over IPv4: no pseudo-header), `isChecksumValid(source:destination:)` for version 3 over IPv6, and `isChecksumValidWithIPv4PseudoHeader(source:destination:)` for the pre-RFC 9568 reading that some implementations still send (keepalived by default). `Packet.isTransportChecksumValid` and `DecodedStack.isTransportChecksumValid` now cover VRRP, accepting either reading for version 3 over IPv4.
+
 #### Modules
 
 - **New library products**: `SwiftPacketCore`, `SwiftPacketCapture`, and `SwiftPacketReassembly`. The existing `SwiftPacket` and `SwiftPacketOUI` products remain.
@@ -118,6 +120,8 @@ The library is split into a C-free core plus capture and reassembly modules; dec
 - `dump-pcap --tls` uses `TLSStreamAssembler.Engine` directly, timed by each packet's capture timestamp.
 
 ### Fixed
+
+- **VRRPv3 over IPv6 was misread.** IP protocol 112 under an IPv6 header reached the VRRP decoder, which always read four-byte IPv4 addresses, so an IPv6 advertisement decoded with garbage in `addresses`. The decoder now reads sixteen-byte addresses into `VRRP.ipv6Addresses` when the message carries IPv6 addresses, and serialization adds the IPv6 pseudo-header to the checksum as RFC 9568 §5.2.8 requires (it was omitted, so a crafted VRRPv3-over-IPv6 packet carried a wrong checksum).
 
 #### Capture and timestamps
 
