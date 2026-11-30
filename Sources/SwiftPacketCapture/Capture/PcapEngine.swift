@@ -90,12 +90,12 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
             self.selectableFD = -1
         }
         self.nonBlocking = nonBlocking
-        queue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
+        queue.setSpecific(key: queueKey, value: ObjectIdentifier(self))
     }
 
     /// Marks `queue` so ``close()`` can tell it is running on it (from inside
     /// a borrowed-read body).
-    private static let queueKey = DispatchSpecificKey<ObjectIdentifier>()
+    private let queueKey = DispatchSpecificKey<ObjectIdentifier>()
 
     deinit {
         lock.lock()
@@ -120,7 +120,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// right after the current batch.
     func close() {
         requestStop()
-        if DispatchQueue.getSpecific(key: Self.queueKey) == ObjectIdentifier(self) {
+        if DispatchQueue.getSpecific(key: queueKey) == ObjectIdentifier(self) {
             queue.async { [self] in closeOnQueue() }
             return
         }

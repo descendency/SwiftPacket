@@ -393,29 +393,7 @@
             }
         }
 
-        /// Lends up to `maxCount` packets as views over the ring slot (or the
-        /// receive buffer), on the private queue, with `state` moved there and
-        /// back. Waits for the first packet only.
-        #if compiler(>=6.2)
-            nonisolated(nonsending)
-            func forEachBorrowedPacket<State: Sendable>(
-                maxCount: Int,
-                state: inout State,
-                _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
-            ) async throws -> Int {
-                try await BorrowedBatch.run(
-                    on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
-            }
-        #else
-            func forEachBorrowedPacket<State: Sendable>(
-                maxCount: Int,
-                state: inout State,
-                _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
-            ) async throws -> Int {
-                try await BorrowedBatch.run(
-                    on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
-            }
-        #endif
+        // `forEachBorrowedPacket` is in an extension at the bottom of this file.
 
         private var stopHandler: @Sendable () -> Void {
             { [self] in requestStop() }
@@ -663,3 +641,39 @@
     }
 
 #endif  // os(Linux)
+
+// `AFPacketEngine.forEachBorrowedPacket` lends up to `maxCount` packets as
+// views over the ring slot (or the receive buffer), on the private queue, with
+// `state` moved there and back. It waits for the first packet only.
+//
+// It lives out here because the `#if compiler` check has to be the outermost
+// condition: inside an inactive `#if os(Linux)` block, compilers older than
+// 6.2 still parse `nonisolated(nonsending)` and reject it.
+#if compiler(>=6.2)
+    #if os(Linux)
+        extension AFPacketEngine {
+            nonisolated(nonsending)
+            func forEachBorrowedPacket<State: Sendable>(
+                maxCount: Int,
+                state: inout State,
+                _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
+            ) async throws -> Int {
+                try await BorrowedBatch.run(
+                    on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
+            }
+        }
+    #endif
+#else
+    #if os(Linux)
+        extension AFPacketEngine {
+            func forEachBorrowedPacket<State: Sendable>(
+                maxCount: Int,
+                state: inout State,
+                _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
+            ) async throws -> Int {
+                try await BorrowedBatch.run(
+                    on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
+            }
+        }
+    #endif
+#endif

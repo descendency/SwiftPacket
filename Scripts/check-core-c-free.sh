@@ -20,6 +20,8 @@ for header in /usr/include/pcap.h /usr/include/pcap/pcap.h; do
 done
 
 echo "libpcap headers absent; building SwiftPacketCore and its tests"
-swift build --product SwiftPacketCore "$@"
+# `--target`, not `--product`: SwiftPM refuses `--product` for automatic
+# library products and silently builds the whole package instead.
+swift build --target SwiftPacketCore "$@"
 swift build --target SwiftPacketCoreTests "$@"
 echo "ok: SwiftPacketCore builds without libpcap"

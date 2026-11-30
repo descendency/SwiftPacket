@@ -217,6 +217,9 @@ struct CaptureTimestampTests {
         return u32LE(type) + u32LE(total) + body + u32LE(total)
     }
 
+    /// The `if_tsresol` byte for a resolution of 2^-`exponent` seconds.
+    static func binaryResolution(_ exponent: UInt8) -> UInt8 { 0x80 | exponent }
+
     /// A little-endian pcapng with one interface at `tsresol` (or no
     /// `if_tsresol` option when `nil`), one EPB per tick count, an ISB at
     /// `ticks[0]`, and a trailing Simple Packet Block.
@@ -273,12 +276,14 @@ struct CaptureTimestampTests {
 
     @Test("pcapng binary resolutions: exact where they divide, rounded otherwise")
     func pcapngBinaryResolutions() throws {
-        // 2^-3 s = 125 ms: exact.
-        #expect(try readTimes(tsresol: 0x80 | 3, ticks: [1_700_000_000 * 8 + 7])
+        // 2^-3 s = 125 ms: exact. (Typed locals: some compilers infer `Int` for
+        // operator expressions written inline in `#expect`.)
+        let eighths: UInt64 = 1_700_000_000 * 8 + 7
+        #expect(try readTimes(tsresol: Self.binaryResolution(3), ticks: [eighths])
             == [1_700_000_000_875_000_000])
         // 2^-20 s ≈ 953.674 ns per tick.
         let base: UInt64 = 1_700_000_000 << 20
-        #expect(try readTimes(tsresol: 0x80 | 20, ticks: [base, base + 1, base + 3, base + 524_288])
+        #expect(try readTimes(tsresol: Self.binaryResolution(20), ticks: [base, base + 1, base + 3, base + 524_288])
             == [
                 1_700_000_000_000_000_000,
                 1_700_000_000_000_000_954,  // 953.67 rounds up
@@ -287,10 +292,11 @@ struct CaptureTimestampTests {
             ])
         // 2^-30 s, finer than a nanosecond (~0.93 ns per tick).
         let fine: UInt64 = 1_700_000_000 << 30
-        #expect(try readTimes(tsresol: 0x80 | 30, ticks: [fine, fine + 1, fine + 1_073_741_823])
+        #expect(try readTimes(tsresol: Self.binaryResolution(30), ticks: [fine, fine + 1, fine + 1_073_741_823])
             == [1_700_000_000_000_000_000, 1_700_000_000_000_000_001, 1_700_000_000_999_999_999])
         // 2^-64 s: a 64-bit count is under one second.
-        #expect(try readTimes(tsresol: 0x80 | 64, ticks: [1 << 63]) == [500_000_000])
+        let topBit: UInt64 = 1 << 63
+        #expect(try readTimes(tsresol: Self.binaryResolution(64), ticks: [topBit]) == [500_000_000])
     }
 
     @Test("pcapng Interface Statistics timestamps are exact nanoseconds")
@@ -316,7 +322,8 @@ struct CaptureTimestampTests {
 
     @Test("Streaming CaptureFileReader matches for pcapng")
     func streamingReaderPcapNG() async throws {
-        let data = Self.pcapng(tsresol: 0x80 | 20, ticks: [(1_700_000_000 << 20) + 1])
+        let binaryTick: UInt64 = (1_700_000_000 << 20) + 1
+        let data = Self.pcapng(tsresol: Self.binaryResolution(20), ticks: [binaryTick])
         let reader = try CaptureFileReader(data: data, copiesPacketData: false)
         var times: [Int64] = []
         for try await packet in reader.packets() {
