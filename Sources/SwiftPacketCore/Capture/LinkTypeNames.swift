@@ -6,6 +6,12 @@ extension LinkType {
     /// from libpcap 1.10.1's `pcap_datalink_val_to_name` over every value it
     /// names; the `SwiftPacketCaptureTests` suite checks each entry against the
     /// linked libpcap so the copy cannot drift.
+    ///
+    /// A few link types have different numbers on Apple platforms than in
+    /// upstream libpcap (PFSYNC is 18 on Apple and 246 upstream; PKTAP is 149
+    /// on Apple and 258 upstream; PCAPNG, 151, exists only on Apple). The table
+    /// names both sets, so a value prints the same on every platform; each
+    /// platform's libpcap names only its own.
     static func libpcapName(for rawValue: Int32) -> String? {
         switch rawValue {
         case 0: return "NULL"
@@ -19,7 +25,7 @@ extension LinkType {
         case 12: return "RAW"
         case 15: return "SLIP_BSDOS"
         case 16: return "PPP_BSDOS"
-        case 18: return "PFSYNC"
+        case 18: return "PFSYNC"  // Apple/BSD numbering; 246 upstream
         case 19: return "ATM_CLIP"
         case 50: return "PPP_SERIAL"
         case 51: return "PPP_ETHER"
@@ -52,8 +58,8 @@ extension LinkType {
         case 142: return "SCCP"
         case 143: return "DOCSIS"
         case 144: return "LINUX_IRDA"
-        case 149: return "PKTAP"
-        case 151: return "PCAPNG"
+        case 149: return "PKTAP"  // Apple numbering; 258 upstream
+        case 151: return "PCAPNG"  // Apple only
         case 163: return "IEEE802_11_RADIO_AVS"
         case 164: return "JUNIPER_MONITOR"
         case 165: return "BACNET_MS_TP"
@@ -122,6 +128,7 @@ extension LinkType {
         case 243: return "MPEG_2_TS"
         case 244: return "NG40"
         case 245: return "NFC_LLCP"
+        case 246: return "PFSYNC"  // upstream numbering; 18 on Apple/BSD
         case 247: return "INFINIBAND"
         case 248: return "SCTP"
         case 249: return "USBPCAP"
@@ -132,6 +139,7 @@ extension LinkType {
         case 255: return "BLUETOOTH_BREDR_BB"
         case 256: return "BLUETOOTH_LE_LL_WITH_PHDR"
         case 257: return "PROFIBUS_DL"
+        case 258: return "PKTAP"  // upstream numbering; 149 on Apple
         case 259: return "EPON"
         case 260: return "IPMI_HPM_2"
         case 261: return "ZWAVE_R1_R2"
