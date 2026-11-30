@@ -41,7 +41,7 @@ performance-equivalent for a single capture thread.
 ### 1. Generalize the engine seam (the only shared-code change)
 
 `PacketSequence` is currently hard-wired to `PcapEngine`
-(`Sources/SwiftPacket/Capture/PacketSource.swift`). Introduce an internal
+(`Sources/SwiftPacketCore/Capture/PacketSource.swift`). Introduce an internal
 protocol both engines implement:
 
 ```swift
@@ -94,7 +94,7 @@ socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL))
 bind(sockaddr_ll{ sll_ifindex: if_nametoindex(name) })
 setsockopt(PACKET_ADD_MEMBERSHIP, PACKET_MR_PROMISC)   // if promiscuous
 setsockopt(SOL_SOCKET, SO_TIMESTAMPNS, 1)
-recvmsg(...)  // cmsg: SCM_TIMESTAMPNS → CaptureInfo.timestamp
+recvmsg(...)  // cmsg: SCM_TIMESTAMPNS → CaptureInfo.timestampNanoseconds
               // cmsg: PACKET_AUXDATA → tp_vlan_tci for stripped VLANs
 ```
 
@@ -107,8 +107,8 @@ maps ARPHRD → LinkType, same table `LinuxSLL` uses).
 **Phase 2 — `TPACKET_V3` ring + fanout (performance). ✅ implemented.**
 
 - `setsockopt(PACKET_VERSION, TPACKET_V3)` then `PACKET_RX_RING` with a
-  `tpacket_req3` (defaults: `block_size` = `CaptureConfig.ringBlockSize`
-  = 1 MB, `block_nr` = `ringBlockCount` = 32, retire timeout =
+  `tpacket_req3` (defaults: `block_size` = `CaptureConfig.afPacket.blockSize`
+  = 1 MB, `block_nr` = `afPacket.blockCount` = 32, retire timeout =
   `timeoutMilliseconds`), `mmap` the ring, walk blocks: `poll(2)` → iterate
   `tpacket3_hdr` frames → hand the block back (`TP_STATUS_KERNEL`).
 - Block status is read/written with acquire/release atomics

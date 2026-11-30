@@ -41,7 +41,7 @@ func time(_ label: String, iterations: Int = iterations, _ body: () -> Void) -> 
     let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start)
     let perPacket = elapsed / Double(iterations)
     let perSecond = 1_000_000_000.0 / perPacket
-    let padded = label.padding(toLength: 16, withPad: " ", startingAt: 0)
+    let padded = label.padding(toLength: 30, withPad: " ", startingAt: 0)
     print(
         "\(padded) \(String(format: "%8.1f", perPacket)) ns/packet   \(String(format: "%10.0f", perSecond)) packets/sec"
     )
@@ -79,6 +79,121 @@ let fast = time("StackDecoder") {
 }
 
 print(String(format: "\nStackDecoder speedup: %.2fx", general / fast))
+
+// The same frame as a `CapturedPacket` (what a capture source yields), so the
+// decode also carries the capture metadata onto the result.
+let capturedFrame = CapturedPacket(
+    data: frame,
+    info: CaptureInfo(timestamp: Date(), captureLength: frame.count, originalLength: frame.count),
+    linkType: .ethernet)
+print("")
+_ = time("CapturedPacket.decoded") {
+    for _ in 0..<iterations {
+        let packet = capturedFrame.decoded(using: registry)
+        sink &+= UInt64(packet.layer(TCP.self)?.destinationPort ?? 0)
+    }
+}
+_ = time("StackDecoder CapturedPacket") {
+    for _ in 0..<iterations {
+        stackDecoder.decode(capturedFrame, into: &stack)
+        sink &+= UInt64(stack.tcp?.destinationPort ?? 0)
+    }
+}
+
+// MARK: - UDP routing
+
+// An Ethernet / IPv4 / UDP datagram to an unassigned port (40000 → 9999) with
+// a small opaque payload: exercises the UDP port table's miss path and the
+// payload sniffers.
+func udpFrame() -> Data {
+    let payload = Array("hello, custom protocol".utf8)
+    let total = 20 + 8 + payload.count
+    var bytes: [UInt8] = [0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x08, 0x00]
+    bytes += [0x45, 0x00, UInt8(total >> 8), UInt8(total & 0xFF), 0, 0, 0x40, 0x00, 0x40, 0x11, 0, 0]
+    bytes += [10, 0, 0, 1, 10, 0, 0, 2]
+    bytes += [0x9C, 0x40, 0x27, 0x0F, 0x00, UInt8(8 + payload.count), 0x00, 0x00]
+    return Data(bytes + payload)
+}
+let udp = udpFrame()
+
+print("")
+_ = time("Packet.decode UDP") {
+    for _ in 0..<iterations {
+        let packet = Packet.decode(udp, startingAt: .ethernet, using: registry)
+        sink &+= UInt64(packet.layers.count)
+    }
+}
+_ = time("StackDecoder UDP") {
+    for _ in 0..<iterations {
+        stackDecoder.decode(udp, startingAt: .ethernet, into: &stack)
+        sink &+= UInt64(stack.layerTypes.count)
+    }
+}
+
+// The same frames through `.standard` plus one custom UDP route: what a
+// customized registry costs. A UDP route leaves TCP routing on the static
+// fast path; UDP resolution walks the (24-entry) port table instead. "miss"
+// routes a port this frame doesn't use, so the frame still ends in Payload
+// and only the table walk differs; "hit" routes the frame's port 9999 to a
+// trivial third-party layer, which StackDecoder decodes through the boxed
+// registry path.
+struct BenchProto: Layer {
+    static let layerType = LayerType(identifier: "dev.swiftpacket.bench", name: "BenchProto", category: .application)
+    let bytes: Data
+    var layerContents: Data { bytes }
+    var layerPayload: Data { Data() }
+}
+struct BenchProtoDecoder: LayerDecoder {
+    func decode(_ data: Data) throws -> DecodeResult { DecodeResult(layer: BenchProto(bytes: data), next: .done) }
+}
+func registry(routingUDPPort port: UInt16) -> DecoderRegistry {
+    var registry = DecoderRegistry.standard
+    registry.register(BenchProto.layerType, decoder: BenchProtoDecoder())
+    registry.route(udpPort: port, to: BenchProto.layerType)
+    return registry
+}
+let missRegistry = registry(routingUDPPort: 7777)
+let hitRegistry = registry(routingUDPPort: 9999)
+let missStackDecoder = StackDecoder(registry: missRegistry)
+let hitStackDecoder = StackDecoder(registry: hitRegistry)
+
+print("")
+_ = time("Packet.decode +UDP route") {
+    for _ in 0..<iterations {
+        let packet = Packet.decode(frame, startingAt: .ethernet, using: missRegistry)
+        sink &+= UInt64(packet.layer(TCP.self)?.destinationPort ?? 0)
+    }
+}
+_ = time("StackDecoder +UDP route") {
+    for _ in 0..<iterations {
+        missStackDecoder.decode(frame, startingAt: .ethernet, into: &stack)
+        sink &+= UInt64(stack.tcp?.destinationPort ?? 0)
+    }
+}
+_ = time("Packet.decode UDP route miss") {
+    for _ in 0..<iterations {
+        let packet = Packet.decode(udp, startingAt: .ethernet, using: missRegistry)
+        sink &+= UInt64(packet.layers.count)
+    }
+}
+_ = time("StackDecoder UDP route miss") {
+    for _ in 0..<iterations {
+        missStackDecoder.decode(udp, startingAt: .ethernet, into: &stack)
+        sink &+= UInt64(stack.layerTypes.count)
+    }
+}
+_ = time("Packet.decode UDP route hit") {
+    for _ in 0..<iterations {
+        let packet = Packet.decode(udp, startingAt: .ethernet, using: hitRegistry)
+        sink &+= UInt64(packet.layers.count)
+    }
+}
+_ = time("StackDecoder UDP route hit") {
+    for _ in 0..<iterations {
+        hitStackDecoder.decode(udp, startingAt: .ethernet, into: &stack)
+        sink &+= UInt64(stack.layerTypes.count)
+    }
+}
 
 // MARK: - Stream reassembly
 
@@ -121,6 +236,124 @@ print(
     "\nHTTPStreamAssembler: \(streamPackets.count) segments, \(bodyBytes) body bytes in "
         + String(format: "%.1f ms (%.0f MB/s)", streamMs, Double(response.count) / streamMs / 1000))
 sink &+= UInt64(bodyBytes)
+
+// MARK: - Many flows (table caps)
+
+// Far more flows than the table cap, one segment (or first fragment) each, so
+// almost every packet evicts the least recently active entry. Before the
+// bounded-eviction work each eviction scanned the whole table (O(n) per packet).
+func flowFrame(index: Int, payload: [UInt8]) -> Data {
+    let total = 20 + 20 + payload.count
+    var bytes: [UInt8] = [0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x08, 0x00]
+    bytes += [0x45, 0x00, UInt8(total >> 8), UInt8(total & 0xFF), 0, 0, 0x40, 0x00, 0x40, 0x06, 0, 0]
+    bytes += [10, UInt8((index >> 16) & 0xFF), UInt8((index >> 8) & 0xFF), UInt8(index & 0xFF), 10, 255, 0, 1]
+    let port = UInt16(1024 + index % 60_000)
+    bytes += [UInt8(port >> 8), UInt8(port & 0xFF), 0x00, 0x50]
+    bytes += [0, 0, 0x10, 0x00, 0, 0, 0, 1, 0x50, 0x18, 0xFF, 0xFF, 0, 0, 0, 0]
+    return Data(bytes + payload)
+}
+func fragmentFrame(index: Int) -> Data {
+    let payload = [UInt8](repeating: 0x5A, count: 64)
+    let total = 20 + payload.count
+    var bytes: [UInt8] = [0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x08, 0x00]
+    bytes += [0x45, 0x00, UInt8(total >> 8), UInt8(total & 0xFF), UInt8((index >> 8) & 0xFF), UInt8(index & 0xFF), 0x20, 0x00, 0x40, 0x11, 0, 0]
+    bytes += [10, UInt8((index >> 16) & 0xFF), UInt8((index >> 8) & 0xFF), UInt8(index & 0xFF), 10, 255, 0, 1]
+    return Data(bytes + payload)
+}
+func printPerPacket(_ label: String, _ elapsed: UInt64, _ count: Int) {
+    let padded = label.padding(toLength: 30, withPad: " ", startingAt: 0)
+    print("\(padded) \(String(format: "%8.1f", Double(elapsed) / Double(count))) ns/packet   (\(count) packets)")
+}
+let manyFlows = 200_000
+let flowPayload = Array("hello".utf8)
+let flowPackets = (0..<manyFlows).map {
+    Packet.decode(flowFrame(index: $0, payload: flowPayload), startingAt: .ethernet, using: registry)
+}
+let fragmentPackets = (0..<manyFlows / 4).map {
+    Packet.decode(fragmentFrame(index: $0), startingAt: .ethernet, using: registry)
+}
+let flowEpoch = Date(timeIntervalSince1970: 1_600_000_000)
+print("")
+do {
+    let reassembler = TCPReassembler(configuration: .init(maximumStreams: 4096))
+    var delivered = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, packet) in flowPackets.enumerated() {
+        delivered &+= await reassembler.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)).count
+    }
+    printPerPacket("TCPReassembler many flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
+    sink &+= UInt64(delivered)
+}
+do {
+    let assembler = TCPConnectionAssembler(configuration: .init(maximumStreams: 4096))
+    var delivered = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, packet) in flowPackets.enumerated() {
+        delivered &+= await assembler.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)).count
+    }
+    printPerPacket("TCPConnectionAssembler flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
+    sink &+= UInt64(delivered)
+}
+do {
+    let defragmenter = IPDefragmenter()
+    var pending = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, packet) in fragmentPackets.enumerated() {
+        if case .incomplete = await defragmenter.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)) {
+            pending &+= 1
+        }
+    }
+    printPerPacket("IPDefragmenter many datagrams", DispatchTime.now().uptimeNanoseconds - start, fragmentPackets.count)
+    sink &+= UInt64(pending)
+}
+// The same many-flows workload through the synchronous engine (no actor hop),
+// from `DecodedStack` input on a reused stack.
+do {
+    var engine = TCPReassembler.Engine(configuration: .init(maximumStreams: 4096))
+    var deliveries: [TCPSegmentDelivery] = []
+    var delivered = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, packet) in flowPackets.enumerated() {
+        deliveries.removeAll(keepingCapacity: true)
+        engine.process(packet, nowNanoseconds: 1_600_000_000_000_000_000 + Int64(index) * 1_000_000, into: &deliveries)
+        delivered &+= deliveries.count
+    }
+    printPerPacket("TCPReassembler.Engine flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
+    sink &+= UInt64(delivered)
+}
+do {
+    let frames = (0..<manyFlows).map { flowFrame(index: $0, payload: flowPayload) }
+    let decoder = StackDecoder(registry: registry)
+    var stack = DecodedStack()
+    var engine = TCPReassembler.Engine(configuration: .init(maximumStreams: 4096))
+    var deliveries: [TCPSegmentDelivery] = []
+    var delivered = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, frame) in frames.enumerated() {
+        decoder.decode(frame, startingAt: .ethernet, into: &stack)
+        deliveries.removeAll(keepingCapacity: true)
+        engine.process(
+            stack, ownership: .owned, nowNanoseconds: 1_600_000_000_000_000_000 + Int64(index) * 1_000_000,
+            into: &deliveries)
+        delivered &+= deliveries.count
+    }
+    printPerPacket("StackDecoder+Engine flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
+    sink &+= UInt64(delivered)
+}
+do {
+    var engine = HTTPStreamAssembler.Engine()
+    var events: [HTTPStreamEvent] = []
+    var bodyBytes = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for packet in streamPackets {
+        events.removeAll(keepingCapacity: true)
+        engine.process(packet, into: &events)
+        for event in events { bodyBytes += event.body.count }
+    }
+    let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+    print("HTTPStreamAssembler.Engine: \(bodyBytes) body bytes in " + String(format: "%.1f ms", ms))
+    sink &+= UInt64(bodyBytes)
+}
 
 // MARK: - Serialization and checksums
 
@@ -211,6 +444,68 @@ try await timeCapture("CaptureFileReader (no copy)") {
         bytes &+= packet.data.count
     }
     return count &+ (bytes == .min ? 1 : 0)
+}
+
+// Borrowed, zero-copy batches decoded straight into a reused DecodedStack,
+// with the stack carried as caller-local `state` (no lock, no copy-out).
+// The "+decode" owned lines are the same work through `packets()`, for
+// comparison.
+let benchDecoder = StackDecoder(registry: registry)
+try await timeCapture("PcapFileReader +decode") {
+    var count = 0
+    var ports = 0
+    var stack = DecodedStack()
+    for try await packet in try PcapFileReader(path: capturePath).packets() {
+        benchDecoder.decode(packet, into: &stack)
+        count += 1
+        ports &+= Int(stack.tcp?.destinationPort ?? 0)
+    }
+    return count &+ (ports == .min ? 1 : 0)
+}
+try await timeCapture("PcapFileReader borrowed") {
+    let reader = try PcapFileReader(path: capturePath)
+    var state = (stack: DecodedStack(), count: 0, ports: 0)
+    while try await reader.forEachBorrowedPacket(maxCount: 64, state: &state, { view, state in
+        benchDecoder.decode(view, into: &state.stack)
+        state.count += 1
+        state.ports &+= Int(state.stack.tcp?.destinationPort ?? 0)
+    }) > 0 {}
+    return state.count &+ (state.ports == .min ? 1 : 0)
+}
+try await timeCapture("CaptureFileReader +decode") {
+    var count = 0
+    var ports = 0
+    var stack = DecodedStack()
+    let reader = try CaptureFileReader(
+        contentsOf: URL(fileURLWithPath: capturePath), copiesPacketData: false)
+    for try await packet in reader.packets() {
+        benchDecoder.decode(packet, into: &stack)
+        count += 1
+        ports &+= Int(stack.tcp?.destinationPort ?? 0)
+    }
+    return count &+ (ports == .min ? 1 : 0)
+}
+try await timeCapture("CaptureFileReader borrowed") {
+    let reader = try CaptureFileReader(contentsOf: URL(fileURLWithPath: capturePath))
+    var state = (stack: DecodedStack(), count: 0, ports: 0)
+    while try await reader.forEachBorrowedPacket(maxCount: 64, state: &state, { view, state in
+        benchDecoder.decode(view, into: &state.stack)
+        state.count += 1
+        state.ports &+= Int(state.stack.tcp?.destinationPort ?? 0)
+    }) > 0 {}
+    return state.count &+ (state.ports == .min ? 1 : 0)
+}
+try await timeCapture("CaptureFileReader sync borrow") {
+    let reader = try CaptureFileReader(contentsOf: URL(fileURLWithPath: capturePath))
+    var stack = DecodedStack()
+    var count = 0
+    var ports = 0
+    reader.forEachBorrowedPacket { view in
+        benchDecoder.decode(view, into: &stack)
+        count += 1
+        ports &+= Int(stack.tcp?.destinationPort ?? 0)
+    }
+    return count &+ (ports == .min ? 1 : 0)
 }
 
 // Keep `sink` observable so nothing is optimized away.

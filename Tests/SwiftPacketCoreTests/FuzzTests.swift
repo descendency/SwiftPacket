@@ -1,0 +1,229 @@
+import Foundation
+import Testing
+@testable import SwiftPacketCore
+import SwiftPacketTestSupport
+
+/// Hardening tests: the decoder's core promise is that it never traps, no matter
+/// how malformed the input. These tests exercise that by throwing large volumes
+/// of random, truncated, and mutated bytes at the decode path. Because a trap
+/// aborts the whole test process, *reaching the assertions at all* is most of
+/// the guarantee; the assertions add invariant checks on top.
+@Suite("Decoder fuzzing and hardening")
+struct FuzzTests {
+
+    private static let linkTypes: [LinkType] = [.ethernet, .raw, .null, .loop, LinkType(rawValue: 9999)]
+
+    private static func capture(_ bytes: Data, link: LinkType) -> CapturedPacket {
+        let info = CaptureInfo(
+            timestamp: .init(timeIntervalSince1970: 0),
+            captureLength: bytes.count,
+            originalLength: bytes.count
+        )
+        return CapturedPacket(data: bytes, info: info, linkType: link)
+    }
+
+    // Decoding must always terminate with a well-formed packet, and any decoded
+    // packet must be re-serializable without trapping.
+    private static func check(_ bytes: Data, link: LinkType) {
+        let packet = capture(bytes, link: link).decoded(using: .standard)
+        #expect(packet.layers.count <= 32)
+        _ = packet.summary
+        _ = packet.networkLayer
+        _ = packet.transportLayer
+        // Every layer type is serializable; re-serialization must not trap.
+        _ = try? packet.serializedData(options: SerializeOptions(fixLengths: false, computeChecksums: false))
+    }
+
+    @Test("random bytes never trap the decoder")
+    func randomBytes() {
+        var rng = SplitMix64(seed: 0xDEAD_BEEF)
+        for _ in 0..<5000 {
+            let length = Int(rng.next() % 256)
+            var bytes = Data(count: length)
+            for index in 0..<length {
+                bytes[index] = UInt8(rng.next() & 0xFF)
+            }
+            let link = Self.linkTypes[Int(rng.next() % UInt64(Self.linkTypes.count))]
+            Self.check(bytes, link: link)
+        }
+    }
+
+    @Test("every truncation of a real packet decodes safely")
+    func truncation() {
+        let full = Data(
+            ProtocolFixtures.ethernetHeader
+                + ProtocolFixtures.ipv4Header
+                + ProtocolFixtures.udpHeader
+                + ProtocolFixtures.dnsQuery
+        )
+        for length in 0...full.count {
+            Self.check(full.prefix(length), link: .ethernet)
+        }
+    }
+
+    @Test("single-byte mutations of a real packet decode safely")
+    func mutation() {
+        let base = Array(
+            Data(
+                ProtocolFixtures.ethernetHeader
+                    + ProtocolFixtures.ipv4Header
+                    + ProtocolFixtures.udpHeader
+                    + ProtocolFixtures.dnsQuery
+            )
+        )
+        for index in base.indices {
+            for delta: UInt8 in [0x01, 0x7F, 0x80, 0xFF] {
+                var mutated = base
+                mutated[index] = base[index] &+ delta
+                Self.check(Data(mutated), link: .ethernet)
+            }
+        }
+    }
+
+    @Test("a self-referential DNS compression pointer terminates")
+    func dnsCompressionLoop() throws {
+        // Header (qd=1) then a name that is a pointer to offset 12 — itself.
+        var bytes = Data([
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
+        bytes.append(contentsOf: [0xC0, 0x0C])  // pointer -> offset 12 (this pointer)
+
+        // Decoding must return (with a failure), not hang.
+        let packet = Self.capture(bytes, link: .ethernet)
+        let result = packet.decoded(using: DecoderRegistry.standard)
+        _ = result.summary  // reaching here means it terminated
+
+        // And decoding the DNS message directly surfaces a thrown error.
+        #expect(throws: DecodingError.self) {
+            _ = try DNSDecoder().decode(bytes)
+        }
+    }
+
+    @Test("random DNS-shaped messages never trap")
+    func randomDNS() {
+        var rng = SplitMix64(seed: 0x1234_5678)
+        for _ in 0..<2000 {
+            let length = Int(rng.next() % 128)
+            var bytes = Data(count: length)
+            for index in 0..<length {
+                bytes[index] = UInt8(rng.next() & 0xFF)
+            }
+            _ = try? DNSDecoder().decode(bytes)
+        }
+    }
+
+    @Test("Expanded fuzzing over ASN.1, HTTP, SSH, QUIC, and on-demand decoders never traps")
+    func expandedFuzz() {
+        var rng = SplitMix64(seed: 0xCAFE_BABE)
+        for _ in 0..<500 {
+            let len = Int(rng.next() % 128)
+            var bytes = Data(count: len)
+            for i in 0..<len { bytes[i] = UInt8(rng.next() & 0xFF) }
+            _ = try? ASN1Element.parse(bytes)
+            _ = try? X509Certificate(der: bytes)
+            _ = HTTPFramer.parse(bytes)
+            _ = SSHIdentification.parse(bytes)
+            _ = SSHKEXInit.parse(bytes)
+            _ = try? QUICDecoder().decode(bytes)
+            _ = try? WireGuardDecoder().decode(bytes)
+            _ = try? RADIUSDecoder().decode(bytes)
+            _ = try? SIPDecoder().decode(bytes)
+            _ = try? GTPv1Decoder().decode(bytes)
+            _ = try? BFDDecoder().decode(bytes)
+            _ = try? NetFlowDecoder().decode(bytes)
+            _ = try? SFlowDecoder().decode(bytes)
+            _ = BGPMessage.parse(bytes)
+            _ = ModbusTCPMessage.parse(bytes)
+        }
+    }
+
+    @Test("Deterministic fuzzing across DTLS, HTTP2/HPACK, HTTPChunk, SSH, SMB2/NTLM, Kerberos, LDAP, PG/MySQL/RESP, OSPFv3, LLDP never traps")
+    func fuzzNewParsers() {
+        var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func nextByte() -> UInt8 {
+            rng ^= rng << 13
+            rng ^= rng >> 7
+            rng ^= rng << 17
+            return UInt8(truncatingIfNeeded: rng)
+        }
+        for i in 0..<250 {
+            let len = i % 96
+            var bytes = [UInt8](repeating: 0, count: len)
+            for j in 0..<len { bytes[j] = nextByte() }
+            let data = Data(bytes)
+
+            _ = try? DTLSDecoder().decode(data)
+            _ = try? QUICDecoder().decode(data)
+            _ = QUICDecoder.decryptServerInitial(packet: data, clientDCID: data.prefix(8), version: 1)
+            _ = TLSClientHello.parse(data)
+            _ = TLSServerHello.parse(data)
+            _ = HTTPChunkFramer.parseChunk(data)
+            _ = HTTP2Framer.parseFrame(data)
+            var hpackTable = HPACKDynamicTable()
+            _ = try? HPACKDecoder.decode(data, dynamicTable: &hpackTable)
+            _ = SSHBinaryPacket.parse(data)
+            _ = SSHKEXDHReply.parsePayload(data)
+            _ = try? LinuxSLL2Decoder().decode(data)
+            _ = SMTPFramer.parse(data)
+            _ = FTPFramer.parse(data)
+            _ = IMAPFramer.parse(data)
+            _ = POP3Framer.parse(data)
+            _ = NTLMMessage.parse(data)
+            _ = SMB2Message.parse(data)
+            _ = KerberosMessage.parse(data)
+            _ = LDAPMessage.parse(data)
+            _ = PostgreSQLFramer.parseStartup(data)
+            _ = PostgreSQLFramer.parseMessage(data)
+            if let mp = MySQLPacket.parse(data) {
+                _ = mp.parseInitialHandshake()
+                _ = mp.parseHandshakeResponse()
+                _ = mp.comQuerySQL
+            }
+            _ = RESPFramer.parse(data)
+            _ = try? OSPFDecoder().decode(data)
+            _ = try? LLDPDecoder().decode(data)
+            _ = ICMPv6(type: 137, code: 0, payload: data).redirect
+            _ = ICMPv6(type: 134, code: 0, payload: data).routerAdvertisement
+        }
+    }
+
+    @Test("Fuzzing Geneve, L2TP, ERSPAN, RUDP, SCTP chunks, pcapng metadata, and ByteDiff never traps")
+    func fuzzNewDecoders() {
+        var state: UInt64 = 0x5EED_C0DE_1234_5678
+        func nextByte() -> UInt8 {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return UInt8(truncatingIfNeeded: state >> 56)
+        }
+        func randomData(length: Int) -> Data {
+            Data((0..<length).map { _ in nextByte() })
+        }
+
+        let startLayers: [LayerType] = [.geneve, .l2tp, .erspan, .rudp, .sctp, .radiotap, .dot11]
+        for i in 0..<400 {
+            let len = i % 96
+            let bytes = randomData(length: len)
+            let layer = startLayers[i % startLayers.count]
+            let pkt = Packet.decode(bytes, startingAt: layer, using: .standard)
+            _ = pkt.summary
+            if let sctp = pkt.layer(SCTP.self) {
+                _ = sctp.isChecksumValid
+                for chunk in sctp.chunks {
+                    _ = chunk.dataChunk
+                    _ = chunk.initChunk
+                    _ = chunk.sackChunk
+                }
+            }
+            if let dot11 = pkt.layer(Dot11.self) {
+                _ = dot11.subtypeName
+                _ = dot11.ssid
+            }
+            _ = try? CaptureFile.readPcapNGMetadata(bytes)
+        }
+
+        for i in 0..<50 {
+            let a = randomData(length: (i * 7) % 120)
+            let b = randomData(length: (i * 11) % 120)
+            _ = ByteDiff.diff(a, b)
+        }
+    }
+}

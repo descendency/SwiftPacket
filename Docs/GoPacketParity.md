@@ -2,7 +2,7 @@
 
 Audited against [google/gopacket](https://github.com/google/gopacket).
 GoPacket is the core package plus fifteen sub-packages; this compares each
-against SwiftPacket 0.3.0. Priorities are chosen for SwiftPacket's driving
+against SwiftPacket 0.4.0. Priorities are chosen for SwiftPacket's driving
 consumer — a Zeek-style network monitor — where that differs from generic
 parity.
 
@@ -22,13 +22,14 @@ Worth stating first, because parity is not the ceiling:
 - **Memory safety as a tested invariant**: bounds-checked reads that throw,
   never trap, backed by fuzz suites. GoPacket recovers from panics instead.
 - **Structured concurrency**: backpressured `AsyncSequence` capture with
-  cancellation and Swift 6 actor-isolated reassembly.
+  cancellation and Swift 6 actor-isolated reassembly (each actor wraps a
+  synchronous `Engine` for single-threaded or embedded use).
 - **DNS rdata & ICMP ergonomics**: decoded TXT/MX/SRV/SOA/CAA/SVCB/HTTPS/EDNS0
   plus DNS-over-TCP framing, and quoted-flow recovery from truncated ICMP errors.
 
 ## Feature matrix
 
-| GoPacket component | What it is | SwiftPacket 0.3.0 status |
+| GoPacket component | What it is | SwiftPacket 0.4.0 status |
 |---|---|---|
 | core: Packet/Layer/lazy decode | decode model | ✅ have (`Packet`, `LayerIterator`, `layers(ofType:)`, `lastLayer(_:)`) |
 | core: `DecodeFailure`-style recovery | partial packets survive | ✅ have |
@@ -38,7 +39,7 @@ Worth stating first, because parity is not the ceiling:
 | core: `writer.go` — serialization | build packets | ✅ ~48 `SerializableLayer` conformances with public craft initializers & tunneled checksums |
 | `layers/` (~68 files) | protocol decoders | ✅ ~60+ protocols incl. IPv6 ext headers, IP-in-IP/6in4, Geneve, L2TP, ERSPAN II/III, RUDP, SCTP chunks + CRC-32C, Radiotap bits 0–19, 802.11 management IEs/WDS/QoS, WireGuard, RADIUS, SIP, GTPv1, BFD, Syslog, NetFlow, sFlow, BGP, Modbus/TCP, QUIC |
 | `pcap/`: live capture, offline, BPF | libpcap binding | ✅ have (incl. `setDirection`, `availableDatalinks`, `setDatalink`, `statistics`, `send`, `close`, `Interface.addresses`) |
-| `pcap/`: monitor mode, timestamp sources, buffer size | capture tuning | ✅ have (`CaptureConfig`: `monitorMode`, `bufferSize`, `timestampPrecision`, `timestampType`) |
+| `pcap/`: monitor mode, timestamp sources, buffer size | capture tuning | ✅ have (`CaptureConfig`: `monitorMode`, `bufferSize`, `timestampPrecision`, `timestampSource`) |
 | `pcapgo/`: pure-Go classic pcap & pcapng I/O | libpcap-free file I/O | ✅ have (`CaptureFileReader` streaming mmap + `CaptureFileWriter` multi-IDB, comments, ISB, NRB, DSB, and in-memory `encode`) |
 | `tcpassembly/` + `reassembly/` | TCP stream reassembly | ✅ have (`TCPReassembler` with `OverlapPolicy` + bidirectional `TCPConnectionAssembler`) |
 | `ip4defrag/` | IPv4 defragmentation | ✅ have (`IPDefragmenter` for IPv4 + IPv6 with `firstWins`/`lastWins`/`bsd`/`linux` `OverlapPolicy`) |

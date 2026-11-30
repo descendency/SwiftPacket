@@ -4,7 +4,7 @@ A packet capture, decoding, and serialization library for macOS and Linux,
 written in idiomatic Swift 6. Spiritually a Swift analogue of Google's
 [GoPacket](https://github.com/google/gopacket).
 
-> **Version 0.3.0** — a complete, tested capture → decode → serialize → filter
+> **Version 0.4.0** — a complete, tested capture → decode → serialize → filter
 > pipeline with GoPacket-class protocol breadth, QUIC/DTLS/HTTP2/TLS decryption,
 > JA4-family fingerprints, zero-copy capture & fast-path decoding, on macOS 13+
 > and Linux (Swift 6 toolchain + libpcap).
@@ -15,11 +15,29 @@ Add SwiftPacket to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/yourname/SwiftPacket.git", from: "0.3.0")
+    .package(url: "https://github.com/yourname/SwiftPacket.git", from: "0.4.0")
 ]
 ```
 
-and list `"SwiftPacket"` among your target's dependencies.
+and list `"SwiftPacket"` among your target's dependencies. That umbrella
+product re-exports everything, so `import SwiftPacket` gives the whole library.
+
+To pull in less, depend on one of the focused products instead:
+
+| Product | Contents | Needs libpcap |
+|---|---|---|
+| `SwiftPacket` | Everything below, re-exported by `import SwiftPacket` | yes |
+| `SwiftPacketCore` | Byte readers/writers, addresses, `Packet` / `Layer` / `DecoderRegistry` / `StackDecoder`, every protocol decoder, serialization and checksums, fingerprints, TLS/QUIC decryption, `LinkType`, `CaptureInfo` / `CapturedPacket`, `PacketSource` / `PacketSequence`, and the pure-Swift pcap/pcapng `CaptureFileReader` / `CaptureFileWriter` | **no** (no C dependencies at all) |
+| `SwiftPacketCapture` | `LiveCapture`, `AFPacketCapture` (Linux), libpcap-backed `PcapFileReader` / `PcapFileWriter`, `BPFProgram` / `MultiLinkBPFProgram`, `Devices` / `Interface`, `CaptureConfig`, `CaptureStatistics`, `PcapError` | yes |
+| `SwiftPacketReassembly` | `IPDefragmenter`, `TCPReassembler`, `TCPConnectionAssembler`, `TLSStreamAssembler`, `HTTPStreamAssembler`, `SSHStreamAssembler` (actors, each with a synchronous `.Engine`) | no |
+| `SwiftPacketOUI` | MAC OUI vendor lookup (depends on `SwiftPacketCore` only) | no |
+
+For example, a tool that only decodes bytes or reads capture files can use
+`.product(name: "SwiftPacketCore", package: "SwiftPacket")` and
+`import SwiftPacketCore`, and builds on a machine with no libpcap headers.
+(`SwiftPacketCore` still uses CryptoKit on Apple platforms and
+[swift-crypto](https://github.com/apple/swift-crypto) on Linux for
+fingerprint hashes and QUIC/TLS decryption.)
 
 ## Examples
 
@@ -64,6 +82,47 @@ print(stats.dropRate)
 try capture.send(packet.serializedData())
 ```
 
+## Capture sources
+
+`LiveCapture`, `PcapFileReader`, `AFPacketCapture` (Linux) and the pure-Swift
+`CaptureFileReader` all conform to `PacketSource`, so generic code
+(`some PacketSource` / `any PacketSource`) gets three ways to read from any of
+them:
+
+```swift
+func consume(_ source: any PacketSource) async throws {
+    for try await captured in source.packets() { … }               // owned packets
+    for try await batch in source.packetBatches(maxCount: 64) { … } // [CapturedPacket]
+    var stack = DecodedStack()                                       // zero-copy, see Fast path
+    while try await source.forEachBorrowedPacket(maxCount: 64, state: &stack, { view, stack in
+        decoder.decode(view, into: &stack)
+    }) > 0 {}
+}
+```
+
+Optional capabilities are small refinement protocols that generic code can
+ask for: `ClosablePacketSource` (`close()`; every built-in source),
+`FilterablePacketSource` (`setFilter(_:)`; the libpcap and `AF_PACKET`
+sources) and `StatisticsReportingPacketSource` (`statistics()`; `LiveCapture`
+and `AFPacketCapture`).
+
+The lifecycle is the same for every source:
+
+- **Single pass, one cursor.** `packets()`, `packetBatches` and borrowed reads
+  all draw from the same position; calling `packets()` twice does not restart
+  the source, and each packet goes to exactly one reader.
+- **End of source** is `nil` from an iterator and `0` from
+  `forEachBorrowedPacket`, and stays that way.
+- **Cancellation ends the source**: the read returns end of source (no
+  `CancellationError`), packets a sequence had read ahead are discarded, and
+  later reads also end. An idle libpcap capture wakes at once, an idle
+  `AF_PACKET` capture within its poll interval.
+- **`close()`** releases the handle, socket or file mapping early; reads after
+  it end immediately and handle operations throw `PcapError` `.handleClosed`.
+  A borrowed-read body may close its own source (the current view stays
+  valid until the body returns), but should not call other operations on a
+  libpcap or `AF_PACKET` source: the body runs on that source's read queue.
+
 ## Fingerprints & app-layer framing
 
 TLS and SSH handshakes yield JA3/JA4 and HASSH fingerprints; connections yield
@@ -87,9 +146,10 @@ Checksums validate against the pseudo-header (`packet.isTransportChecksumValid`,
 
 ## Reassembly
 
-Fragmented datagrams and TCP streams reassemble through actors you feed every
-packet. The `TLSStreamAssembler` completes the story for TLS — it recovers a
-certificate chain even when the handshake is split across many TCP segments:
+Fragmented datagrams and TCP streams reassemble through assemblers you feed
+every packet. The `TLSStreamAssembler` completes the story for TLS — it
+recovers a certificate chain even when the handshake is split across many TCP
+segments:
 
 ```swift
 let tls = TLSStreamAssembler()
@@ -105,7 +165,72 @@ for try await captured in reader.packets() {
 // Lower-level building blocks are available too:
 let defrag = IPDefragmenter()          // IPv4/IPv6 defragmentation
 let streams = TCPReassembler()         // ordered per-direction byte streams
+let pairs = TCPConnectionAssembler()   // client↔server pairing
+// … plus HTTPStreamAssembler and SSHStreamAssembler.
 ```
+
+**Synchronous engines.** Each of the six assemblers is an `actor` wrapping a
+synchronous value type, `IPDefragmenter.Engine`, `TCPReassembler.Engine`,
+`TCPConnectionAssembler.Engine`, `TLSStreamAssembler.Engine`,
+`HTTPStreamAssembler.Engine` and `SSHStreamAssembler.Engine`, with the same
+results. The actor does one hop per call. A single-threaded decode loop, or a
+larger engine that wants reassembly inside its own state, uses the engine
+directly with no `await`. The stream engines store a `TCPReassembler.Engine`
+inline, and the sink-style `process(_:into:)` overloads append to an array you
+reuse:
+
+```swift
+var http = HTTPStreamAssembler.Engine()
+var events: [HTTPStreamEvent] = []
+for captured in try CaptureFileReader(contentsOf: url).parsedPackets {
+    events.removeAll(keepingCapacity: true)
+    http.process(captured.decoded(using: .standard), into: &events)
+    for event in events { print(event.message.kind, event.body.count) }
+}
+let pending = http.close()
+```
+
+Engines are `Sendable` values with no locking. Don't mutate one from two
+threads at once: put it behind your own isolation, or use the actor.
+
+**Time comes from the packets.** Timeouts (`streamTimeout`,
+`reassemblyTimeout`) are measured in packet time, as `Int64` nanoseconds since
+the epoch. A packet decoded from a `CapturedPacket` uses its capture
+timestamp unless you pass `now:` / `nowNanoseconds:`, so replaying an old
+capture ages streams by the capture's own clock. A packet without metadata
+uses the latest time the engine has seen. `flush()` and `close()` with no time
+do the same. The wall clock is used only before the first timestamp arrives.
+An engine's clock is the maximum time it has seen and never runs backwards, so
+an out-of-order or merged capture can't underflow an idle check or evict
+everything at once.
+
+**`DecodedStack` input.** Every engine also takes a `DecodedStack` filled by
+`StackDecoder`, so you can feed it from the fast path:
+
+```swift
+// Called inside a borrow callback: `view` is valid only until it returns.
+func handle(_ view: borrowing BorrowedPacketView) {
+    decoder.decode(view, into: &stack)                     // a reused DecodedStack
+    for delivery in tcp.process(stack, ownership: .borrowed) {
+        consume(delivery.data)          // aliases the receive buffer: use it now
+    }
+}
+```
+
+To feed an engine from a capture source, pass it (with the stack) as the
+`state` of `forEachBorrowedPacket(maxCount:state:_:)`; see *Fast path*. No
+lock is needed: the state is moved to the reading thread and back. With
+`CaptureFileReader`'s synchronous `forEachBorrowedPacket(maxCount:_:)` the
+engine can simply be a local variable.
+
+Bytes an engine keeps between calls (out-of-order segments, IP fragments) are
+copied under `.borrowed`, the default. Use `.owned` when the stack was decoded
+from a `CapturedPacket` or from `Data`, and the engine keeps zero-copy slices
+instead. Delivered TCP bytes are slices of the packet, so index
+`delivery.data` from `startIndex`.
+
+Each table cap (`maximumStreams`, `maximumDatagrams`) evicts the least
+recently active entry in O(1).
 
 ## Native AF_PACKET capture (Linux)
 
@@ -116,6 +241,18 @@ cores, which libpcap's portable API cannot express. Filters still use tcpdump
 syntax. `LiveCapture` (libpcap) remains the cross-platform default. See
 [Docs/AFPacket.md](Docs/AFPacket.md).
 
+Both read `CaptureConfig`. Options only libpcap uses (`immediate`,
+`bufferSize`, `monitorMode`, `timestampPrecision`, `timestampSource`) and the
+`AF_PACKET` ring geometry (`afPacket: .init(blockSize:blockCount:)`) are
+documented per backend; out-of-range values throw `.invalidConfiguration`
+when the capture is opened:
+
+```swift
+let config = CaptureConfig(
+    snapshotLength: 2048, timestampSource: .adapter,
+    afPacket: .init(blockSize: 1 << 22, blockCount: 64))
+```
+
 ## Filtering
 
 ```swift
@@ -123,12 +260,51 @@ syntax. `LiveCapture` (libpcap) remains the cross-platform default. See
 let reader = try PcapFileReader(path: "capture.pcap")
 try reader.setFilter("tcp port 443")
 
+// Generic code can ask for the capability:
+if let filterable = source as? any FilterablePacketSource {
+    try filterable.setFilter("udp port 53")
+}
+
 // Userspace: test any packet against a compiled program (no privileges needed).
 let dnsFilter = try BPFProgram("udp port 53")
 for try await captured in reader.packets() where dnsFilter.matches(captured) {
     // …
 }
 ```
+
+## Errors
+
+Capture errors are typed, so code can react without parsing messages:
+
+```swift
+do {
+    let capture = try LiveCapture(interface: "en0")
+    try capture.setFilter(userExpression)
+} catch let error as PcapError {
+    switch error.kind {
+    case .permissionDenied: print("needs capture privileges")
+    case .noSuchDevice: print("no such interface")
+    case .filterCompileFailed: print("bad filter: \(error.message)")
+    default: print(error)  // new kinds may be added; keep a default
+    }
+}
+```
+
+`PcapError.kind` covers permission and promiscuous-permission denial, missing
+or down interfaces, unsupported monitor mode and timestamp settings,
+activation misuse, filter compile and install failures, closed handles,
+unsupported operations (statistics or injection on a savefile), missing,
+unreadable, or invalid files, I/O, and invalid configuration. `message` keeps
+libpcap's text and `code` the raw status (or, for `AF_PACKET`, the negated
+`errno`); `PcapError.Kind(pcapStatus:)` and `Kind(errno:)` expose the mapping.
+The pure-Swift file I/O throws `CaptureFileError` (`.fileNotFound`,
+`.cannotOpen`, `.unrecognizedFormat`, `.truncatedHeader`, `.malformed`) and
+`CaptureFileWriteError`.
+
+Decoding never throws: a decoder error becomes a trailing `DecodeFailure`
+layer. `packet.failedLayerType` (also on `DecodedStack` and the failure itself)
+names the layer whose decoder failed, and `DecodeFailure.decodingError` gives
+the typed `DecodingError`.
 
 ## Lazy decoding
 
@@ -150,11 +326,88 @@ let decoder = StackDecoder()
 var stack = DecodedStack()          // reused across packets
 for try await captured in reader.packets() {
     decoder.decode(captured, into: &stack)
-    if let tcp = stack.tcp { tally(tcp.destinationPort) }
+    if let tcp = stack.tcp { tally(tcp.destinationPort, at: stack.timestampNanoseconds!) }
 }
 ```
 
-Measure it yourself: `swift run -c release packet-bench`.
+For the last bit of speed, skip the copy out of the capture buffer as well:
+`forEachBorrowedPacket(maxCount:state:_:)` lends up to `maxCount` packets per
+call as `BorrowedPacketView`s pointing into libpcap's buffer, the
+`TPACKET_V3` ring, or the memory-mapped file. The body may run on the
+source's private read queue, so it is `@Sendable`; the mutable state the loop
+needs is passed as `state` instead of being captured. It is moved to the
+reading thread, handed to the body `inout`, and moved back into your local
+variable before the call returns (also when it throws). Nothing copies it and
+nothing else can reach it meanwhile, so no lock is needed:
+
+```swift
+let decoder = StackDecoder()
+var state = (stack: DecodedStack(), engine: TCPReassembler.Engine(), bytes: 0)
+while try await source.forEachBorrowedPacket(maxCount: 64, state: &state, { view, state in
+    decoder.decode(view, into: &state.stack)
+    // .borrowed: the engine copies whatever it keeps past this call.
+    for delivery in state.engine.process(state.stack, ownership: .borrowed) {
+        state.bytes += delivery.data.count
+    }
+}) > 0 {}
+```
+
+A view, and every `Data` slice decoded from it, is valid only until the body
+returns for that packet; copy what must outlive it (`view.toCapturedPacket()`).
+`CaptureFileReader` reads its file without any thread hop, so it also has a
+synchronous `forEachBorrowedPacket(maxCount:_:)` whose body is an ordinary
+closure that can use any local variable. It is the fastest way to read a
+capture:
+
+```swift
+var stack = DecodedStack()
+var engine = TCPReassembler.Engine()
+try CaptureFileReader(contentsOf: url).forEachBorrowedPacket { view in
+    decoder.decode(view, into: &stack)
+    _ = engine.process(stack, ownership: .borrowed)
+}
+```
+
+Measure it yourself: `swift run -c release packet-bench` (the `borrowed`
+lines).
+
+The fast path stays on for customized registries: routing (what comes after
+Ethernet, IP, UDP, TCP) is resolved through the registry's tables, with the
+untouched standard tables still resolved by static switches, and registering
+a decoder for a *new* layer type keeps the inline decoders. Only replacing the
+decoder for one of the inline layers (Ethernet, IPv4/IPv6, TCP, UDP, …) sends
+every layer through the registry.
+
+## Extending decoding
+
+Routing is data on the registry, not code in the decoders. Copy
+`DecoderRegistry.standard` and add routes by EtherType, IP protocol number,
+or UDP/TCP port, or a payload sniffer that recognizes your protocol's bytes:
+
+```swift
+extension LayerType {
+    // Ids are derived from the identifier (FNV-1a), outside SwiftPacket's
+    // reserved range 0..<65536, and stable across processes and platforms.
+    static let modbus = LayerType(identifier: "com.example.modbus", name: "Modbus", category: .application)
+}
+
+var registry = DecoderRegistry.standard
+registry.register(.modbus, decoder: ModbusDecoder())
+registry.route(tcpPort: 502, to: .modbus)
+registry.route(udpPort: 9999, to: .myProto)
+registry.route(etherType: EtherType(rawValue: 0x88B5), to: .myProto)
+registry.removeRoutes(udpPort: 53)                 // DNS port now decodes as Payload
+registry.addUDPSniffer(PayloadSniffer(name: "myproto", layerType: .myProto) { payload, _, _ in
+    payload.starts(with: [0x4D, 0x59, 0x50, 0x31])
+})
+
+let packet = captured.decoded(using: registry)     // StackDecoder(registry:) honours it too
+```
+
+Third-party decoders can route through the same tables by returning
+`.etherType(_:_:)`, `.ipProtocol(_:_:)`, `.udpPorts(source:destination:_:)`, or
+`.tcpPorts(source:destination:_:)` as their next decode. The DocC article
+*Extending decoding* covers precedence and sniffer phases.
 
 ## TLS & certificates
 
@@ -191,7 +444,8 @@ if let icmp = packet.layer(ICMPv4.self), icmp.isError {
 ## Reading & writing capture files (no libpcap)
 
 `CaptureFileReader` and `CaptureFileWriter` handle classic pcap **and** pcapng
-in pure Swift, so file-only tools need no system library:
+in pure Swift, so file-only tools need no system library. They live in
+`SwiftPacketCore`, so `import SwiftPacketCore` is enough:
 
 ```swift
 // Reads pcap or pcapng, autodetected; each packet carries its own link type.
@@ -201,12 +455,49 @@ for try await captured in reader.packets() {
 }
 
 // Write pcapng (or .pcap) with microsecond or nanosecond timestamps.
-let writer = try CaptureFileWriter(url: out, linkType: .ethernet, format: .pcapng)
-for packet in packets { writer.write(packet) }
+let writer = try CaptureFileWriter(
+    url: out, linkType: .ethernet, format: .pcapng, timestampPrecision: .nanosecond)
+for packet in packets { try writer.write(packet) }
 writer.close()
 ```
 
-The libpcap-backed `PcapFileReader`/`PcapFileWriter` remain available.
+The libpcap-backed `PcapFileReader`/`PcapFileWriter` remain available in
+`SwiftPacketCapture`.
+
+## Timestamps and capture metadata
+
+Capture times are stored exactly, as integer nanoseconds since the Unix epoch
+(`Int64`, covering 1677–2262). Every reader (classic pcap at either precision,
+pcapng at any `if_tsresol`, libpcap, Linux `AF_PACKET`) and every writer works
+in integers, so a nanosecond capture round-trips without loss.
+`CaptureInfo.timestamp` is still there as a `Date`, but a `Date` only resolves
+to about 120 ns for current dates, so prefer `timestampNanoseconds` for
+ordering, arithmetic, and re-writing.
+
+A packet decoded from a `CapturedPacket` keeps its capture metadata, so
+downstream code needs nothing else:
+
+```swift
+for try await captured in reader.packets() {
+    let packet = captured.decoded(using: .standard)
+    packet.timestampNanoseconds         // Int64? — exact
+    packet.timestamp                    // Date? — convenience, lossy
+    packet.captureInfo?.interfaceID     // lengths, pcapng interface/comment/direction
+    packet.linkType                     // LinkType?
+}
+```
+
+`captureInfo` and `linkType` are `nil` for packets decoded from bare bytes
+(`Packet.decode(_:startingAt:using:)`) or built by hand, and serialization
+ignores them. `DecodedStack` carries the same fields after
+`StackDecoder.decode(captured, into:)`, and `CapturedPacket(packet)` turns a
+decoded packet back into a capture.
+
+`PcapFileReader` opens files at nanosecond precision (libpcap scales
+microsecond files up exactly), `PcapFileWriter(path:linkType:timestampPrecision:)`
+writes either precision, and `LiveCapture.timestampPrecision` reports what the
+device actually delivers when `CaptureConfig.timestampPrecision = .nanosecond`
+is requested.
 
 ## Usage
 
@@ -233,14 +524,16 @@ for try await captured in reader.packets() {
 
 - macOS 13 or later
 - Swift 6 toolchain (Xcode 16 or a matching open-source toolchain)
-- libpcap (ships with macOS)
+- libpcap (ships with macOS; only `SwiftPacketCapture` uses it)
 
 ### Linux
 
 - A Swift 6 toolchain ([swift.org](https://www.swift.org/install/) or the
   `swift:6` container images)
 - libpcap development headers: `apt-get install libpcap-dev` (Debian/Ubuntu)
-  or `yum install libpcap-devel` (RHEL/Fedora)
+  or `yum install libpcap-devel` (RHEL/Fedora). Only `SwiftPacketCapture`
+  (and so the `SwiftPacket` umbrella) needs them; `SwiftPacketCore`,
+  `SwiftPacketReassembly`, and `SwiftPacketOUI` do not.
 - Hashing in the TLS/X.509 path uses [swift-crypto](https://github.com/apple/swift-crypto)
   on Linux (CryptoKit on Apple platforms); SwiftPM handles this automatically.
 
@@ -248,11 +541,17 @@ for try await captured in reader.packets() {
 
 ```sh
 swift build
-swift test
+swift test                                   # every test target
+swift test --filter SwiftPacketCoreTests     # one target (or a suite, e.g. VRRPTests)
+swift run -c release packet-bench            # decode / read / reassembly benchmarks
+Scripts/check-core-c-free.sh                 # on Linux without libpcap-dev: Core builds C-free
 ```
 
-CI builds and tests every push on both macOS and Linux
-(`.github/workflows/ci.yml`).
+CI (`.github/workflows/ci.yml`) builds and tests every push on macOS
+(Xcode 16.2, Swift 6.0) and on Linux with Swift 6.1 and 6.2 (the 6.2 leg is
+the one that compiles the `#if compiler(>=6.2)` paths), runs the tests under
+AddressSanitizer, builds in release, smoke-runs `packet-bench`, and builds
+`SwiftPacketCore` in a container that has no libpcap installed.
 
 Reading `.pcap` files needs no special permissions on either platform. Live
 capture does:
@@ -262,9 +561,44 @@ capture does:
 - **Linux** — root, or grant the binary raw-socket capabilities:
   `sudo setcap cap_net_raw,cap_net_admin+eip <binary>`.
 
-A design note for a native Linux `AF_PACKET` capture backend (kernel fanout,
-TPACKET_V3 rings) lives in [Docs/AFPacket.md](Docs/AFPacket.md); today live
-capture uses libpcap on both platforms.
+Live capture uses libpcap on both platforms (`LiveCapture`), or the native
+`AF_PACKET` backend on Linux (`AFPacketCapture`); its design notes are in
+[Docs/AFPacket.md](Docs/AFPacket.md).
+
+## Project layout
+
+```
+Sources/
+  SwiftPacketCore/        pure Swift, no C: decoding, protocols, serialization, capture files
+    Decode/               Packet, Layer, LayerType, DecoderRegistry and routing, StackDecoder, ByteReader
+    Protocols/            one file per protocol, by domain (see Protocols/README.md):
+                          Link/ Network/ Transport/ Tunnel/ Wireless/ Routing/ Application/ Security/
+    Serialize/            SerializeBuffer, ByteWriter, checksums and checksum validation
+    Capture/              CapturedPacket, CaptureInfo, LinkType, PacketSource, pcap/pcapng reader & writer
+    Utilities/            hexDump, ByteDiff
+    SwiftPacketCore.docc/ the DocC catalog
+  SwiftPacketCapture/     libpcap and AF_PACKET capture, PcapFileReader/Writer, BPF, PcapError
+  SwiftPacketReassembly/  IPDefragmenter, TCP reassembly, TLS/HTTP/SSH stream assemblers
+  SwiftPacket/            the umbrella module (re-exports the three above)
+  SwiftPacketOUI/         MAC vendor lookup
+  Cpcap/, CLinuxPacket/   C shims for libpcap and AF_PACKET
+  list-interfaces/, dump-pcap/, live-dump/, packet-bench/   example tools and the benchmark
+Tests/
+  SwiftPacketCoreTests/   mirrors the core: Decode/, Protocols/<Domain>/<Protocol>Tests.swift,
+                          Serialize/ (including RoundTripTests, which covers every SerializableLayer),
+                          Capture/, Utilities/, OUI/
+  SwiftPacketCaptureTests/, SwiftPacketReassemblyTests/   one file per source type or feature
+  SwiftPacketTests/       umbrella re-exports and cross-module integration tests
+  SwiftPacketTestSupport/ shared fixtures and builders (package access)
+Scripts/                  CI helper scripts
+Docs/                     design notes
+```
+
+A new protocol goes in `Sources/SwiftPacketCore/Protocols/<Domain>/Name.swift`
+with its decoder and, if it serializes, its `SerializableLayer` conformance;
+its tests go in `Tests/SwiftPacketCoreTests/Protocols/<Domain>/NameTests.swift`,
+and a new `SerializableLayer` needs a case in `RoundTripTests` (a test fails
+until it has one).
 
 ## Roadmap
 
@@ -284,7 +618,7 @@ capture uses libpcap on both platforms.
 - [x] **Phase 13** — Layer breadth: NDP/MLD (ICMPv6 accessors), CDP, EAP, OSPFv2, the Radiotap + 802.11 wireless stack, and serialization for VLAN/GRE/VXLAN/DHCP/NTP.
 - [x] **Phase 14** — Native Linux AF_PACKET capture (`TPACKET_V3` ring + `PACKET_FANOUT`), OUI vendor lookup, `live-dump` example.
 
-Full GoPacket parity is reached; remaining protocols (SIP, RADIUS, GTP, sFlow, BFD, …) are added on demand. Gap analysis: [Docs/GoPacketParity.md](Docs/GoPacketParity.md).
+Full GoPacket parity is reached, plus on-demand protocols (WireGuard, RADIUS, SIP, GTPv1-U, BFD, Syslog, NetFlow, sFlow, BGP, Modbus, and the enterprise, mail, and database framers). Gap analysis: [Docs/GoPacketParity.md](Docs/GoPacketParity.md).
 
 ## Documentation
 
@@ -292,8 +626,15 @@ API docs are provided as a DocC catalog. Build them with the
 [Swift-DocC plugin](https://github.com/swiftlang/swift-docc-plugin):
 
 ```sh
-swift package generate-documentation --target SwiftPacket
+swift package generate-documentation --target SwiftPacketCore
 ```
+
+(The catalog lives in `SwiftPacketCore`, which owns nearly all the public
+symbols; `SwiftPacket` itself is only a re-exporting umbrella.) Besides the
+symbol reference it has articles on getting started, choosing a decode path
+(with measured costs), bytes and lifetimes (slices, borrowed views,
+`PacketBufferOwnership`), capture sources and errors, reassembly and packet
+time, and extending decoding.
 
 or in Xcode via **Product → Build Documentation**.
 

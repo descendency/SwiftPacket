@@ -1,0 +1,144 @@
+import Foundation
+
+/// An IPv6 packet header (RFC 8200), fixed 40-byte form.
+public struct IPv6: Layer {
+    public static let layerType = LayerType.ipv6
+
+    public let version: UInt8
+    public let trafficClass: UInt8
+    public let flowLabel: UInt32
+    public let payloadLength: Int
+    public let nextHeader: IPProtocol
+    public let hopLimit: UInt8
+    public let sourceAddress: IPv6Address
+    public let destinationAddress: IPv6Address
+    public let payload: Data
+
+    /// The bytes this layer was decoded from (empty when crafted); the
+    /// header is sliced from it on demand rather than at decode time.
+    fileprivate let decodedBytes: Data
+    public var layerContents: Data { decodedBytes.headSlice(40) }
+    public var layerPayload: Data { payload }
+
+    /// Creates an IPv6 header for packet crafting / serialization.
+    public init(
+        version: UInt8 = 6,
+        trafficClass: UInt8 = 0,
+        flowLabel: UInt32 = 0,
+        payloadLength: Int = 0,
+        nextHeader: IPProtocol,
+        hopLimit: UInt8 = 64,
+        sourceAddress: IPv6Address,
+        destinationAddress: IPv6Address,
+        payload: Data = Data()
+    ) {
+        self.version = version
+        self.trafficClass = trafficClass
+        self.flowLabel = flowLabel
+        self.payloadLength = payloadLength
+        self.nextHeader = nextHeader
+        self.hopLimit = hopLimit
+        self.sourceAddress = sourceAddress
+        self.destinationAddress = destinationAddress
+        self.payload = payload
+        self.decodedBytes = Data()
+    }
+
+    fileprivate init(
+        version: UInt8, trafficClass: UInt8, flowLabel: UInt32, payloadLength: Int,
+        nextHeader: IPProtocol, hopLimit: UInt8, sourceAddress: IPv6Address,
+        destinationAddress: IPv6Address, payload: Data, decodedBytes: Data
+    ) {
+        self.version = version
+        self.trafficClass = trafficClass
+        self.flowLabel = flowLabel
+        self.payloadLength = payloadLength
+        self.nextHeader = nextHeader
+        self.hopLimit = hopLimit
+        self.sourceAddress = sourceAddress
+        self.destinationAddress = destinationAddress
+        self.payload = payload
+        self.decodedBytes = decodedBytes
+    }
+}
+
+/// Decodes the fixed 40-byte IPv6 header and chains into extension headers
+/// (Hop-by-Hop, Routing, Fragment, Destination Options) and L4 transports.
+public struct IPv6Decoder: LayerDecoder {
+    public init() {}
+
+    public func decode(_ data: Data) throws -> DecodeResult {
+        let (layer, next) = try IPv6.decodeValue(data, routing: DeferredRouting())
+        return DecodeResult(layer: layer, next: next)
+    }
+}
+
+extension IPv6 {
+    /// Concrete, non-boxing decode for the ``StackDecoder`` fast path.
+    static func decodeValue<Router: NextLayerRouter>(
+        _ data: Data, routing: Router
+    ) throws -> (IPv6, NextDecode) {
+        try data.withByteReader { (reader: inout RawByteReader) -> (IPv6, NextDecode) in
+
+            let word = try reader.readUInt32()
+            let version = UInt8(word >> 28)
+            guard version == 6 else {
+                throw DecodingError.invalidValue(field: "IP version", value: UInt64(version))
+            }
+            let trafficClass = UInt8((word >> 20) & 0xFF)
+            let flowLabel = word & 0x000F_FFFF
+
+            let payloadLength = Int(try reader.readUInt16())
+            let nextHeader = IPProtocol(rawValue: try reader.readUInt8())
+            let hopLimit = try reader.readUInt8()
+            let source = try reader.readIPv6Address()
+            let destination = try reader.readIPv6Address()
+
+            let base = data.startIndex
+            let available = data.count
+            let declaredEnd = 40 + payloadLength
+            // Clamp to declared payload length so trailing link padding is stripped.
+            // Only a jumbogram (payloadLength == 0 with Hop-by-Hop) runs to `available`.
+            let isPossibleJumbogram = (payloadLength == 0 && nextHeader == .hopByHop)
+            let end = (!isPossibleJumbogram && declaredEnd <= available) ? declaredEnd : available
+            let payload = data[(base + 40)..<(base + end)]
+
+            let layer = IPv6(
+                version: version,
+                trafficClass: trafficClass,
+                flowLabel: flowLabel,
+                payloadLength: payloadLength,
+                nextHeader: nextHeader,
+                hopLimit: hopLimit,
+                sourceAddress: source,
+                destinationAddress: destination,
+                payload: payload,
+                decodedBytes: data
+            )
+
+            if payload.isEmpty || nextHeader == .noNextHeader {
+                return (layer, .done)
+            }
+            return (layer, routing.ipProtocol(nextHeader, payload))
+        }
+    }
+}
+
+// MARK: - Serialization
+
+extension IPv6: SerializableLayer {
+    public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
+        let length = options.fixLengths ? buffer.count : payloadLength
+        var writer = ByteWriter(capacity: 40)
+        let word = (UInt32(version) << 28) | (UInt32(trafficClass) << 20) | (flowLabel & 0x000F_FFFF)
+        writer.writeUInt32(word)
+        writer.writeUInt16(UInt16(length & 0xFFFF))
+        writer.writeUInt8(nextHeader.rawValue)
+        writer.writeUInt8(hopLimit)
+        writer.writeUInt64(sourceAddress.high)
+        writer.writeUInt64(sourceAddress.low)
+        writer.writeUInt64(destinationAddress.high)
+        writer.writeUInt64(destinationAddress.low)
+        buffer.prepend(writer.data)
+    }
+}

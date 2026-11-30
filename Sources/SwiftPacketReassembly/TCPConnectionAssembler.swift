@@ -1,0 +1,399 @@
+import Foundation
+import SwiftPacketCore
+
+/// The direction of bytes within a bidirectional TCP connection tracked by
+/// ``TCPConnectionAssembler``.
+public enum TCPDirection: Sendable, Hashable, CustomStringConvertible {
+    /// Bytes flowing from the connection initiator (SYN sender, or first-seen
+    /// endpoint on a mid-stream capture) to the responder.
+    case clientToServer
+    /// Bytes flowing from the responder back to the initiator.
+    case serverToClient
+
+    public var description: String {
+        switch self {
+        case .clientToServer: return "client→server"
+        case .serverToClient: return "server→client"
+        }
+    }
+}
+
+/// An ordered byte-stream event belonging to one direction of a paired
+/// bidirectional TCP connection.
+public struct TCPConnectionEvent: Sendable {
+    /// The canonical bidirectional 5-tuple identifying the connection.
+    public let connection: ConnectionKey
+    /// The directional half-stream key for this event.
+    public let stream: TCPStreamKey
+    /// Whether these bytes flow client→server or server→client.
+    public let direction: TCPDirection
+    /// Reassembled, in-order bytes (empty on bare close/gap notifications).
+    public let data: Data
+    /// Absolute TCP sequence number of the first byte of ``data``.
+    public let sequenceNumber: UInt32
+    /// Number of missing bytes skipped immediately before ``data``.
+    public let gapLength: Int
+    /// Whether this half-stream closed here (FIN, RST, or idle eviction).
+    public let isEnd: Bool
+    /// Whether the entire bidirectional connection is now closed (both halves
+    /// closed, RST observed, or assembler closed).
+    public let isConnectionClosed: Bool
+
+    /// Whether a capture gap preceded these bytes.
+    public var hasGap: Bool { gapLength > 0 }
+}
+
+/// Current state summary for an active bidirectional TCP connection.
+public struct TCPConnectionSnapshot: Sendable, Equatable {
+    public let connection: ConnectionKey
+    public let clientStream: TCPStreamKey
+    public let serverStream: TCPStreamKey
+    public let clientClosed: Bool
+    public let serverClosed: Bool
+    public let clientBytes: Int
+    public let serverBytes: Int
+}
+
+/// Reassembles TCP segments into paired bidirectional connections
+/// (client↔server), the Swift counterpart to GoPacket's bidirectional
+/// `tcpassembly`.
+///
+/// Each packet's two half-streams are correlated under their canonical
+/// ``ConnectionKey``. Direction is inferred from the TCP handshake (`SYN`
+/// identifies the client, `SYN+ACK` identifies the server) and falls back to
+/// first-seen order for mid-stream captures.
+///
+/// An `actor` that owns one ``Engine`` (which composes a
+/// ``TCPReassembler/Engine`` directly) and forwards every call to it: one
+/// actor hop per call, so concurrent callers see strictly serialized state
+/// transitions. Timeouts follow packet time; see ``TCPReassembler/Engine``.
+public actor TCPConnectionAssembler {
+    private var engine: Engine
+
+    public init(configuration: TCPReassembler.Configuration = .init()) {
+        self.engine = Engine(configuration: configuration)
+    }
+
+    /// The number of bidirectional TCP connections currently tracked.
+    public var connectionCount: Int { engine.connectionCount }
+
+    /// The number of underlying half-streams currently tracked.
+    public var streamCount: Int { engine.streamCount }
+
+    /// Returns a snapshot of an active connection, or `nil` if unknown/closed.
+    public func snapshot(for connection: ConnectionKey) -> TCPConnectionSnapshot? {
+        engine.snapshot(for: connection)
+    }
+
+    /// Processes one packet and returns any ordered bidirectional events it
+    /// made deliverable. `now` defaults to the packet's capture timestamp
+    /// (see ``TCPReassembler/Engine`` for the full rules).
+    public func process(_ packet: Packet, now: Date? = nil) -> [TCPConnectionEvent] {
+        engine.process(packet, nowNanoseconds: ReassemblyClock.nanoseconds(now))
+    }
+
+    /// Processes one packet at an explicit time in nanoseconds.
+    public func process(_ packet: Packet, nowNanoseconds: Int64) -> [TCPConnectionEvent] {
+        engine.process(packet, nowNanoseconds: nowNanoseconds)
+    }
+
+    /// Processes a stack filled by `StackDecoder` that owns its bytes (decoded
+    /// from a `CapturedPacket` or `Data`); feed borrowed-buffer stacks to an
+    /// ``Engine`` inside the borrow callback instead.
+    public func process(_ stack: DecodedStack, nowNanoseconds: Int64? = nil) -> [TCPConnectionEvent] {
+        engine.process(stack, ownership: .owned, nowNanoseconds: nowNanoseconds)
+    }
+
+    /// Skips past unrecoverable gaps and evicts idle half-streams and
+    /// connections. `now` defaults to the latest packet time seen.
+    public func flush(force: Bool = false, now: Date? = nil) -> [TCPConnectionEvent] {
+        engine.flush(force: force, nowNanoseconds: ReassemblyClock.nanoseconds(now))
+    }
+
+    /// ``flush(force:now:)`` at an explicit time in nanoseconds.
+    public func flush(force: Bool = false, nowNanoseconds: Int64) -> [TCPConnectionEvent] {
+        engine.flush(force: force, nowNanoseconds: nowNanoseconds)
+    }
+
+    /// Drains and removes every tracked connection (end of capture).
+    public func close(now: Date? = nil) -> [TCPConnectionEvent] {
+        engine.close(nowNanoseconds: ReassemblyClock.nanoseconds(now))
+    }
+
+    /// ``close(now:)`` at an explicit time in nanoseconds.
+    public func close(nowNanoseconds: Int64) -> [TCPConnectionEvent] {
+        engine.close(nowNanoseconds: nowNanoseconds)
+    }
+}
+
+extension TCPConnectionAssembler {
+    /// The synchronous engine behind ``TCPConnectionAssembler``: a
+    /// ``TCPReassembler/Engine`` plus the connection table, as a value you own
+    /// and call without `await`.
+    ///
+    /// Not thread-safe: mutate one instance from one thread at a time (wrap
+    /// it in your own isolation, or use the ``TCPConnectionAssembler`` actor).
+    /// Time, input and ownership rules are those of ``TCPReassembler/Engine``.
+    /// The connection cap (``TCPReassembler/Configuration/maximumStreams``)
+    /// evicts the least recently active connection in O(1).
+    public struct Engine: Sendable {
+        fileprivate struct ConnectionState: Sendable {
+            var clientStream: TCPStreamKey
+            var handshakeConfirmed: Bool
+            var clientClosed = false
+            var serverClosed = false
+            var clientBytes = 0
+            var serverBytes = 0
+            var lastActivity: Int64
+        }
+
+        /// The configuration of the underlying TCP engine and the connection
+        /// cap.
+        public let configuration: TCPReassembler.Configuration
+        private let timeoutNanoseconds: Int64
+        private var tcp: TCPReassembler.Engine
+        private var connections = LRUTable<ConnectionKey, ConnectionState>()
+        private var clock = ReassemblyClock()
+        /// Reused per call so composing the TCP engine allocates no
+        /// intermediate deliveries array.
+        private var scratch: [TCPSegmentDelivery] = []
+
+        public init(configuration: TCPReassembler.Configuration = .init()) {
+            self.configuration = configuration
+            self.timeoutNanoseconds = ReassemblyClock.nanoseconds(configuration.streamTimeout)
+            self.tcp = TCPReassembler.Engine(configuration: configuration)
+        }
+
+        /// The number of bidirectional TCP connections currently tracked.
+        public var connectionCount: Int { connections.count }
+
+        /// The number of underlying half-streams currently tracked.
+        public var streamCount: Int { tcp.streamCount }
+
+        /// Returns a snapshot of an active connection, or `nil` if unknown/closed.
+        public func snapshot(for connection: ConnectionKey) -> TCPConnectionSnapshot? {
+            guard let state = connections.peek(connection) else { return nil }
+            return TCPConnectionSnapshot(
+                connection: connection,
+                clientStream: state.clientStream,
+                serverStream: state.clientStream.reversed,
+                clientClosed: state.clientClosed,
+                serverClosed: state.serverClosed,
+                clientBytes: state.clientBytes,
+                serverBytes: state.serverBytes)
+        }
+
+        // MARK: Entry points
+
+        /// Processes one packet, appending its events to `events`.
+        public mutating func process(
+            _ packet: Packet, nowNanoseconds: Int64? = nil, into events: inout [TCPConnectionEvent]
+        ) {
+            guard let tcpLayer = packet.layer(TCP.self),
+                let network = packet.networkFlow,
+                let transport = packet.transportFlow
+            else { return }
+            let now = resolve(nowNanoseconds, packet.timestampNanoseconds)
+            ingest(
+                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
+                copyRetained: false, into: &events)
+        }
+
+        /// Processes one packet and returns its events.
+        public mutating func process(_ packet: Packet, nowNanoseconds: Int64? = nil) -> [TCPConnectionEvent] {
+            var events: [TCPConnectionEvent] = []
+            process(packet, nowNanoseconds: nowNanoseconds, into: &events)
+            return events
+        }
+
+        /// Processes a stack filled by `StackDecoder`, appending its events
+        /// (see ``TCPReassembler/Engine/process(_:ownership:nowNanoseconds:into:)``
+        /// for `ownership`).
+        public mutating func process(
+            _ stack: DecodedStack, ownership: PacketBufferOwnership = .borrowed,
+            nowNanoseconds: Int64? = nil, into events: inout [TCPConnectionEvent]
+        ) {
+            guard let tcpLayer = stack.tcp,
+                let network = stack.networkFlow,
+                let transport = stack.transportFlow
+            else { return }
+            let now = resolve(nowNanoseconds, stack.timestampNanoseconds)
+            ingest(
+                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
+                copyRetained: ownership == .borrowed, into: &events)
+        }
+
+        /// Processes a stack filled by `StackDecoder` and returns its events.
+        public mutating func process(
+            _ stack: DecodedStack, ownership: PacketBufferOwnership = .borrowed,
+            nowNanoseconds: Int64? = nil
+        ) -> [TCPConnectionEvent] {
+            var events: [TCPConnectionEvent] = []
+            process(stack, ownership: ownership, nowNanoseconds: nowNanoseconds, into: &events)
+            return events
+        }
+
+        /// Skips past unrecoverable gaps and evicts idle half-streams and
+        /// connections, appending the events.
+        public mutating func flush(
+            force: Bool = false, nowNanoseconds: Int64? = nil, into events: inout [TCPConnectionEvent]
+        ) {
+            let now = resolve(nowNanoseconds, nil)
+            scratch.removeAll(keepingCapacity: true)
+            tcp.flush(force: force, at: now, into: &scratch)
+            mapDeliveries(isRST: false, now: now, forceCloseConnection: false, into: &events)
+            // Connections are ordered by last activity: the idle ones are a
+            // prefix.
+            while let idle = connections.withOldest({ _, state in
+                ReassemblyClock.isIdle(last: state.lastActivity, now: now, timeout: timeoutNanoseconds)
+            }), idle {
+                connections.removeOldest()
+            }
+        }
+
+        /// Skips past unrecoverable gaps and evicts idle state.
+        public mutating func flush(force: Bool = false, nowNanoseconds: Int64? = nil) -> [TCPConnectionEvent] {
+            var events: [TCPConnectionEvent] = []
+            flush(force: force, nowNanoseconds: nowNanoseconds, into: &events)
+            return events
+        }
+
+        /// Drains and removes every tracked connection (end of capture),
+        /// appending the events; each is marked
+        /// ``TCPConnectionEvent/isConnectionClosed``.
+        public mutating func close(nowNanoseconds: Int64? = nil, into events: inout [TCPConnectionEvent]) {
+            let now = resolve(nowNanoseconds, nil)
+            scratch.removeAll(keepingCapacity: true)
+            tcp.closeAll(into: &scratch)
+            mapDeliveries(isRST: false, now: now, forceCloseConnection: true, into: &events)
+            connections.removeAll()
+        }
+
+        /// Drains and removes every tracked connection (end of capture).
+        public mutating func close(nowNanoseconds: Int64? = nil) -> [TCPConnectionEvent] {
+            var events: [TCPConnectionEvent] = []
+            close(nowNanoseconds: nowNanoseconds, into: &events)
+            return events
+        }
+
+        // MARK: Internals
+
+        @inline(__always)
+        private mutating func resolve(_ explicit: Int64?, _ packet: Int64?) -> Int64 {
+            let (now, rebased) = clock.advance(explicit: explicit, packet: packet)
+            if rebased {
+                tcp.restamp(now)
+                connections.updateAll { $0.lastActivity = now }
+            }
+            return now
+        }
+
+        private mutating func ingest(
+            _ tcpLayer: TCP, key streamKey: TCPStreamKey, now: Int64, copyRetained: Bool,
+            into events: inout [TCPConnectionEvent]
+        ) {
+            updateConnectionRole(connKey: streamKey.connection, streamKey: streamKey, tcp: tcpLayer, now: now)
+            scratch.removeAll(keepingCapacity: true)
+            tcp.ingest(tcpLayer, key: streamKey, now: now, copyRetained: copyRetained, into: &scratch)
+            if !scratch.isEmpty {
+                mapDeliveries(isRST: tcpLayer.rst, now: now, forceCloseConnection: false, into: &events)
+            }
+        }
+
+        private mutating func updateConnectionRole(
+            connKey: ConnectionKey, streamKey: TCPStreamKey, tcp: TCP, now: Int64
+        ) {
+            if var state = connections.take(connKey) {
+                state.lastActivity = now
+                if !state.handshakeConfirmed && state.clientBytes == 0 && state.serverBytes == 0 {
+                    if tcp.syn && !tcp.ack {
+                        state.clientStream = streamKey
+                        state.handshakeConfirmed = true
+                    } else if tcp.syn && tcp.ack {
+                        state.clientStream = streamKey.reversed
+                        state.handshakeConfirmed = true
+                    }
+                }
+                connections.append(connKey, state)
+            } else {
+                let clientStream: TCPStreamKey
+                let confirmed: Bool
+                if tcp.syn && !tcp.ack {
+                    clientStream = streamKey
+                    confirmed = true
+                } else if tcp.syn && tcp.ack {
+                    clientStream = streamKey.reversed
+                    confirmed = true
+                } else {
+                    clientStream = streamKey
+                    confirmed = false
+                }
+                connections.append(
+                    connKey,
+                    ConnectionState(clientStream: clientStream, handshakeConfirmed: confirmed, lastActivity: now))
+                while connections.count > configuration.maximumStreams {
+                    connections.removeOldest()
+                }
+            }
+        }
+
+        /// Maps `scratch` (the TCP engine's deliveries) to connection events.
+        ///
+        /// A connection that closes part-way through a batch (possible in
+        /// `flush` and `close`, which cover many streams) keeps its roles for
+        /// the rest of the batch, so its other half-stream's events still get
+        /// the right direction and are not re-registered as a new connection.
+        private mutating func mapDeliveries(
+            isRST: Bool, now: Int64, forceCloseConnection: Bool, into events: inout [TCPConnectionEvent]
+        ) {
+            events.reserveCapacity(events.count + scratch.count)
+            var closedInBatch: [ConnectionKey: ConnectionState] = [:]
+
+            for delivery in scratch {
+                let connKey = delivery.stream.connection
+                let wasClosed = closedInBatch[connKey]
+                var state =
+                    wasClosed ?? connections.take(connKey)
+                    ?? ConnectionState(
+                        clientStream: delivery.stream, handshakeConfirmed: false, lastActivity: now)
+                state.lastActivity = now
+
+                let direction: TCPDirection =
+                    (delivery.stream == state.clientStream) ? .clientToServer : .serverToClient
+
+                switch direction {
+                case .clientToServer:
+                    state.clientBytes += delivery.data.count
+                    if delivery.isEnd { state.clientClosed = true }
+                case .serverToClient:
+                    state.serverBytes += delivery.data.count
+                    if delivery.isEnd { state.serverClosed = true }
+                }
+
+                if isRST && delivery.isEnd {
+                    state.clientClosed = true
+                    state.serverClosed = true
+                }
+
+                let connClosed =
+                    wasClosed != nil || forceCloseConnection || (state.clientClosed && state.serverClosed)
+                if connClosed {
+                    closedInBatch[connKey] = state
+                } else {
+                    connections.append(connKey, state)
+                }
+
+                events.append(
+                    TCPConnectionEvent(
+                        connection: connKey,
+                        stream: delivery.stream,
+                        direction: direction,
+                        data: delivery.data,
+                        sequenceNumber: delivery.sequenceNumber,
+                        gapLength: delivery.gapLength,
+                        isEnd: delivery.isEnd,
+                        isConnectionClosed: connClosed))
+            }
+        }
+    }
+}

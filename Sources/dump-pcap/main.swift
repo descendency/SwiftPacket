@@ -75,7 +75,9 @@ do {
         print("Filter: \(filterExpression)")
     }
 
-    let tlsAssembler = tlsMode ? TLSStreamAssembler() : nil
+    // The synchronous engine: this loop is single-threaded, so no actor hop
+    // per packet. Timeouts follow each packet's capture timestamp.
+    var tlsEngine = tlsMode ? TLSStreamAssembler.Engine() : nil
     var flowCounts: [ConnectionKey: (packets: Int, bytes: Int)] = [:]
     var count = 0
 
@@ -99,8 +101,8 @@ do {
             flowCounts[key] = (prev.packets + 1, prev.bytes + captured.data.count)
         }
 
-        if let tlsAssembler {
-            let events = await tlsAssembler.process(packet, now: captured.info.timestamp)
+        if tlsEngine != nil {
+            let events = tlsEngine!.process(packet)
             for event in events {
                 switch event.discovery {
                 case .clientHello:
@@ -127,9 +129,7 @@ do {
         }
     }
 
-    if let tlsAssembler {
-        _ = await tlsAssembler.close()
-    }
+    _ = tlsEngine?.close()
 
     if flowMode {
         for (key, stats) in flowCounts.sorted(by: { $0.value.bytes > $1.value.bytes }) {

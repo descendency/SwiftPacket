@@ -24,6 +24,12 @@ jobs:
         run: swift test --sanitize=address
       - name: Release build
         run: swift build -c release
+      # A smoke test so the benchmark keeps building and running. No timing
+      # assertions: shared runners are far too noisy for that.
+      - name: Benchmark smoke test
+        run: |
+          swift build -c release --product packet-bench
+          .build/release/packet-bench 2000
 
   linux:
     name: Linux (Swift 6, ${{ matrix.image }})
@@ -31,39 +37,65 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 6.1 only: the pinned swift-asn1 1.7.1 (transitive, via
+        # 6.1 is the floor: the pinned swift-asn1 1.7.1 (transitive, via
         # swift-crypto) ships a tools-version-6.1 manifest that the 6.0.x
         # toolchain cannot load. Same floor as SwiftFlow's and SwiftBeat's
-        # CI.
-        image: ["swift:6.1"]
+        # CI. 6.2 compiles the `#if compiler(>=6.2)` paths
+        # (`nonisolated(nonsending)` iteration, borrowed reads) that no other
+        # leg reaches.
+        image: ["swift:6.1", "swift:6.2"]
     container: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install libpcap and libcap tools
-        run: apt-get update && apt-get install -y libpcap-dev libcap2-bin
+      - name: Install libpcap
+        run: apt-get update && apt-get install -y libpcap-dev
       - name: Swift version
         run: swift --version
       - name: Build
         run: swift build -v
       - name: Build tests
         run: swift build --build-tests
-      # Grant the test runner the capabilities packet capture needs
-      # (CAP_NET_RAW to open AF_PACKET sockets, CAP_NET_ADMIN for promiscuous
-      # mode / fanout), so capture-path tests can run without full root. The
-      # swift:* containers already run as root, so this is belt-and-suspenders
-      # and never fails the job if the runner isn't found.
-      - name: Grant capture capabilities to the test runner
-        run: |
-          runner=$(find .build -type f -name '*PackageTests.xctest' | head -n1)
-          if [ -n "$runner" ]; then
-            setcap cap_net_raw,cap_net_admin+eip "$runner"
-            echo "granted CAP_NET_RAW,CAP_NET_ADMIN to $runner"
-          else
-            echo "test runner not found; skipping setcap"
-          fi
+      # No setcap on the test binary. The swift:* containers run as root, and
+      # no test opens a capture socket. Marking the binary as needing
+      # CAP_NET_ADMIN made the kernel refuse to run it at all (posix_spawn:
+      # Operation not permitted), because the container's capability bounding
+      # set does not include it. If a test ever needs to open AF_PACKET
+      # sockets, add the capabilities to the container (`options: --cap-add`)
+      # rather than to the file.
       - name: Test
         run: swift test
+      # AddressSanitizer for memory errors, with LeakSanitizer off. On Linux
+      # ASan also runs leak detection at exit, and it reports every
+      # `static let` Data constant (the OUI table, protocol magic values, test
+      # fixtures) as leaked. They live for the whole process by design; the
+      # scanner apparently does not follow Data's tagged storage pointer.
+      # macOS does not run leak detection under ASan either. This means CI
+      # does not catch real leaks on Linux.
       - name: Test (AddressSanitizer)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
         run: swift test --sanitize=address
       - name: Release build
         run: swift build -c release
+      - name: Benchmark smoke test
+        run: |
+          swift build -c release --product packet-bench
+          .build/release/packet-bench 2000
+
+  # SwiftPacketCore promises no C dependencies. Build it (and its tests) on a
+  # stock image *before* anything installs libpcap-dev, so a stray Cpcap
+  # import fails here instead of passing silently.
+  core-without-libpcap:
+    name: Linux core without libpcap (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["swift:6.1"]
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift version
+        run: swift --version
+      - name: Build SwiftPacketCore with no libpcap installed
+        run: Scripts/check-core-c-free.sh
