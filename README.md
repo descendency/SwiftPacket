@@ -4,7 +4,7 @@ A packet capture, decoding, and serialization library for macOS and Linux,
 written in idiomatic Swift 6. Spiritually a Swift analogue of Google's
 [GoPacket](https://github.com/google/gopacket).
 
-> **Version 0.3.0** — a complete, tested capture → decode → serialize → filter
+> **Version 0.4.0** — a complete, tested capture → decode → serialize → filter
 > pipeline with GoPacket-class protocol breadth, QUIC/DTLS/HTTP2/TLS decryption,
 > JA4-family fingerprints, zero-copy capture & fast-path decoding, on macOS 13+
 > and Linux (Swift 6 toolchain + libpcap).
@@ -15,7 +15,7 @@ Add SwiftPacket to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/yourname/SwiftPacket.git", from: "0.3.0")
+    .package(url: "https://github.com/yourname/SwiftPacket.git", from: "0.4.0")
 ]
 ```
 

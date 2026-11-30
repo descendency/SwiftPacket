@@ -4,9 +4,9 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.0] — 2026-11-29
 
-Planned as 0.4.0. The library is split into a C-free core plus capture and reassembly modules; decode routing becomes configurable; capture times become exact integer nanoseconds that reassembly runs on; every capture source shares one `PacketSource` API with typed errors; and a round-trip suite now holds every serializer to its decoder.
+The library is split into a C-free core plus capture and reassembly modules; decode routing becomes configurable; capture times become exact integer nanoseconds that reassembly runs on; every capture source shares one `PacketSource` API with typed errors; and a round-trip suite now holds every serializer to its decoder.
 
 ### Migrating from 0.3
 
