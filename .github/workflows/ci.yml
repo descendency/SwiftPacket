@@ -64,7 +64,16 @@ jobs:
       # rather than to the file.
       - name: Test
         run: swift test
+      # AddressSanitizer for memory errors, with LeakSanitizer off. On Linux
+      # ASan also runs leak detection at exit, and it reports every
+      # `static let` Data constant (the OUI table, protocol magic values, test
+      # fixtures) as leaked. They live for the whole process by design; the
+      # scanner apparently does not follow Data's tagged storage pointer.
+      # macOS does not run leak detection under ASan either. This means CI
+      # does not catch real leaks on Linux.
       - name: Test (AddressSanitizer)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
         run: swift test --sanitize=address
       - name: Release build
         run: swift build -c release
