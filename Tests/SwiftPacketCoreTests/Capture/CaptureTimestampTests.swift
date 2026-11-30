@@ -214,7 +214,11 @@ struct CaptureTimestampTests {
     }
     static func block(_ type: UInt32, _ body: [UInt8]) -> [UInt8] {
         let total = UInt32(12 + body.count)
-        return u32LE(type) + u32LE(total) + body + u32LE(total)
+        var bytes: [UInt8] = u32LE(type)
+        bytes += u32LE(total)
+        bytes += body
+        bytes += u32LE(total)
+        return bytes
     }
 
     /// The `if_tsresol` byte for a resolution of 2^-`exponent` seconds.
@@ -224,26 +228,43 @@ struct CaptureTimestampTests {
     /// `if_tsresol` option when `nil`), one EPB per tick count, an ISB at
     /// `ticks[0]`, and a trailing Simple Packet Block.
     static func pcapng(tsresol: UInt8?, ticks: [UInt64]) -> Data {
-        var bytes = block(
-            0x0A0D_0D0A,
-            u32LE(0x1A2B_3C4D) + u16LE(1) + u16LE(0) + u32LE(0xFFFF_FFFF) + u32LE(0xFFFF_FFFF))
-        var idb = u16LE(1) + u16LE(0) + u32LE(65535)
+        // Each block body is built with one append per field. Long `a + b + c`
+        // chains of arrays are too slow for Swift 6.0 to type-check.
+        func join(_ parts: [[UInt8]]) -> [UInt8] { parts.flatMap { $0 } }
+        func high(_ tick: UInt64) -> [UInt8] { u32LE(UInt32(tick >> 32)) }
+        func low(_ tick: UInt64) -> [UInt8] { u32LE(UInt32(tick & 0xFFFF_FFFF)) }
+        let allOnes: [UInt8] = u32LE(0xFFFF_FFFF)
+
+        // Section Header Block.
+        let shb: [[UInt8]] = [u32LE(0x1A2B_3C4D), u16LE(1), u16LE(0), allOnes, allOnes]
+        var bytes: [UInt8] = block(0x0A0D_0D0A, join(shb))
+
+        // Interface Description Block, with if_tsresol when requested.
+        var idb: [[UInt8]] = [u16LE(1), u16LE(0), u32LE(65535)]
         if let tsresol {
-            idb += u16LE(9) + u16LE(1) + [tsresol, 0, 0, 0]
+            idb.append(u16LE(9))
+            idb.append(u16LE(1))
+            idb.append([tsresol, 0, 0, 0])
         }
-        idb += u16LE(0) + u16LE(0)
-        bytes += block(0x0000_0001, idb)
+        idb.append(u16LE(0))
+        idb.append(u16LE(0))
+        bytes += block(0x0000_0001, join(idb))
+
+        // One Enhanced Packet Block per tick count.
         for tick in ticks {
-            bytes += block(
-                0x0000_0006,
-                u32LE(0) + u32LE(UInt32(tick >> 32)) + u32LE(UInt32(tick & 0xFFFF_FFFF))
-                    + u32LE(4) + u32LE(4) + [9, 9, 9, 9])
+            let payload: [UInt8] = [9, 9, 9, 9]
+            let epb: [[UInt8]] = [u32LE(0), high(tick), low(tick), u32LE(4), u32LE(4), payload]
+            bytes += block(0x0000_0006, join(epb))
         }
-        bytes += block(
-            0x0000_0005,
-            u32LE(0) + u32LE(UInt32(ticks[0] >> 32)) + u32LE(UInt32(ticks[0] & 0xFFFF_FFFF))
-                + u16LE(0) + u16LE(0))
-        bytes += block(0x0000_0003, u32LE(4) + [7, 7, 7, 7])
+
+        // Interface Statistics Block at ticks[0].
+        let isb: [[UInt8]] = [u32LE(0), high(ticks[0]), low(ticks[0]), u16LE(0), u16LE(0)]
+        bytes += block(0x0000_0005, join(isb))
+
+        // Simple Packet Block (no timestamp).
+        let spbPayload: [UInt8] = [7, 7, 7, 7]
+        let spb: [[UInt8]] = [u32LE(4), spbPayload]
+        bytes += block(0x0000_0003, join(spb))
         return Data(bytes)
     }
 
