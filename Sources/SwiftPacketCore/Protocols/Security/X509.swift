@@ -166,7 +166,7 @@ public struct X509Certificate: Sendable {
     /// The SHA-256 digest in colon-separated hex (`aa:bb:cc:…`), matching
     /// OpenSSL and Suricata formatting.
     public var sha256FingerprintColonSeparated: String {
-        Data(SHA256.hash(data: der)).map { String(format: "%02x", $0) }.joined(separator: ":")
+        LowercaseHex.string(Data(SHA256.hash(data: der)), separator: ":")
     }
 
     /// The SHA-1 digest of the DER encoding, as lowercase hex. Provided for
@@ -178,7 +178,7 @@ public struct X509Certificate: Sendable {
     /// The SHA-1 digest in colon-separated hex (`aa:bb:cc:…`), matching
     /// Suricata's `tls.cert_fingerprint` buffer format.
     public var sha1FingerprintColonSeparated: String {
-        Data(Insecure.SHA1.hash(data: der)).map { String(format: "%02x", $0) }.joined(separator: ":")
+        LowercaseHex.string(Data(Insecure.SHA1.hash(data: der)), separator: ":")
     }
 
     /// Whether `date` falls within the certificate's validity window.
@@ -187,7 +187,7 @@ public struct X509Certificate: Sendable {
     }
 
     static func hex(_ data: Data) -> String {
-        data.map { String(format: "%02x", $0) }.joined()
+        LowercaseHex.string(data)
     }
 
     static func algorithmName(_ oid: String) -> String? {

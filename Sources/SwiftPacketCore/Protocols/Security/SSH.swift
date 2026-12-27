@@ -315,7 +315,7 @@ public struct SSHKEXDHReply: Sendable, Equatable {
         let sha256Digest = Data(SHA256.hash(data: hostKeyBlob))
         let b64 = sha256Digest.base64EncodedString().replacingOccurrences(of: "=", with: "")
         let md5Digest = Insecure.MD5.hash(data: hostKeyBlob)
-        let md5Hex = md5Digest.map { String(format: "%02x", $0) }.joined(separator: ":")
+        let md5Hex = LowercaseHex.string(Array(md5Digest), separator: ":")
 
         return SSHKEXDHReply(
             hostKeyBlob: hostKeyBlob,

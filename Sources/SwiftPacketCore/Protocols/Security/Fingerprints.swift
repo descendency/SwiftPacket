@@ -10,11 +10,7 @@ import Foundation
 // types; this adds the JA4 family, SSH's HASSH, and the Community ID flow hash.
 
 private func sha256Prefix12(_ string: String) -> String {
-    SHA256.hash(data: Data(string.utf8))
-        .map { String(format: "%02x", $0) }
-        .joined()
-        .prefix(12)
-        .description
+    LowercaseHex.string(Array(SHA256.hash(data: Data(string.utf8))).prefix(6))
 }
 
 private func ja4Version(_ version: UInt16) -> String {
@@ -28,7 +24,10 @@ private func ja4Version(_ version: UInt16) -> String {
     }
 }
 
-private func hex4(_ value: UInt16) -> String { String(format: "%04x", value) }
+/// A JA4 count field: two digits, capped at 99.
+private func ja4Count(_ count: Int) -> String {
+    count < 10 ? "0\(count)" : "\(min(count, 99))"
+}
 
 /// Transport prefix for JA4/JA4S fingerprints.
 public enum JA4Transport: String, Sendable {
@@ -50,8 +49,8 @@ private func ja4ALPN(_ value: String?) -> String {
     if isAlnum(firstByte) && isAlnum(lastByte) {
         return "\(Character(UnicodeScalar(firstByte)))\(Character(UnicodeScalar(lastByte)))"
     }
-    let firstHex = String(format: "%02x", firstByte)
-    let lastHex = String(format: "%02x", lastByte)
+    let firstHex = LowercaseHex.string(CollectionOfOne(firstByte))
+    let lastHex = LowercaseHex.string(CollectionOfOne(lastByte))
     return "\(firstHex.first!)\(lastHex.last!)"
 }
 
@@ -81,8 +80,8 @@ extension TLSClientHello {
             version = cleanVersions.max() ?? legacyVersion
         }
         let sni = serverName != nil ? "d" : "i"
-        let cipherCount = String(format: "%02d", min(ciphers.count, 99))
-        let extCount = String(format: "%02d", min(extensions.count, 99))
+        let cipherCount = ja4Count(ciphers.count)
+        let extCount = ja4Count(extensions.count)
         let alpn = ja4ALPN(alpnProtocols.first)
         let a = "\(transport.rawValue)\(ja4Version(version))\(sni)\(cipherCount)\(extCount)\(alpn)"
 
@@ -90,7 +89,7 @@ extension TLSClientHello {
         let b =
             ciphers.isEmpty
             ? "000000000000"
-            : sha256Prefix12(ciphers.sorted().map(hex4).joined(separator: ","))
+            : sha256Prefix12(LowercaseHex.commaSeparated(ciphers.sorted()))
 
         // Section c: sorted extensions (minus SNI/ALPN) [+ "_" + sig algs in order].
         let hashedExtensions = extensions.filter { $0 != 0x0000 && $0 != 0x0010 }.sorted()
@@ -98,11 +97,11 @@ extension TLSClientHello {
         if hashedExtensions.isEmpty && signatureAlgorithms.isEmpty {
             c = "000000000000"
         } else {
-            let extString = hashedExtensions.map(hex4).joined(separator: ",")
+            let extString = LowercaseHex.commaSeparated(hashedExtensions)
             if signatureAlgorithms.isEmpty {
                 c = sha256Prefix12(extString)
             } else {
-                let sigString = signatureAlgorithms.map(hex4).joined(separator: ",")
+                let sigString = LowercaseHex.commaSeparated(signatureAlgorithms)
                 c = sha256Prefix12("\(extString)_\(sigString)")
             }
         }
@@ -121,14 +120,14 @@ extension TLSServerHello {
     /// Computes the JA4S server fingerprint for the specified transport.
     public func ja4s(transport: JA4Transport) -> String {
         let version = supportedVersion ?? legacyVersion
-        let extCount = String(format: "%02d", min(extensionTypes.count, 99))
+        let extCount = ja4Count(extensionTypes.count)
         let alpn = ja4ALPN(alpnProtocol)
         let a = "\(transport.rawValue)\(ja4Version(version))\(extCount)\(alpn)"
-        let b = hex4(cipherSuite)
+        let b = LowercaseHex.commaSeparated(CollectionOfOne(cipherSuite))
         let c =
             extensionTypes.isEmpty
             ? "000000000000"
-            : sha256Prefix12(extensionTypes.map(hex4).joined(separator: ","))
+            : sha256Prefix12(LowercaseHex.commaSeparated(extensionTypes))
         return "\(a)_\(b)_\(c)"
     }
 }
@@ -423,7 +422,7 @@ private func derOIDHex(_ dottedOID: String) -> String? {
     for arc in arcs.dropFirst(2) {
         appendVLQ(arc)
     }
-    return bytes.map { String(format: "%02x", $0) }.joined()
+    return LowercaseHex.string(bytes)
 }
 
 private func ja4xHashOIDs(_ oids: [String]) -> String {
@@ -525,7 +524,7 @@ extension HTTPMessage {
 
         let cookieFlag = hasCookie ? "c" : "n"
         let refererFlag = hasReferer ? "r" : "n"
-        let headerCount2 = String(format: "%02d", min(countedHeaderNames.count, 99))
+        let headerCount2 = ja4Count(countedHeaderNames.count)
 
         // Primary Accept-Language: first 4 lowercased ASCII alphanumerics, padded with '0'.
         let lang4: String

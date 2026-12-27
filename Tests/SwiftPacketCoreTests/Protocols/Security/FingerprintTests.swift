@@ -70,6 +70,17 @@ struct FingerprintTests: PrivateAddresses {
         #expect(hello.ja4(transport: .quic).hasPrefix("q12i010100_"))
     }
 
+    @Test("JA4 counts are two digits and stop at 99", arguments: [(0, "00"), (9, "09"), (10, "10"), (99, "99"), (150, "99")])
+    func ja4Counts(count: Int, expected: String) throws {
+        var body = TLSFixtures.u16(0x0303) + [UInt8](repeating: 0, count: 32) + [0]
+        body += TLSFixtures.u16(0x00FF) + [0]
+        let extensions = (0..<count).flatMap { TLSFixtures.ext(0x4000 + UInt16($0), []) }
+        body += TLSFixtures.u16(UInt16(extensions.count)) + extensions
+        let hello = try #require(TLSDecoder.parseServerHello(Data(body)))
+        #expect(hello.extensionTypes.count == count)
+        #expect(hello.ja4s.hasPrefix("t12\(expected)00_00ff_"))
+    }
+
     @Test("Community ID v1 pairs ICMPv4 and ICMPv6 echo request/reply identically")
     func communityIDICMP() throws {
         let reqBytes = try serializeLayers([

@@ -113,12 +113,12 @@ public struct QUIC: Layer {
 
     /// Lowercase hex encoding of ``destinationConnectionID``.
     public var destinationConnectionIDHex: String {
-        destinationConnectionID.map { String(format: "%02x", $0) }.joined()
+        LowercaseHex.string(destinationConnectionID)
     }
 
     /// Lowercase hex encoding of ``sourceConnectionID``.
     public var sourceConnectionIDHex: String {
-        sourceConnectionID.map { String(format: "%02x", $0) }.joined()
+        LowercaseHex.string(sourceConnectionID)
     }
 }
 
