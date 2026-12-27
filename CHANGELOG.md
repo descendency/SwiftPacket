@@ -4,6 +4,14 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.3] — 2026-12-27
+
+Speeds up TLS, HTTP and SSH fingerprints. No API or output changes.
+
+### Performance
+
+- JA3, JA4, JA4S, JA4X, JA4H and HASSH write their hex digits directly instead of calling `String(format:)` for every byte or value. So do certificate fingerprints, SSH host key fingerprints and QUIC connection IDs. In SwiftFlow's engine on one Mac (M4 Pro, release build), together with a SwiftFlow expiry fix, TLS traffic went from 9,530 to 2,300 ns per packet.
+
 ## [0.4.2] — 2026-12-27
 
 Fixes a crash in 0.4.1 when a read is cancelled while a live capture closes, fixes two `AF_PACKET` bugs, and speeds up file writing, reassembly and several parsers. The two notes under *Changed* describe behaviour changes; the first affects anyone who reads a capture file while it is being written.

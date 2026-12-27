@@ -2,7 +2,7 @@
 
 Audited against [google/gopacket](https://github.com/google/gopacket).
 GoPacket is the core package plus fifteen sub-packages; this compares each
-against SwiftPacket 0.4.2. Priorities are chosen for SwiftPacket's driving
+against SwiftPacket 0.4.3. Priorities are chosen for SwiftPacket's driving
 consumer — a Zeek-style network monitor — where that differs from generic
 parity.
 
@@ -29,7 +29,7 @@ Worth stating first, because parity is not the ceiling:
 
 ## Feature matrix
 
-| GoPacket component | What it is | SwiftPacket 0.4.2 status |
+| GoPacket component | What it is | SwiftPacket 0.4.3 status |
 |---|---|---|
 | core: Packet/Layer/lazy decode | decode model | ✅ have (`Packet`, `LayerIterator`, `layers(ofType:)`, `lastLayer(_:)`) |
 | core: `DecodeFailure`-style recovery | partial packets survive | ✅ have |
