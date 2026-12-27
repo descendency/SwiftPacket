@@ -57,32 +57,74 @@ public protocol LayerDecoder: Sendable {
 /// tables; ``standard`` additionally registers a decoder for every built-in
 /// layer type. See <doc:ExtendingDecoding> for adding a protocol.
 public struct DecoderRegistry: Sendable {
-    private var decoders: [LayerType: any LayerDecoder]
-    private var linkMapping: [LinkType: LayerType]
+    /// Everything that differs from the base registry (``standard``, or an
+    /// empty one), or `nil` when nothing does.
+    ///
+    /// One optional reference, so that copying ``standard`` touches no
+    /// reference count: `Packet.decode(…, using: .standard)` copies it for
+    /// every packet, and counts shared by all threads would keep them from
+    /// decoding in parallel. A customized registry costs one retain.
+    private var customizations: Customizations?
+    /// Whether layer and link types without a customization have the
+    /// standard decoder and mapping, or none.
+    private let includesStandardDecoders: Bool
     /// Tracks whether the decoders for the layer types ``StackDecoder``
     /// handles inline are the built-in ones, so it can bypass dictionary
     /// lookup and boxing for those layers without silently ignoring a custom
     /// override. Registering a decoder for any *other* type (a new protocol,
     /// or a replacement DNS decoder) keeps the fast path.
-    var usesStandardFastPath: Bool
-    /// The routing tables (shared, immutable; replaced on mutation).
-    var routeStorage: RouteStorage
-    /// Which tables differ from the standard ones; the rest are resolved by
-    /// static switches.
-    var customizedRoutes: CustomizedRoutes
+    private(set) var usesStandardFastPath: Bool
+    /// Which routing tables differ from the standard ones; the rest are
+    /// resolved by static switches.
+    var customizedRoutes: CustomizedRoutes = []
+
+    /// Immutable, like ``RouteStorage``: a mutation builds a new instance.
+    private final class Customizations: Sendable {
+        let decoders: [LayerType: any LayerDecoder]
+        let linkMapping: [LinkType: LayerType]
+        let routes: RouteStorage
+
+        init(
+            decoders: [LayerType: any LayerDecoder], linkMapping: [LinkType: LayerType], routes: RouteStorage
+        ) {
+            self.decoders = decoders
+            self.linkMapping = linkMapping
+            self.routes = routes
+        }
+    }
 
     public init() {
-        self.decoders = [:]
-        self.linkMapping = [:]
-        self.usesStandardFastPath = false
-        self.routeStorage = .standard
-        self.customizedRoutes = []
+        self.init(includingStandardDecoders: false)
+    }
+
+    init(includingStandardDecoders: Bool) {
+        self.includesStandardDecoders = includingStandardDecoders
+        self.usesStandardFastPath = includingStandardDecoders
+    }
+
+    private mutating func customize(
+        decoders: [LayerType: any LayerDecoder]? = nil, linkMapping: [LinkType: LayerType]? = nil,
+        routes: RouteStorage? = nil
+    ) {
+        customizations = Customizations(
+            decoders: decoders ?? customizations?.decoders ?? [:],
+            linkMapping: linkMapping ?? customizations?.linkMapping ?? [:],
+            routes: routes ?? routeStorage)
+    }
+
+    /// The routing tables. Read them only where ``customizedRoutes`` says they
+    /// differ from the standard ones.
+    var routeStorage: RouteStorage {
+        get { customizations?.routes ?? .standard }
+        set { customize(routes: newValue) }
     }
 
     /// Registers `decoder` as the handler for `type`, replacing any existing
     /// decoder for it.
     public mutating func register(_ type: LayerType, decoder: any LayerDecoder) {
+        var decoders = customizations?.decoders ?? [:]
         decoders[type] = decoder
+        customize(decoders: decoders)
         if StackDecoder.decodesInline(type) {
             usesStandardFastPath = false
         }
@@ -90,20 +132,27 @@ public struct DecoderRegistry: Sendable {
 
     /// Declares that captures with link type `link` begin decoding as `type`.
     public mutating func mapLink(_ link: LinkType, to type: LayerType) {
+        var linkMapping = customizations?.linkMapping ?? [:]
         linkMapping[link] = type
+        customize(linkMapping: linkMapping)
     }
 
     /// The decoder for `type`, if one is registered.
     public func decoder(for type: LayerType) -> (any LayerDecoder)? {
-        decoders[type]
+        if let customizations, let decoder = customizations.decoders[type] { return decoder }
+        return includesStandardDecoders ? StandardDecoders.decoder(for: type) : nil
     }
 
     /// Every layer type with a registered decoder (unordered).
-    var registeredLayerTypes: [LayerType] { Array(decoders.keys) }
+    var registeredLayerTypes: [LayerType] {
+        let standard = includesStandardDecoders ? StandardDecoders.layerTypes : []
+        return Array(Set(standard).union(customizations?.decoders.keys.map { $0 } ?? []))
+    }
 
     /// The first layer type to decode for `link`, if a mapping exists.
     public func initialLayerType(for link: LinkType) -> LayerType? {
-        linkMapping[link]
+        if let customizations, let type = customizations.linkMapping[link] { return type }
+        return includesStandardDecoders ? StandardDecoders.initialLayerType(for: link) : nil
     }
 
     /// An empty registry that decodes everything as opaque ``Payload``.

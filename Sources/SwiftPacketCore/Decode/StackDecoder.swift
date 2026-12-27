@@ -134,7 +134,7 @@ public struct DecodedStack: Sendable {
         } else if innerVLAN == nil {
             innerVLAN = tag
         } else {
-            overflow.append(tag)
+            overflow.appendLayer(tag)
         }
     }
 
@@ -691,7 +691,7 @@ public struct StackDecoder: Sendable {
         // concrete built-in reports its own static layer type, so gating the
         // casts on the id changes no outcome.
         guard Self.hasTypedSlot(layerType) else {
-            stack.overflow.append(layer)
+            stack.overflow.appendLayer(layer)
             stack.record(layerType)
             return
         }
@@ -715,19 +715,19 @@ public struct StackDecoder: Sendable {
             stack.noteIPv6(value)
         case let value as IPv6HopByHop:
             stack.noteExtensionNextHeader(value.nextHeader)
-            stack.overflow.append(value)
+            stack.overflow.appendLayer(value)
         case let value as IPv6Routing:
             stack.noteExtensionNextHeader(value.nextHeader)
-            stack.overflow.append(value)
+            stack.overflow.appendLayer(value)
         case let value as IPv6DestinationOptions:
             stack.noteExtensionNextHeader(value.nextHeader)
-            stack.overflow.append(value)
+            stack.overflow.appendLayer(value)
         case let value as IPv6Fragment:
             stack.noteExtensionNextHeader(value.nextHeader)
-            stack.overflow.append(value)
+            stack.overflow.appendLayer(value)
         case let value as AH:
             stack.noteExtensionNextHeader(value.nextHeader)
-            stack.overflow.append(value)
+            stack.overflow.appendLayer(value)
         case let value as TCP: stack.tcp = value
         case let value as UDP: stack.udp = value
         case let value as Loopback: stack.loopback = value
@@ -736,7 +736,7 @@ public struct StackDecoder: Sendable {
         case let value as ICMPv6: stack.icmpv6 = value
         case let value as Payload: stack.payload = value
         case let value as DecodeFailure: stack.decodeFailure = value
-        default: stack.overflow.append(layer)
+        default: stack.overflow.appendLayer(layer)
         }
         // Record the concrete layer's type, not the requested one — e.g. a
         // `.rawIP` decode is really an IPv4/IPv6 layer, matching `Packet.decode`.

@@ -18,7 +18,8 @@ Worth stating first, because parity is not the ceiling:
   decryption or X.509 parser.
 - **Fingerprinting & application stream assemblers**: JA4/JA4S, HASSH/HASSH-Server,
   Community ID v1 (including ICMPv4/v6 pairing), plus stateful
-  `TLSStreamAssembler`, `HTTPStreamAssembler`, and `SSHStreamAssembler` actors.
+  `TLSStreamAssembler`, `HTTPStreamAssembler`, and `SSHStreamAssembler` actors
+  (or `StreamAssembler` for all three over one TCP reassembly).
 - **Memory safety as a tested invariant**: bounds-checked reads that throw,
   never trap, backed by fuzz suites. GoPacket recovers from panics instead.
 - **Structured concurrency**: backpressured `AsyncSequence` capture with

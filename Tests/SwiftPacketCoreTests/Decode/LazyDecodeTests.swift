@@ -56,6 +56,55 @@ struct LazyDecodeTests {
         #expect(lazy == ["Ethernet", "IPv4", "UDP", "DNS"])
     }
 
+    @Test("lazy and eager decoding agree on every packet and layer limit")
+    func lazyMatchesEagerOnCorpus() {
+        func describe(_ layers: [any Layer]) -> [String] {
+            layers.map { "\($0.layerType.name) \(Array($0.layerContents)) \(Array($0.layerPayload)) \($0)" }
+        }
+        var failures = 0
+        var truncated = 0
+        // Without a TCP or DNS decoder, chains also end at an unknown type.
+        var sparse = DecoderRegistry()
+        sparse.register(.ethernet, decoder: EthernetDecoder())
+        sparse.register(.ipv4, decoder: IPv4Decoder())
+        sparse.register(.udp, decoder: UDPDecoder())
+        sparse.mapLink(.ethernet, to: .ethernet)
+        sparse.mapLink(.raw, to: .ipv4)
+        for (index, item) in RoutingCorpus.items().enumerated() {
+            let captured = CapturedPacket(
+                data: item.data,
+                info: CaptureInfo(
+                    timestamp: Date(timeIntervalSince1970: 0), captureLength: item.data.count,
+                    originalLength: item.data.count),
+                linkType: item.link)
+            let registry = index % 4 == 0 ? sparse : .standard
+            let limit = index % 5 == 0 ? index % 4 : 32
+            let first = registry.initialLayerType(for: item.link) ?? .payload
+            let eager = Packet.decode(item.data, startingAt: first, using: registry, layerLimit: limit).layers
+            let lazy = Array(captured.lazyLayers(using: registry, layerLimit: limit))
+            #expect(describe(eager) == describe(lazy), "packet \(index)")
+            if eager.last is DecodeFailure { failures += 1 }
+            if eager.count == limit + 1 { truncated += 1 }
+        }
+        // The corpus reaches the endings that differ from a plain chain.
+        #expect(failures > 50)
+        #expect(truncated > 50)
+    }
+
+    @Test("a next layer without bytes ends the chain")
+    func emptyRest() {
+        struct Trailing: LayerDecoder {
+            func decode(_ data: Data) throws -> DecodeResult {
+                DecodeResult(layer: Payload(data), next: .next(.ipv4, Data()))
+            }
+        }
+        let type = LayerType(identifier: "test.trailing", name: "Trailing", category: .metadata)
+        var registry = DecoderRegistry.standard
+        registry.register(type, decoder: Trailing())
+        let packet = Packet.decode(Data([1, 2, 3]), startingAt: type, using: registry)
+        #expect(packet.layers.map(\.layerType) == [.payload])
+    }
+
     @Test("firstLayer stops before decoding deeper layers")
     func firstLayerStopsEarly() {
         let counter = CallCounter()
