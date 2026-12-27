@@ -66,7 +66,9 @@ The same rules hold for every built-in source:
 
 - **One cursor.** `packets()`, batches, and borrowed reads all draw from the
   same position. Calling `packets()` twice does not restart the source;
-  each packet goes to whichever reader asks first.
+  each packet goes to whichever reader asks first. Packets a sequence read
+  ahead but did not deliver go back to the source when its iterator is
+  released, so leaving a loop early and reading again loses nothing.
 - **End of source** is `nil` from an iterator and `0` from
   `forEachBorrowedPacket`. Once ended, a source stays ended.
 - **Cancellation ends the source.** A read in a cancelled task returns end
@@ -75,7 +77,9 @@ The same rules hold for every built-in source:
   once; an idle `AF_PACKET` capture within its poll interval.
 - **After `close()`** reads end immediately, and operations that need the
   handle (filters, statistics, injection) throw.
-- Read errors throw from the read that hit them.
+- **Read errors** throw once every packet read before the error has been
+  delivered. A savefile cut off mid-packet yields all its whole packets, then
+  throws. (``CaptureFileReader`` treats a cut-off tail as the end of the file.)
 
 `CaptureConfig` is validated when a capture opens: a non-positive snapshot
 length or buffer size, a negative timeout, or a bad `AF_PACKET` ring

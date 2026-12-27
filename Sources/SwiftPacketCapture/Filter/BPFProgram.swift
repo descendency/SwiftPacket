@@ -75,29 +75,33 @@ public final class BPFProgram: @unchecked Sendable {
     /// Returns whether `data` (a packet of `originalLength` bytes on the wire)
     /// matches the filter.
     public func matches(_ data: Data, originalLength: Int? = nil) -> Bool {
-        var header = pcap_pkthdr()
-        let caplen = data.count
-        let wirelen = max(caplen, originalLength ?? caplen)
-        header.caplen = UInt32(truncatingIfNeeded: caplen)
-        header.len = UInt32(truncatingIfNeeded: wirelen)
-
         // Borrow a local (shallow) copy so evaluation never needs exclusive
         // access to `self.program`; the compiled instructions are shared and are
         // only freed once, in deinit.
-        let compiled = program
-        var emptySentinel: UInt8 = 0
+        bpfMatches(program, data, originalLength: originalLength)
+    }
+}
 
-        return withUnsafePointer(to: compiled) { (programPtr: UnsafePointer<bpf_program>) -> Bool in
-            withUnsafePointer(to: header) { (headerPtr: UnsafePointer<pcap_pkthdr>) -> Bool in
-                if data.isEmpty {
-                    return withUnsafePointer(to: &emptySentinel) { sentinel in
-                        pcap_offline_filter(programPtr, headerPtr, sentinel) != 0
-                    }
+/// Runs a compiled program over one packet with `pcap_offline_filter`.
+func bpfMatches(_ compiled: bpf_program, _ data: Data, originalLength: Int?) -> Bool {
+    var header = pcap_pkthdr()
+    let caplen = data.count
+    let wirelen = max(caplen, originalLength ?? caplen)
+    header.caplen = UInt32(truncatingIfNeeded: caplen)
+    header.len = UInt32(truncatingIfNeeded: wirelen)
+
+    var emptySentinel: UInt8 = 0
+
+    return withUnsafePointer(to: compiled) { (programPtr: UnsafePointer<bpf_program>) -> Bool in
+        withUnsafePointer(to: header) { (headerPtr: UnsafePointer<pcap_pkthdr>) -> Bool in
+            if data.isEmpty {
+                return withUnsafePointer(to: &emptySentinel) { sentinel in
+                    pcap_offline_filter(programPtr, headerPtr, sentinel) != 0
                 }
-                return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
-                    let base = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                    return pcap_offline_filter(programPtr, headerPtr, base) != 0
-                }
+            }
+            return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+                let base = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                return pcap_offline_filter(programPtr, headerPtr, base) != 0
             }
         }
     }

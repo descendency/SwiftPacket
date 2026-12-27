@@ -110,13 +110,16 @@ The lifecycle is the same for every source:
 
 - **Single pass, one cursor.** `packets()`, `packetBatches` and borrowed reads
   all draw from the same position; calling `packets()` twice does not restart
-  the source, and each packet goes to exactly one reader.
+  the source, and each packet goes to exactly one reader. Leaving a loop early
+  loses nothing: the next read continues with the next packet.
 - **End of source** is `nil` from an iterator and `0` from
   `forEachBorrowedPacket`, and stays that way.
 - **Cancellation ends the source**: the read returns end of source (no
   `CancellationError`), packets a sequence had read ahead are discarded, and
   later reads also end. An idle libpcap capture wakes at once, an idle
   `AF_PACKET` capture within its poll interval.
+- **Read errors** throw after every packet read before the error has been
+  delivered, so a savefile cut off mid-packet still yields its whole packets.
 - **`close()`** releases the handle, socket or file mapping early; reads after
   it end immediately and handle operations throw `PcapError` `.handleClosed`.
   A borrowed-read body may close its own source (the current view stays
@@ -200,9 +203,10 @@ timestamp unless you pass `now:` / `nowNanoseconds:`, so replaying an old
 capture ages streams by the capture's own clock. A packet without metadata
 uses the latest time the engine has seen. `flush()` and `close()` with no time
 do the same. The wall clock is used only before the first timestamp arrives.
-An engine's clock is the maximum time it has seen and never runs backwards, so
-an out-of-order or merged capture can't underflow an idle check or evict
-everything at once.
+An engine's clock is the maximum time it has seen, so an out-of-order or merged
+capture can't underflow an idle check or evict everything at once. It moves
+back only after 16 times in a row that are more than the timeout behind it, so
+one bogus far-future timestamp can't switch off idle eviction.
 
 **`DecodedStack` input.** Every engine also takes a `DecodedStack` filled by
 `StackDecoder`, so you can feed it from the fast path:
@@ -230,7 +234,13 @@ instead. Delivered TCP bytes are slices of the packet, so index
 `delivery.data` from `startIndex`.
 
 Each table cap (`maximumStreams`, `maximumDatagrams`) evicts the least
-recently active entry in O(1).
+recently active entry in O(1). The HTTP, TLS and SSH engines drop their own
+state for a stream the cap evicts.
+
+**Closes and port reuse.** Ended streams are remembered for `streamTimeout`, so
+the final ACK and late retransmits don't start a new stream. A SYN with a new
+initial sequence number on ports still in use ends the old stream and starts
+another.
 
 ## Native AF_PACKET capture (Linux)
 

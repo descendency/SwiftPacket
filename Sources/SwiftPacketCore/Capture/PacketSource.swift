@@ -26,9 +26,11 @@ import Foundation
 /// - **Single pass, one cursor.** All three read paths draw from one shared
 ///   position. Calling ``packets()`` twice, or mixing it with batches and
 ///   borrowed reads, does not restart the source: each packet is delivered
-///   exactly once, to whichever reader asks first. (Sequences read ahead in
-///   batches, so a packet can sit in one sequence's buffer while another
-///   reader asks for the next one.)
+///   exactly once, to whichever reader asks first. A sequence reads ahead in
+///   batches; packets it read but never delivered go back to the source when
+///   its iterator is released, so leaving a loop early and reading again (in
+///   any way) carries on with the very next packet. (While two iterators are
+///   alive at once, each holds its own read-ahead.)
 /// - **End of source** is `nil` from a sequence iterator and `0` from
 ///   ``forEachBorrowedPacket(maxCount:state:_:)``. Once a source has ended it
 ///   stays ended.
@@ -39,7 +41,9 @@ import Foundation
 ///   idle `AF_PACKET` capture within its poll interval.
 /// - **After `close()`** every read reports end of source immediately and
 ///   operations that need the handle (filters, statistics, injection) throw.
-/// - Read errors throw from the read that hit them.
+/// - **Read errors** throw once every packet read before the error has been
+///   delivered. A savefile cut off mid-packet yields all its complete packets
+///   and then throws.
 public protocol PacketSource: Sendable {
     /// The link-layer type shared by every packet from this source.
     var linkType: LinkType { get }
@@ -227,6 +231,12 @@ package protocol CaptureEngine: Sendable {
     /// end-of-source or cancellation.
     func nextBatch(maxCount: Int) async throws -> [CapturedPacket]?
 
+    /// Takes back packets an iterator read ahead but never delivered, in
+    /// order. They come before anything not yet read, on every read path;
+    /// a stopped or closed engine drops them. Must not block: it is called
+    /// from the iterator's `deinit`.
+    func unread(_ packets: [CapturedPacket])
+
     /// The engine side of ``PacketSource/forEachBorrowedPacket(maxCount:state:_:)``,
     /// with the same contract (and the same isolation).
     #if compiler(>=6.2)
@@ -400,6 +410,50 @@ extension CapturedPacket {
     }
 }
 
+/// Packets handed back by ``CaptureEngine/unread(_:)``, waiting to be read
+/// again. Each engine keeps one, guarded like the rest of its read state.
+package struct ReturnedPackets: Sendable {
+    private var packets: [CapturedPacket] = []
+    private var head = 0
+
+    package init() {}
+
+    package var isEmpty: Bool { head == packets.count }
+
+    /// Puts `returned` in front of anything already waiting.
+    package mutating func putBack(_ returned: [CapturedPacket]) {
+        packets = isEmpty ? returned : returned + packets[head...]
+        head = 0
+    }
+
+    package mutating func takeFirst() -> CapturedPacket? {
+        guard head < packets.count else { return nil }
+        let packet = packets[head]
+        head += 1
+        if head == packets.count { removeAll() }
+        return packet
+    }
+
+    /// Up to `maxCount` packets, oldest first.
+    package mutating func take(_ maxCount: Int) -> [CapturedPacket] {
+        let end = min(packets.count, head + max(1, maxCount))
+        let taken = Array(packets[head..<end])
+        head = end
+        if head == packets.count { removeAll() }
+        return taken
+    }
+
+    package mutating func keep(where isIncluded: (CapturedPacket) -> Bool) {
+        packets = packets[head...].filter(isIncluded)
+        head = 0
+    }
+
+    package mutating func removeAll() {
+        packets = []
+        head = 0
+    }
+}
+
 /// A single-pass, back-pressured async sequence of ``CapturedPacket`` values.
 ///
 /// The iterator waits for packets only on demand. When it does wait, it also
@@ -426,12 +480,27 @@ public struct PacketSequence: AsyncSequence, Sendable {
         /// Upper bound on packets copied out ahead of the consumer.
         static let readAhead = 64
 
-        private let engine: any CaptureEngine
-        private var buffered: [CapturedPacket] = []
-        private var index = 0
+        /// The packets read ahead and not yet delivered. A class so that its
+        /// `deinit` can hand them back to the engine when the iterator is
+        /// dropped before the end (a `break` out of a loop).
+        private final class ReadAhead {
+            let engine: any CaptureEngine
+            var packets: [CapturedPacket] = []
+            var index = 0
+
+            init(engine: any CaptureEngine) {
+                self.engine = engine
+            }
+
+            deinit {
+                if index < packets.count { engine.unread(Array(packets[index...])) }
+            }
+        }
+
+        private let ahead: ReadAhead
 
         init(engine: any CaptureEngine) {
-            self.engine = engine
+            self.ahead = ReadAhead(engine: engine)
         }
 
         #if compiler(>=6.2)
@@ -442,12 +511,12 @@ public struct PacketSequence: AsyncSequence, Sendable {
             nonisolated(nonsending)
             public mutating func next() async throws -> CapturedPacket? {
                 if let packet = takeBuffered() { return packet }
-                return accept(try await engine.nextBatch(maxCount: Self.readAhead))
+                return accept(try await ahead.engine.nextBatch(maxCount: Self.readAhead))
             }
         #else
             public mutating func next() async throws -> CapturedPacket? {
                 if let packet = takeBuffered() { return packet }
-                return accept(try await engine.nextBatch(maxCount: Self.readAhead))
+                return accept(try await ahead.engine.nextBatch(maxCount: Self.readAhead))
             }
         #endif
 
@@ -459,21 +528,21 @@ public struct PacketSequence: AsyncSequence, Sendable {
             isolation actor: isolated (any Actor)?
         ) async throws -> CapturedPacket? {
             if let packet = takeBuffered() { return packet }
-            return accept(try await engine.nextBatch(maxCount: Self.readAhead))
+            return accept(try await ahead.engine.nextBatch(maxCount: Self.readAhead))
         }
 
         /// The next read-ahead packet, if any. On cancellation the read-ahead
         /// is discarded so the engine decides, exactly as without buffering
         /// (live engines stop and end the sequence).
         private mutating func takeBuffered() -> CapturedPacket? {
-            guard index < buffered.count else { return nil }
+            guard ahead.index < ahead.packets.count else { return nil }
             if Task.isCancelled {
-                buffered = []
-                index = 0
+                ahead.packets = []
+                ahead.index = 0
                 return nil
             }
-            defer { index += 1 }
-            return buffered[index]
+            defer { ahead.index += 1 }
+            return ahead.packets[ahead.index]
         }
 
         /// Installs a freshly read batch and returns its first packet. The
@@ -481,12 +550,12 @@ public struct PacketSequence: AsyncSequence, Sendable {
         /// `inout self` crosses an isolation boundary.
         private mutating func accept(_ batch: [CapturedPacket]?) -> CapturedPacket? {
             guard let batch, let first = batch.first else {
-                buffered = []
-                index = 0
+                ahead.packets = []
+                ahead.index = 0
                 return nil
             }
-            buffered = batch
-            index = 1
+            ahead.packets = batch
+            ahead.index = 1
             return first
         }
     }

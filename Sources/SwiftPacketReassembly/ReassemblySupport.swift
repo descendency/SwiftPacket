@@ -45,11 +45,16 @@ public enum PacketBufferOwnership: Sendable, Hashable {
 /// 4. the wall clock, only while the engine has never seen an explicit or
 ///    packet time.
 ///
-/// The engine's clock never moves backwards: it is the maximum time seen so
-/// far, and idleness is measured against it. A packet stamped earlier than the
-/// clock (non-monotonic or merged captures) is treated as arriving at the
-/// current clock time, so it can neither underflow an idle computation nor
-/// age everything else out. Wall-clock readings taken before the first real
+/// The engine's clock is the maximum time seen so far, and idleness is measured
+/// against it. A packet stamped earlier than the clock (non-monotonic or
+/// merged captures) is treated as arriving at the current clock time, so it
+/// can neither underflow an idle computation nor age everything else out.
+///
+/// The one exception keeps a single bogus far-future timestamp from freezing
+/// the clock: after ``rewindThreshold`` times in a row that are all more than
+/// the timeout behind it, the clock moves back to the latest of them.
+///
+/// Wall-clock readings taken before the first real
 /// timestamp are provisional: the first explicit or packet time replaces
 /// them (and every entry the engine holds is re-stamped to it), so a replay
 /// that starts with a few unstamped packets is not pinned to today's date.
@@ -58,27 +63,80 @@ struct ReassemblyClock: Sendable {
     private(set) var now: Int64 = .min
     /// Whether `now` comes from explicit or packet times (not the wall clock).
     private(set) var hasTimestamp = false
+    /// Consecutive times seen more than the timeout behind `now`, and the
+    /// latest of them.
+    private var timesBehind = 0
+    private var latestBehind: Int64 = .min
+    private let timeout: Int64
 
-    /// Resolves the time for one call and advances the clock. `rebased` is
-    /// `true` when the clock just switched from provisional wall-clock time to
-    /// the first real timestamp; the engine must then re-stamp what it holds.
+    /// How many such times in a row move the clock back.
+    static let rewindThreshold = 16
+
+    /// - Parameter timeout: the owning engine's idle timeout, in nanoseconds.
+    init(timeout: Int64) {
+        self.timeout = timeout
+    }
+
+    /// What a call to ``advance(explicit:packet:)`` did to the clock, and so
+    /// how the engine must adjust the last-activity times it holds.
+    enum Adjustment {
+        case none
+        /// Switched from provisional wall-clock time to the first real
+        /// timestamp: every entry becomes "last active now".
+        case rebased
+        /// Moved back after a run of times far behind it: no entry may be
+        /// later than the new time. (Taking the minimum keeps entries in
+        /// last-activity order.)
+        case rewound
+
+        func apply(to lastActivity: inout Int64, now: Int64) {
+            switch self {
+            case .none: break
+            case .rebased: lastActivity = now
+            case .rewound: lastActivity = min(lastActivity, now)
+            }
+        }
+    }
+
+    /// Resolves the time for one call and advances the clock. When the
+    /// adjustment is not `.none`, the engine must apply it to what it holds.
     @inline(__always)
-    mutating func advance(explicit: Int64?, packet: Int64?) -> (now: Int64, rebased: Bool) {
+    mutating func advance(explicit: Int64?, packet: Int64?) -> (now: Int64, adjustment: Adjustment) {
         if let time = explicit ?? packet {
             if !hasTimestamp {
                 let rebased = now != .min
                 hasTimestamp = true
                 now = time
-                return (now, rebased)
+                return (now, rebased ? .rebased : .none)
             }
-            if time > now { now = time }
-            return (now, false)
+            if time >= now {
+                now = time
+                timesBehind = 0
+                return (now, .none)
+            }
+            let rewound = noteEarlier(time)  // may move `now`
+            return (now, rewound ? .rewound : .none)
         }
         if !hasTimestamp {
             let wall = CaptureInfo.nanoseconds(from: Date())
             if wall > now { now = wall }
         }
-        return (now, false)
+        return (now, .none)
+    }
+
+    /// Counts a time earlier than the clock; moves the clock back and returns
+    /// `true` once enough in a row are far behind it.
+    private mutating func noteEarlier(_ time: Int64) -> Bool {
+        guard Self.isIdle(last: time, now: now, timeout: timeout) else {
+            timesBehind = 0
+            return false
+        }
+        latestBehind = timesBehind == 0 ? time : max(latestBehind, time)
+        timesBehind += 1
+        guard timesBehind >= Self.rewindThreshold else { return false }
+        now = latestBehind
+        timesBehind = 0
+        return true
     }
 
     /// `timeout` in nanoseconds, saturating (and treating NaN as "never").

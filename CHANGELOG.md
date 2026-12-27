@@ -4,6 +4,36 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+Capture sources:
+
+- **Truncated savefiles lost packets (0.4.0 regression).** `PcapFileReader.packets()` and `packetBatches` dropped up to 64 whole packets read just before the error when a savefile was cut off mid-packet. They are now delivered first, and the error is thrown by the next read.
+- **Leaving a loop early lost packets (0.4.0 regression).** `break`ing out of `for try await … in source.packets()` and reading again skipped up to 63 packets the iterator had read ahead. They now go back to the source, for every built-in source and read path. A filter set in between applies to them.
+
+Capture files:
+
+- `CaptureFileReader` and `CaptureFile` read raw-IP files as `LinkType(101)` instead of `.raw`, so their packets did not decode. Link types whose number in a file differs from the `DLT_*` value (raw IP, ATM RFC 1483, BSD/OS SLIP and PPP, ATM CLIP) are now translated in both directions, as libpcap does.
+- Frame-check-sequence bits in a classic pcap header's link-type field are no longer read as part of the link type.
+- A pcapng Simple Packet Block is limited to its interface's snap length; padding was returned as packet data.
+- `CaptureFileWriter` writes a packet's own `CaptureInfo.comment` and `direction` to pcapng. They were dropped, so a read/write round trip lost them. A `comment:` argument still takes precedence, and comments too long for the format are cut instead of corrupting the file.
+
+Reassembly:
+
+- **Port reuse**: a SYN with a new initial sequence number on a stream still being tracked now ends that stream and starts another. The new connection's data was dropped or held as out of order.
+- **After a close**: the final ACK of a normal close no longer creates a leftover stream and connection (which later reported a second end), and a retransmitted final segment is no longer delivered twice. Ended streams are remembered for `streamTimeout`, up to `maximumStreams` of them.
+- **Resets** in `TCPConnectionAssembler` deliver what the other direction had buffered before reporting the close, instead of leaving that direction behind until it timed out.
+- **Stream cap**: `HTTPStreamAssembler`, `TLSStreamAssembler` and `SSHStreamAssembler` now stay within `maximumStreams`. They kept state for every stream the cap had evicted, and joined a resumed stream to its old bytes with the gap unreported. An HTTP body being read until close when its stream is evicted is reported with `bodyTruncated`.
+- **HEAD**: `HTTPStreamAssembler` matches responses to requests, so a response to `HEAD` that declares a `Content-Length` no longer swallows the responses after it.
+- **Bogus timestamps**: one far-future timestamp no longer disables idle eviction for the rest of the capture. After 16 times in a row that are more than the timeout behind it, an engine's clock moves back to them.
+
+### Changed
+
+- Files written with `CaptureFileWriter` for `.raw` carry link type 101 (`LINKTYPE_RAW`) instead of 12, matching libpcap and `PcapFileWriter`. Both numbers are read as `.raw`.
+- After a reset, late segments that only repeat or precede what was already delivered are ignored in both directions. Data past that point is still delivered.
+
 ## [0.4.0] — 2026-11-29
 
 The library is split into a C-free core plus capture and reassembly modules; decode routing becomes configurable; capture times become exact integer nanoseconds that reassembly runs on; every capture source shares one `PacketSource` API with typed errors; and a round-trip suite now holds every serializer to its decoder.

@@ -185,6 +185,8 @@ struct CapturePacketRecord {
 struct CaptureFileCursor: Sendable {
     private struct Interface: Sendable {
         let linkType: LinkType
+        /// Most bytes captured per packet; 0 means no limit.
+        let snapshotLength: UInt32
         /// Tick-to-nanosecond conversion from `if_tsresol` (default 1e-6).
         let resolution: PcapNGTimestampResolution
     }
@@ -233,7 +235,7 @@ struct CaptureFileCursor: Sendable {
                 let network = r.u32()
             else { throw CaptureFileError.truncatedHeader }
             self.reader = r
-            self.linkType = LinkType(rawValue: Int32(truncatingIfNeeded: network))
+            self.linkType = LinkType(pcapNetworkField: network)
             self.classicNanosecondsPerTick = nanosecond ? 1 : 1_000
 
         case .pcapng:
@@ -387,7 +389,7 @@ struct CaptureFileCursor: Sendable {
         let bodyStart = reader.offset
         guard let linkTypeValue = reader.u16(),
             reader.u16() != nil,  // reserved
-            reader.u32() != nil   // snaplen
+            let snapshotLength = reader.u32()
         else { return nil }
 
         // Options: default timestamp resolution is 1e-6 unless if_tsresol says.
@@ -399,7 +401,8 @@ struct CaptureFileCursor: Sendable {
             }
         }
         return Interface(
-            linkType: LinkType(rawValue: Int32(truncatingIfNeeded: linkTypeValue)),
+            linkType: LinkType(fileValue: Int32(linkTypeValue)),
+            snapshotLength: snapshotLength,
             resolution: resolution)
     }
 
@@ -467,7 +470,13 @@ struct CaptureFileCursor: Sendable {
     ) -> CapturePacketRecord? {
         guard bodyLength >= 4, let originalLength = reader.u32() else { return nil }
         let available = bodyLength - 4
-        let captured = Swift.min(Int(originalLength), Swift.max(0, available))
+        // The block has no captured length of its own: it is the original
+        // length cut to the interface's snap length. What is left of the block
+        // is padding.
+        var captured = Swift.min(Int(originalLength), Swift.max(0, available))
+        if let limit = interfaces.first?.snapshotLength, limit > 0 {
+            captured = Swift.min(captured, Int(limit))
+        }
         guard let payload = reader.take(captured) else { return nil }
         // A Simple Packet Block carries no timestamp; report the Unix epoch.
         return CapturePacketRecord(
@@ -580,7 +589,7 @@ struct CaptureFileCursor: Sendable {
         }
         let description = PcapNGInterfaceDescription(
             id: id,
-            linkType: LinkType(rawValue: Int32(truncatingIfNeeded: linkTypeValue)),
+            linkType: LinkType(fileValue: Int32(linkTypeValue)),
             snapshotLength: snapLen,
             name: name,
             description: desc,

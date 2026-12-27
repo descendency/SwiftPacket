@@ -145,6 +145,9 @@
         private let lock = NSLock()
         private var closed = false
         private var stopRequested = false
+        /// Read ahead by an iterator that was dropped; delivered before
+        /// anything newer. Confined to `queue`.
+        private var returned = ReturnedPackets()
         private var buffer: [UInt8]
         private let pollMilliseconds: Int32
         private let snapshotLength: Int32
@@ -222,9 +225,18 @@
             }
         }
 
+        func unread(_ packets: [CapturedPacket]) {
+            // Asynchronous (this runs in an iterator's `deinit`), and still
+            // ahead of any later read, because the queue is serial.
+            queue.async { [self] in
+                if !isStopRequested { returned.putBack(packets) }
+            }
+        }
+
         func close() {
             requestStop()
             queue.sync {
+                returned.removeAll()
                 lock.lock()
                 let alreadyClosed = closed
                 closed = true
@@ -339,6 +351,9 @@
                         code: status
                     )
                 }
+                // Packets handed back by a dropped iterator were read before
+                // this filter; hold them to it like everything after.
+                returned.keep { bpfMatches(program, $0.data, originalLength: $0.info.originalLength) }
             }
         }
 
@@ -427,6 +442,8 @@
             timeout: Int32? = nil, waitForPacket: Bool = true,
             _ body: (borrowing BorrowedPacketView) throws -> R
         ) throws -> R? {
+            if isStopRequested { return nil }
+            if let packet = returned.takeFirst() { return try packet.withBorrowedView(body) }
             if let ring {
                 while true {
                     if isStopRequested { return nil }
@@ -496,13 +513,17 @@
         /// Runs on `queue`. Alternates short kernel polls with stop checks
         /// until a packet arrives, via the ring or the fallback socket.
         private func readOne() throws -> CapturedPacket? {
-            ring != nil ? try readFromRing() : try readFromSocket()
+            if isStopRequested { return nil }
+            if let packet = returned.takeFirst() { return packet }
+            return ring != nil ? try readFromRing() : try readFromSocket()
         }
 
         /// Runs on `queue`. Waits for one packet like ``readOne()``, then takes
         /// whatever else is already in the ring/socket (zero-timeout polls)
         /// up to `maxCount`, so one queue hop serves a burst.
         private func readBatch(maxCount: Int) throws -> [CapturedPacket]? {
+            if isStopRequested { return nil }
+            if !returned.isEmpty { return returned.take(maxCount) }
             guard let first = try readOne() else { return nil }
             var batch = [first]
             batch.reserveCapacity(min(maxCount, 256))

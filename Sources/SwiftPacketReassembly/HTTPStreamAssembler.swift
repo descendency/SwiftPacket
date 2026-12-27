@@ -28,6 +28,11 @@ public struct HTTPStreamEvent: Sendable {
 /// and consume the emitted ``HTTPStreamEvent`` values. Non-HTTP streams are
 /// dropped eagerly as soon as the leading bytes cannot be HTTP/1.x.
 ///
+/// Responses are matched to the requests seen on the other direction of the
+/// connection, because a response to `HEAD` has no body even when it declares
+/// a `Content-Length`. If the request was not captured, the response is framed
+/// by its headers alone.
+///
 /// An `actor` that owns one ``Engine`` and forwards every call to it (one
 /// actor hop per call, no nested awaits). Timeouts follow packet time; see
 /// ``TCPReassembler/Engine``.
@@ -131,12 +136,48 @@ extension HTTPStreamAssembler {
             var lastActivity: Int64
         }
 
+        /// The requests on a connection whose responses have not been seen, in
+        /// order. A response to HEAD has no body whatever its headers say, so
+        /// framing a response needs to know which request it answers.
+        fileprivate struct UnansweredRequests: Sendable {
+            /// Whether each request was a HEAD, oldest first.
+            private var isHEAD: [Bool] = []
+            /// Too many requests went unanswered (a capture of one direction
+            /// only, say); responses can no longer be matched.
+            private var lostTrack = false
+            var lastActivity: Int64
+
+            static let limit = 256
+
+            init(lastActivity: Int64) {
+                self.lastActivity = lastActivity
+            }
+
+            mutating func sent(isHEAD head: Bool) {
+                if lostTrack { return }
+                if isHEAD.count >= Self.limit {
+                    lostTrack = true
+                    isHEAD = []
+                } else {
+                    isHEAD.append(head)
+                }
+            }
+
+            /// Takes the oldest request; `nil` when it was not seen.
+            mutating func answered() -> Bool? { isHEAD.isEmpty ? nil : isHEAD.removeFirst() }
+            var isEmpty: Bool { isHEAD.isEmpty && !lostTrack }
+        }
+
         /// Body limits for parsed messages.
         public let configuration: Configuration
         private let timeoutNanoseconds: Int64
         private var tcp: TCPReassembler.Engine
-        private var clock = ReassemblyClock()
+        private var clock: ReassemblyClock
         private var states: [TCPStreamKey: StreamState] = [:]
+        private let maximumStreams: Int
+        /// Requests seen and not yet answered, keyed by the half-stream their
+        /// responses arrive on.
+        private var unanswered = LRUTable<TCPStreamKey, UnansweredRequests>()
         private var scratch: [TCPSegmentDelivery] = []
 
         public init(
@@ -145,7 +186,10 @@ extension HTTPStreamAssembler {
         ) {
             self.configuration = configuration
             self.timeoutNanoseconds = ReassemblyClock.nanoseconds(reassemblerConfiguration.streamTimeout)
+            self.clock = ReassemblyClock(timeout: timeoutNanoseconds)
             self.tcp = TCPReassembler.Engine(configuration: reassemblerConfiguration)
+            self.tcp.recordsEvictions = true
+            self.maximumStreams = reassemblerConfiguration.maximumStreams
         }
 
         /// The number of half-streams currently tracked.
@@ -216,6 +260,11 @@ extension HTTPStreamAssembler {
             states = states.filter {
                 !ReassemblyClock.isIdle(last: $0.value.lastActivity, now: now, timeout: timeout)
             }
+            while let idle = unanswered.withOldest({ _, requests in
+                ReassemblyClock.isIdle(last: requests.lastActivity, now: now, timeout: timeout)
+            }), idle {
+                unanswered.removeOldest()
+            }
         }
 
         /// Flushes reassembly and drops idle streams.
@@ -240,6 +289,7 @@ extension HTTPStreamAssembler {
                 }
             }
             states.removeAll()
+            unanswered.removeAll()
         }
 
         /// Drains everything at end of capture.
@@ -253,10 +303,13 @@ extension HTTPStreamAssembler {
 
         @inline(__always)
         private mutating func resolve(_ explicit: Int64?, _ packet: Int64?) -> Int64 {
-            let (now, rebased) = clock.advance(explicit: explicit, packet: packet)
-            if rebased {
-                tcp.restamp(now)
-                for key in Array(states.keys) { states[key]?.lastActivity = now }
+            let (now, adjustment) = clock.advance(explicit: explicit, packet: packet)
+            if adjustment != .none {
+                tcp.restamp(adjustment, now: now)
+                unanswered.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) }
+                for index in states.values.indices {
+                    adjustment.apply(to: &states.values[index].lastActivity, now: now)
+                }
             }
             return now
         }
@@ -267,9 +320,56 @@ extension HTTPStreamAssembler {
                 handle(delivery, now: now, events: &events)
             }
             scratch.removeAll(keepingCapacity: true)
+            // Keep only streams the TCP engine still tracks: it bounds them,
+            // and a stream picked up again after eviction has bytes missing,
+            // which must not be spliced into the message being read.
+            for stream in tcp.takeEvicted() {
+                if let state = states.removeValue(forKey: stream),
+                    case let .untilClose(message, body, observed, _) = state.phase
+                {
+                    events.append(
+                        HTTPStreamEvent(
+                            stream: stream, message: message, body: body,
+                            bodyBytesObserved: observed, bodyTruncated: true))
+                }
+                // Requests or responses will be missing from here on, so the
+                // two can no longer be matched up.
+                _ = unanswered.take(stream)
+                _ = unanswered.take(stream.reversed)
+            }
+        }
+
+        /// Notes a message head and returns how its body is framed, given the
+        /// request it answers.
+        private mutating func framing(of message: HTTPMessage, on stream: TCPStreamKey, now: Int64) -> HTTPBodyFraming {
+            switch message.kind {
+            case let .request(method, _, _):
+                let responses = stream.reversed
+                var requests = unanswered.take(responses) ?? UnansweredRequests(lastActivity: now)
+                requests.lastActivity = now
+                requests.sent(isHEAD: method == "HEAD")
+                unanswered.append(responses, requests)
+                while unanswered.count > maximumStreams { unanswered.removeOldest() }
+                return message.bodyFraming
+            case let .response(_, status, _):
+                // Interim (1xx) responses precede the real one.
+                if (100..<200).contains(status) { return message.bodyFraming(forRequestMethod: nil) }
+                guard var requests = unanswered.take(stream) else {
+                    return message.bodyFraming(forRequestMethod: nil)
+                }
+                let toHEAD = requests.answered() ?? false
+                if !requests.isEmpty {
+                    requests.lastActivity = now
+                    unanswered.append(stream, requests)
+                }
+                return message.bodyFraming(forRequestMethod: toHEAD ? "HEAD" : nil)
+            }
         }
 
         private mutating func handle(_ delivery: TCPSegmentDelivery, now: Int64, events: inout [HTTPStreamEvent]) {
+            // No more (readable) responses on this stream.
+            if delivery.isEnd || delivery.hasGap { _ = unanswered.take(delivery.stream) }
+
             if delivery.hasGap {
                 if delivery.isEnd {
                     states[delivery.stream] = nil
@@ -319,7 +419,7 @@ extension HTTPStreamAssembler {
 
             advance(
                 &state.phase, window: &window, owned: &owned, stream: delivery.stream,
-                isEnd: delivery.isEnd, events: &events)
+                isEnd: delivery.isEnd, now: now, events: &events)
 
             // Keep only what is left: copy it when it is still the delivery's
             // storage, or when the consumed prefix of our own storage has
@@ -353,9 +453,9 @@ extension HTTPStreamAssembler {
         /// `window` is engine-owned storage or a slice of the delivery; header
         /// parsing always runs on owned bytes, because the parsed message keeps
         /// slices of its input.
-        private func advance(
+        private mutating func advance(
             _ phase: inout Phase, window: inout Data, owned: inout Bool, stream: TCPStreamKey, isEnd: Bool,
-            events: inout [HTTPStreamEvent]
+            now: Int64, events: inout [HTTPStreamEvent]
         ) {
             while true {
                 switch phase {
@@ -377,7 +477,7 @@ extension HTTPStreamAssembler {
                         return
                     case let .message(message):
                         window.removeFirst(message.headerLength)
-                        switch message.bodyFraming {
+                        switch framing(of: message, on: stream, now: now) {
                         case .none, .length(0):
                             events.append(
                                 HTTPStreamEvent(

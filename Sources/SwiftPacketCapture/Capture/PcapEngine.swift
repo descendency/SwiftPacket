@@ -93,6 +93,15 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         queue.setSpecific(key: queueKey, value: ObjectIdentifier(self))
     }
 
+    // Read state confined to `queue`, like the handle itself.
+
+    /// Read ahead by an iterator that was dropped; delivered before anything
+    /// libpcap has not handed over yet.
+    private var returned = ReturnedPackets()
+    /// A read error that arrived after packets in the same batch. The packets
+    /// are returned first; the next read throws this.
+    private var pendingError: PcapError?
+
     /// Marks `queue` so ``close()`` can tell it is running on it (from inside
     /// a borrowed-read body).
     private let queueKey = DispatchSpecificKey<ObjectIdentifier>()
@@ -127,8 +136,17 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         queue.sync { closeOnQueue() }
     }
 
+    func unread(_ packets: [CapturedPacket]) {
+        // Asynchronous (this runs in an iterator's `deinit`), and still ahead
+        // of any later read, because the queue is serial.
+        queue.async { [self] in
+            if !shouldStop { returned.putBack(packets) }
+        }
+    }
+
     /// Runs on `queue`.
     private func closeOnQueue() {
+        returned.removeAll()
         lock.lock()
         let alreadyClosed = closed
         closed = true
@@ -176,6 +194,9 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                     handle, status: applied, fallback: .filterInstallFailed,
                     prefix: "failed to install filter: ", otherwise: "setfilter error")
             }
+            // Packets handed back by a dropped iterator were read before this
+            // filter; hold them to it like everything after.
+            returned.keep { bpfMatches(program, $0.data, originalLength: $0.info.originalLength) }
         }
     }
 
@@ -398,6 +419,13 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         return count
     }
 
+    /// Throws the error left over from the previous batch, if any.
+    private func throwPendingError() throws {
+        guard let error = pendingError else { return }
+        pendingError = nil
+        throw error
+    }
+
     /// The error for a failed read (`pcap_next_ex` / `pcap_dispatch`).
     private func readError(_ status: Int32) -> PcapError {
         PcapError.libpcap(handle, status: status, fallback: .io, otherwise: "capture error")
@@ -449,6 +477,8 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     private func readOne() throws -> CapturedPacket? {
         while true {
             if shouldStop { return nil }
+            if let packet = returned.takeFirst() { return packet }
+            try throwPendingError()
 
             var headerPtr: UnsafeMutablePointer<pcap_pkthdr>?
             var dataPtr: UnsafePointer<UInt8>?
@@ -484,6 +514,8 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     ) throws -> R? {
         while true {
             if shouldStop { return nil }
+            if let packet = returned.takeFirst() { return try packet.withBorrowedView(body) }
+            try throwPendingError()
 
             var headerPtr: UnsafeMutablePointer<pcap_pkthdr>?
             var dataPtr: UnsafePointer<UInt8>?
@@ -520,6 +552,8 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
             if shouldStop {
                 return collector.packets.isEmpty ? nil : collector.packets
             }
+            if !returned.isEmpty { return returned.take(maxCount) }
+            try throwPendingError()
 
             let status: Int32 = withExtendedLifetime(collector) {
                 let raw = Unmanaged.passUnretained(collector).toOpaque()
@@ -544,6 +578,13 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
             }
             if status == -2 {  // PCAP_ERROR_BREAK
                 return collector.packets.isEmpty ? nil : collector.packets
+            }
+            // `pcap_dispatch` reports only the error, even when it delivered
+            // packets first (a savefile cut off mid-packet). Return those
+            // packets now and throw from the next read.
+            if !collector.packets.isEmpty {
+                pendingError = readError(status)
+                return collector.packets
             }
             throw readError(status)
         }

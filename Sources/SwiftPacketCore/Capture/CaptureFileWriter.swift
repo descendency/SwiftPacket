@@ -101,6 +101,11 @@ public final class CaptureFileWriter: @unchecked Sendable {
     }
 
     /// Appends one packet (using interface ID `0` for pcapng).
+    ///
+    /// In a pcapng file the packet's own ``CaptureInfo/comment`` and
+    /// ``CaptureInfo/direction`` are written too, so they survive a read/write
+    /// round trip; `comment`, when given, replaces the packet's. (Classic pcap
+    /// has nowhere to store them.)
     /// - Throws: ``CaptureFileWriteError/closed`` after close, or I/O errors.
     public func write(
         _ packet: CapturedPacket,
@@ -265,7 +270,7 @@ public final class CaptureFileWriter: @unchecked Sendable {
         bytes += u32(0)  // thiszone
         bytes += u32(0)  // sigfigs
         bytes += u32(snapshotLength)
-        bytes += u32(UInt32(bitPattern: linkType.rawValue))
+        bytes += u32(UInt32(bitPattern: linkType.fileValue))
         return Data(bytes)
     }
 
@@ -304,7 +309,7 @@ public final class CaptureFileWriter: @unchecked Sendable {
         name: String?
     ) -> Data {
         var body: [UInt8] = []
-        body += u16(UInt16(truncatingIfNeeded: linkType.rawValue))
+        body += u16(UInt16(truncatingIfNeeded: linkType.fileValue))
         body += u16(0)  // reserved
         body += u32(snapshotLength)
         if let name, !name.isEmpty {
@@ -345,8 +350,17 @@ public final class CaptureFileWriter: @unchecked Sendable {
         let padding = (4 - caplen % 4) % 4
         body += [UInt8](repeating: 0, count: padding)
 
-        if let comment, !comment.isEmpty {
-            body += option(code: 1, value: Array(comment.utf8))  // opt_comment
+        var options: [UInt8] = []
+        if let comment = comment ?? packet.info.comment, !comment.isEmpty {
+            // Option lengths are 16-bit; a longer comment is cut, not wrapped.
+            options += option(code: 1, value: Array(comment.utf8.prefix(65_532)))  // opt_comment
+        }
+        if let direction = packet.info.direction {
+            // epb_flags (code 2): bits 0-1 are 1 = inbound, 2 = outbound.
+            options += option(code: 2, value: u32(direction == .inbound ? 1 : 2))
+        }
+        if !options.isEmpty {
+            body += options
             body += u16(0) + u16(0)  // opt_endofopt
         }
         return block(type: 0x0000_0006, body: body)
