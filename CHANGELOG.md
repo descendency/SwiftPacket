@@ -4,7 +4,9 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] — 2026-12-27
+
+Makes `Packet.decode` faster, especially on several threads, and adds `StreamAssembler`, which recovers HTTP, TLS and SSH from one pass over the TCP streams. Existing APIs are unchanged.
 
 ### Added
 
