@@ -16,6 +16,9 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
     /// Set by cancellation; the source then reports end of source, like the
     /// libpcap and AF_PACKET engines.
     private var stopped = false
+    /// Read ahead by an iterator that was dropped; delivered before the
+    /// cursor's next packet.
+    private var returned = ReturnedPackets()
 
     init(cursor: CaptureFileCursor) {
         self.linkType = cursor.linkType
@@ -33,7 +36,14 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
     func close() {
         lock.lock()
         cursor = nil
+        returned.removeAll()
         lock.unlock()
+    }
+
+    func unread(_ packets: [CapturedPacket]) {
+        lock.lock()
+        defer { lock.unlock() }
+        if !stopped, cursor != nil { returned.putBack(packets) }
     }
 
     func next() async throws -> CapturedPacket? {
@@ -100,6 +110,10 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
         return try bytes.withUnsafeBytes { raw in
             let buffer = raw.bindMemory(to: UInt8.self)
             var count = 0
+            while count < limit, let packet = returned.takeFirst() {
+                count += 1
+                try packet.withBorrowedView(body)
+            }
             while count < limit, let record = cursor?.nextRecord() {
                 count += 1
                 let view = BorrowedPacketView(
@@ -116,6 +130,7 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
     private func stop() {
         lock.lock()
         stopped = true
+        returned.removeAll()
         lock.unlock()
     }
 
@@ -123,13 +138,14 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !stopped else { return nil }
-        return cursor?.next()
+        return returned.takeFirst() ?? cursor?.next()
     }
 
     private func nextBatchSynchronously(maxCount: Int) -> [CapturedPacket]? {
         lock.lock()
         defer { lock.unlock() }
         guard !stopped, cursor != nil else { return nil }
+        if !returned.isEmpty { return returned.take(maxCount) }
         var batch: [CapturedPacket] = []
         batch.reserveCapacity(maxCount)
         while batch.count < maxCount, let packet = cursor!.next() {

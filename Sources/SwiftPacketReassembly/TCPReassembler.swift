@@ -100,7 +100,10 @@ public actor TCPReassembler {
         /// packet time (see ``TCPReassembler/Engine``).
         public var streamTimeout: TimeInterval
         /// Most half-streams to track at once; beyond it the least recently
-        /// active stream is dropped (O(1) per eviction).
+        /// active stream is dropped (O(1) per eviction). If a dropped stream
+        /// carries on, it is picked up again from its next segment, like a
+        /// capture that starts mid-connection; the bytes in between are not
+        /// reported as a gap.
         public var maximumStreams: Int
         /// How overlapping buffered out-of-order segments are resolved.
         public var overlapPolicy: OverlapPolicy
@@ -218,11 +221,23 @@ extension TCPReassembler {
     /// `nowNanoseconds` if given, else the packet's capture timestamp, else
     /// the latest time the engine has seen, else (only before any timestamp
     /// has been seen) the wall clock. `flush` and `close` without a time use
-    /// the latest time seen. The engine's clock is the maximum time seen and
-    /// never moves backwards: a segment stamped earlier than it (merged or
-    /// non-monotonic captures) counts as active at the current clock time, so
-    /// one early timestamp can neither underflow an idle check nor evict
-    /// everything.
+    /// the latest time seen. The engine's clock is the maximum time seen: a
+    /// segment stamped earlier than it (merged or non-monotonic captures)
+    /// counts as active at the current clock time, so one early timestamp can
+    /// neither underflow an idle check nor evict everything. If 16 times in a
+    /// row are more than the timeout behind the clock, it moves back to them,
+    /// so one bogus far-future timestamp cannot disable idle eviction.
+    ///
+    /// ## Where streams begin and end
+    ///
+    /// A FIN or RST ends a half-stream, and the engine remembers it for the
+    /// stream timeout (up to `maximumStreams` of them), so the final ACK and
+    /// late retransmits are ignored instead of starting a new stream. Data past
+    /// the end is still delivered, as a new stream picked up mid-connection,
+    /// because a RST may have been injected and the connection still alive. A SYN
+    /// with a new initial sequence number means the addresses and ports are
+    /// being reused: a stream still tracked under them is drained and ended
+    /// first, then the new one starts.
     ///
     /// ## Input
     ///
@@ -257,6 +272,11 @@ extension TCPReassembler {
             /// Next in-order absolute sequence number expected; `nil` until the
             /// first segment (or SYN) fixes the origin.
             var nextSequence: UInt32?
+            /// The first `nextSequence` this stream had.
+            var origin: UInt32?
+            /// Where data starts according to the SYN (its number plus one);
+            /// `nil` when no SYN has been seen.
+            var synSequence: UInt32?
             /// Buffered segments sorted by *descending* sequence number (ties:
             /// latest arrival first), so the next to drain is at the end.
             var buffered: [Segment] = []
@@ -268,15 +288,47 @@ extension TCPReassembler {
             var lastActivity: Int64
         }
 
+        /// What is remembered about a half-stream after it ended, so that its
+        /// stragglers (the last ACK, retransmits) are recognized instead of
+        /// starting a new stream.
+        fileprivate struct ClosedStream: Sendable {
+            /// The sequence number after everything the stream delivered (and
+            /// its FIN, if it had one); for a RST with no stream to end, the
+            /// RST's own.
+            let finalSequence: UInt32
+            /// Whether anything before `finalSequence` was tracked, so that
+            /// bytes before it are known to be repeats.
+            let wasTracked: Bool
+            let synSequence: UInt32?
+            var lastActivity: Int64
+        }
+
+        /// How far from a closed stream's final sequence number a segment may
+        /// end and still be taken for a straggler. Far wider than any normal
+        /// send window, yet a small part (under 1%) of the sequence space, so
+        /// a new connection whose SYN was missed is rarely mistaken for one.
+        private static let stragglerWindow: UInt32 = 1 << 24
+        /// How far before the first captured data a SYN may start and still be
+        /// that stream's own, captured late.
+        private static let lateSYNWindow: UInt32 = 1 << 20
+
         /// The limits and overlap policy this engine was created with.
         public let configuration: Configuration
         private let timeoutNanoseconds: Int64
         private var streams = LRUTable<TCPStreamKey, HalfStream>()
-        private var clock = ReassemblyClock()
+        /// Recently ended streams: at most `maximumStreams`, each kept for the
+        /// stream timeout.
+        private var closed = LRUTable<TCPStreamKey, ClosedStream>()
+        /// Streams the cap evicted since ``takeEvicted()``, recorded only for
+        /// an owning stream engine (which must drop its own state for them).
+        var recordsEvictions = false
+        private var evicted: [TCPStreamKey] = []
+        private var clock: ReassemblyClock
 
         public init(configuration: Configuration = Configuration()) {
             self.configuration = configuration
             self.timeoutNanoseconds = ReassemblyClock.nanoseconds(configuration.streamTimeout)
+            self.clock = ReassemblyClock(timeout: timeoutNanoseconds)
         }
 
         /// The number of half-streams currently tracked.
@@ -373,15 +425,96 @@ extension TCPReassembler {
 
         @inline(__always)
         private mutating func resolve(_ explicit: Int64?, _ packet: Int64?) -> Int64 {
-            let (now, rebased) = clock.advance(explicit: explicit, packet: packet)
-            if rebased { restamp(now) }
+            let (now, adjustment) = clock.advance(explicit: explicit, packet: packet)
+            if adjustment != .none { restamp(adjustment, now: now) }
             return now
         }
 
-        /// Re-stamps every stream as last active at `now` (when the owning
-        /// clock switches from provisional wall-clock time to packet time).
-        mutating func restamp(_ now: Int64) {
-            streams.updateAll { $0.lastActivity = now }
+        /// Adjusts every last-activity time after the owning clock jumped.
+        mutating func restamp(_ adjustment: ReassemblyClock.Adjustment, now: Int64) {
+            streams.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) }
+            closed.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) }
+        }
+
+        /// The streams evicted by the cap since the last call.
+        mutating func takeEvicted() -> [TCPStreamKey] {
+            if evicted.isEmpty { return [] }
+            defer { evicted.removeAll(keepingCapacity: true) }
+            return evicted
+        }
+
+        // MARK: Connection boundaries
+
+        /// Whether `tcp` is left over from a stream that has already ended: a
+        /// retransmit of delivered bytes, a bare ACK such as the final one, a
+        /// repeated RST. Such segments carry nothing new. Data past the end is
+        /// not a straggler, and neither is a SYN with a different initial
+        /// sequence number, which starts a new connection.
+        func isStraggler(_ tcp: TCP, key: TCPStreamKey, now: Int64) -> Bool {
+            if closed.isEmpty { return false }
+            guard let ended = closed.peek(key),
+                !ReassemblyClock.isIdle(last: ended.lastActivity, now: now, timeout: timeoutNanoseconds)
+            else { return false }
+            if tcp.rst { return true }
+            if tcp.syn { return ended.synSequence == tcp.sequenceNumber &+ 1 }
+            let end = tcp.sequenceNumber &+ UInt32(tcp.payload.count) &+ (tcp.fin ? 1 : 0)
+            let past = Int32(bitPattern: end &- ended.finalSequence)
+            let carriesNothingNew = tcp.payload.isEmpty || (ended.wasTracked && past <= 0)
+            return carriesNothingNew && past.magnitude <= Self.stragglerWindow
+        }
+
+        /// Whether `tcp` is the SYN of a new connection reusing the addresses
+        /// and ports of a stream still being tracked.
+        func startsNewConnection(_ tcp: TCP, key: TCPStreamKey) -> Bool {
+            guard tcp.syn, !tcp.rst else { return false }
+            guard let stream = streams.peek(key) else { return false }
+            return Self.isNewConnection(tcp, on: stream)
+        }
+
+        private static func isNewConnection(_ tcp: TCP, on stream: HalfStream) -> Bool {
+            guard tcp.syn, !tcp.rst, let origin = stream.origin else { return false }
+            let start = tcp.sequenceNumber &+ 1
+            if let known = stream.synSequence { return start != known }
+            return origin &- start > lateSYNWindow
+        }
+
+        /// Whether `key` ended recently enough to still be remembered.
+        func hasEnded(_ key: TCPStreamKey) -> Bool { closed.peek(key) != nil }
+
+        /// Ends a tracked stream from outside: delivers what is buffered (gaps
+        /// reported) and, with `reportingEnd`, its end.
+        mutating func finish(
+            _ key: TCPStreamKey, now: Int64, reportingEnd: Bool, into out: inout [TCPSegmentDelivery]
+        ) {
+            guard var stream = streams.take(key) else { return }
+            end(&stream, key: key, reportingEnd: reportingEnd, out: &out)
+            remember(key, stream, fallback: 0, now: now)
+        }
+
+        private func end(
+            _ stream: inout HalfStream, key: TCPStreamKey, reportingEnd: Bool,
+            out: inout [TCPSegmentDelivery]
+        ) {
+            skipGap(&stream, key: key, drainAll: true, out: &out)
+            guard !stream.closed else { return }
+            stream.closed = true
+            if reportingEnd {
+                out.append(
+                    TCPSegmentDelivery(
+                        stream: key, data: Data(), sequenceNumber: stream.nextSequence ?? 0,
+                        gapLength: 0, isEnd: true))
+            }
+        }
+
+        /// Records that `stream` has ended.
+        private mutating func remember(_ key: TCPStreamKey, _ stream: HalfStream, fallback: UInt32, now: Int64) {
+            closed.append(
+                key,
+                ClosedStream(
+                    finalSequence: stream.finSequence.map { $0 &+ 1 } ?? stream.nextSequence ?? fallback,
+                    wasTracked: stream.nextSequence != nil,
+                    synSequence: stream.synSequence, lastActivity: now))
+            while closed.count > configuration.maximumStreams { closed.removeOldest() }
         }
 
         /// Ingests one TCP segment at an already-resolved time.
@@ -392,15 +525,28 @@ extension TCPReassembler {
             // Take the stream out (not a copy) so `buffered` stays uniquely
             // referenced and is mutated in place; it is written back below
             // unless it closed.
-            var stream = streams.take(key) ?? HalfStream(lastActivity: now)
+            var stream: HalfStream
+            if let tracked = streams.take(key) {
+                stream = tracked
+                if tcp.syn, Self.isNewConnection(tcp, on: stream) {
+                    end(&stream, key: key, reportingEnd: true, out: &out)
+                    stream = HalfStream(lastActivity: now)
+                }
+            } else {
+                if isStraggler(tcp, key: key, now: now) { return }
+                if !closed.isEmpty { _ = closed.take(key) }
+                stream = HalfStream(lastActivity: now)
+            }
             stream.lastActivity = now
 
             ingest(into: &stream, key: key, tcp: tcp, copyRetained: copyRetained, out: &out)
 
-            if !(stream.closed && stream.buffered.isEmpty) {
+            if stream.closed && stream.buffered.isEmpty {
+                remember(key, stream, fallback: tcp.sequenceNumber, now: now)
+            } else {
                 streams.append(key, stream)
                 while streams.count > configuration.maximumStreams {
-                    streams.removeOldest()
+                    if let oldest = streams.removeOldest(), recordsEvictions { evicted.append(oldest.key) }
                 }
             }
         }
@@ -410,6 +556,11 @@ extension TCPReassembler {
             // Streams are ordered by last activity, so the idle ones form a
             // prefix. Ingest keeps every stream within maximumBufferedBytes,
             // so without `force` nothing past that prefix needs work.
+            while let expired = closed.withOldest({ _, ended in
+                ReassemblyClock.isIdle(last: ended.lastActivity, now: now, timeout: timeoutNanoseconds)
+            }), expired {
+                closed.removeOldest()
+            }
             for key in streams.keysOldestFirst() {
                 guard let last = streams.peek(key)?.lastActivity else { continue }
                 let idle = ReassemblyClock.isIdle(last: last, now: now, timeout: timeoutNanoseconds)
@@ -420,6 +571,7 @@ extension TCPReassembler {
                     skipGap(&stream, key: key, drainAll: idle, out: &out)
                 }
                 if stream.closed && stream.buffered.isEmpty {
+                    remember(key, stream, fallback: 0, now: now)
                     continue  // already removed
                 } else if idle && stream.buffered.isEmpty {
                     if !stream.closed {
@@ -445,6 +597,7 @@ extension TCPReassembler {
                 skipGap(&stream, key: key, drainAll: true, out: &out)
             }
             streams.removeAll()
+            closed.removeAll()
         }
 
         // MARK: Sequence arithmetic (32-bit modular, RFC 1982)
@@ -482,12 +635,14 @@ extension TCPReassembler {
             // The SYN occupies one sequence number; data begins at seq+1.
             var dataSequence = tcp.sequenceNumber
             if tcp.syn {
-                if stream.nextSequence == nil { stream.nextSequence = tcp.sequenceNumber &+ 1 }
                 dataSequence = tcp.sequenceNumber &+ 1
+                stream.synSequence = dataSequence
             }
             if stream.nextSequence == nil {
-                // Mid-stream capture: adopt this segment as the origin.
+                // The SYN fixes the origin; in a mid-stream capture, the first
+                // segment seen does.
                 stream.nextSequence = dataSequence
+                stream.origin = dataSequence
             }
 
             let payload = tcp.payload

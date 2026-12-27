@@ -115,7 +115,7 @@ extension SSHStreamAssembler {
         public let configuration: Configuration
         private let timeoutNanoseconds: Int64
         private var tcp: TCPReassembler.Engine
-        private var clock = ReassemblyClock()
+        private var clock: ReassemblyClock
         private var states: [TCPStreamKey: StreamState] = [:]
         private var scratch: [TCPSegmentDelivery] = []
 
@@ -125,7 +125,9 @@ extension SSHStreamAssembler {
         ) {
             self.configuration = configuration
             self.timeoutNanoseconds = ReassemblyClock.nanoseconds(reassemblerConfiguration.streamTimeout)
+            self.clock = ReassemblyClock(timeout: timeoutNanoseconds)
             self.tcp = TCPReassembler.Engine(configuration: reassemblerConfiguration)
+            self.tcp.recordsEvictions = true
         }
 
         /// The number of half-streams currently tracked.
@@ -224,10 +226,12 @@ extension SSHStreamAssembler {
 
         @inline(__always)
         private mutating func resolve(_ explicit: Int64?, _ packet: Int64?) -> Int64 {
-            let (now, rebased) = clock.advance(explicit: explicit, packet: packet)
-            if rebased {
-                tcp.restamp(now)
-                for key in Array(states.keys) { states[key]?.lastActivity = now }
+            let (now, adjustment) = clock.advance(explicit: explicit, packet: packet)
+            if adjustment != .none {
+                tcp.restamp(adjustment, now: now)
+                for index in states.values.indices {
+                    adjustment.apply(to: &states.values[index].lastActivity, now: now)
+                }
             }
             return now
         }
@@ -237,6 +241,9 @@ extension SSHStreamAssembler {
                 handle(delivery, now: now, events: &events)
             }
             scratch.removeAll(keepingCapacity: true)
+            // Keep only streams the TCP engine still tracks: it bounds them,
+            // and a stream picked up again after eviction has bytes missing.
+            for stream in tcp.takeEvicted() { states[stream] = nil }
         }
 
         private mutating func handle(_ delivery: TCPSegmentDelivery, now: Int64, events: inout [SSHStreamEvent]) {

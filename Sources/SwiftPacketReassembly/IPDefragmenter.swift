@@ -345,11 +345,12 @@ extension IPDefragmenter {
         public let configuration: Configuration
         private let timeoutNanoseconds: Int64
         private var datagrams = LRUTable<Key, Datagram>()
-        private var clock = ReassemblyClock()
+        private var clock: ReassemblyClock
 
         public init(configuration: Configuration = Configuration()) {
             self.configuration = configuration
             self.timeoutNanoseconds = ReassemblyClock.nanoseconds(configuration.reassemblyTimeout)
+            self.clock = ReassemblyClock(timeout: timeoutNanoseconds)
         }
 
         /// The number of incomplete datagrams currently buffered.
@@ -440,8 +441,8 @@ extension IPDefragmenter {
 
         @inline(__always)
         private mutating func resolve(_ explicit: Int64?, _ packet: Int64?) -> Int64 {
-            let (now, rebased) = clock.advance(explicit: explicit, packet: packet)
-            if rebased { datagrams.updateAll { $0.lastActivity = now } }
+            let (now, adjustment) = clock.advance(explicit: explicit, packet: packet)
+            if adjustment != .none { datagrams.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) } }
             return now
         }
 

@@ -14,11 +14,11 @@ public struct LinkType: RawRepresentable, Hashable, Sendable {
 }
 
 // The values below are the stable DLT_* numbers from libpcap's <pcap/dlt.h>
-// (also the LINKTYPE_* values registered with IANA/tcpdump.org), written as
-// literals so this module needs no libpcap headers. `DLT_RAW` and `DLT_LOOP`
-// are the values used everywhere except OpenBSD (which this package does not
-// support). SwiftPacketCaptureTests asserts each literal equals libpcap's
-// constant.
+// (capture files use a separate LINKTYPE_* numbering that differs for a few of
+// them; see `init(fileValue:)` below), written as literals so this module
+// needs no libpcap headers. `DLT_RAW` and `DLT_LOOP` are the values used
+// everywhere except OpenBSD (which this package does not support).
+// SwiftPacketCaptureTests asserts each literal equals libpcap's constant.
 extension LinkType {
     /// BSD loopback encapsulation (`DLT_NULL`).
     public static let null = LinkType(rawValue: 0)  // DLT_NULL
@@ -46,5 +46,40 @@ extension LinkType: CustomStringConvertible {
     /// `DLT(n)` placeholder when libpcap has no name for the value.
     public var description: String {
         Self.libpcapName(for: rawValue) ?? "DLT(\(rawValue))"
+    }
+}
+
+// MARK: - Link types in capture files
+
+extension LinkType {
+    /// The link types whose number in a capture file (`LINKTYPE_*`) differs
+    /// from the `DLT_*` value libpcap reports for them at run time. DLT values
+    /// this low were assigned differently by different systems, so files use a
+    /// neutral number instead. Everything else is the same in both.
+    private static let fileNumbers: [(dlt: Int32, file: Int32)] = [
+        (11, 100),  // ATM_RFC1483
+        (12, 101),  // RAW
+        (15, 102),  // SLIP_BSDOS
+        (16, 103),  // PPP_BSDOS
+        (19, 106),  // ATM_CLIP
+    ]
+
+    /// The link type for a number read from a pcap header or a pcapng
+    /// interface block, translated the way libpcap does.
+    init(fileValue: Int32) {
+        let match = Self.fileNumbers.first { $0.file == fileValue }
+        self.init(rawValue: match?.dlt ?? fileValue)
+    }
+
+    /// The number to write to a capture file for this link type.
+    var fileValue: Int32 {
+        Self.fileNumbers.first { $0.dlt == rawValue }?.file ?? rawValue
+    }
+
+    /// The link type in a classic pcap header's 32-bit network field. Only the
+    /// low 26 bits are the link type; the rest can describe a frame check
+    /// sequence.
+    init(pcapNetworkField field: UInt32) {
+        self.init(fileValue: Int32(field & 0x03FF_FFFF))
     }
 }

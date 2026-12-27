@@ -153,7 +153,7 @@ extension TCPConnectionAssembler {
         private let timeoutNanoseconds: Int64
         private var tcp: TCPReassembler.Engine
         private var connections = LRUTable<ConnectionKey, ConnectionState>()
-        private var clock = ReassemblyClock()
+        private var clock: ReassemblyClock
         /// Reused per call so composing the TCP engine allocates no
         /// intermediate deliveries array.
         private var scratch: [TCPSegmentDelivery] = []
@@ -161,6 +161,7 @@ extension TCPConnectionAssembler {
         public init(configuration: TCPReassembler.Configuration = .init()) {
             self.configuration = configuration
             self.timeoutNanoseconds = ReassemblyClock.nanoseconds(configuration.streamTimeout)
+            self.clock = ReassemblyClock(timeout: timeoutNanoseconds)
             self.tcp = TCPReassembler.Engine(configuration: configuration)
         }
 
@@ -280,10 +281,10 @@ extension TCPConnectionAssembler {
 
         @inline(__always)
         private mutating func resolve(_ explicit: Int64?, _ packet: Int64?) -> Int64 {
-            let (now, rebased) = clock.advance(explicit: explicit, packet: packet)
-            if rebased {
-                tcp.restamp(now)
-                connections.updateAll { $0.lastActivity = now }
+            let (now, adjustment) = clock.advance(explicit: explicit, packet: packet)
+            if adjustment != .none {
+                tcp.restamp(adjustment, now: now)
+                connections.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) }
             }
             return now
         }
@@ -292,9 +293,44 @@ extension TCPConnectionAssembler {
             _ tcpLayer: TCP, key streamKey: TCPStreamKey, now: Int64, copyRetained: Bool,
             into events: inout [TCPConnectionEvent]
         ) {
-            updateConnectionRole(connKey: streamKey.connection, streamKey: streamKey, tcp: tcpLayer, now: now)
+            let connKey = streamKey.connection
+            let isStraggler = tcp.isStraggler(tcpLayer, key: streamKey, now: now)
+            if isStraggler {
+                // This direction has ended. The connection may live on through
+                // the other one, so the packet counts as activity, but it must
+                // not register a connection that is already gone.
+                guard var state = connections.take(connKey) else { return }
+                state.lastActivity = now
+                connections.append(connKey, state)
+                if !tcpLayer.rst { return }
+            } else if tcp.startsNewConnection(tcpLayer, key: streamKey)
+                || (tcpLayer.syn && !tcpLayer.ack && tcp.hasEnded(streamKey))
+            {
+                // The ports are being reused: close the old connection, both
+                // directions, before the new one takes over its key.
+                scratch.removeAll(keepingCapacity: true)
+                tcp.finish(streamKey, now: now, reportingEnd: true, into: &scratch)
+                tcp.finish(streamKey.reversed, now: now, reportingEnd: true, into: &scratch)
+                mapDeliveries(isRST: false, now: now, forceCloseConnection: true, into: &events)
+                _ = connections.take(connKey)
+            }
+
             scratch.removeAll(keepingCapacity: true)
-            tcp.ingest(tcpLayer, key: streamKey, now: now, copyRetained: copyRetained, into: &scratch)
+            if tcpLayer.rst {
+                // A reset ends both directions. Hand over what the other one
+                // still had buffered; the reset's own event closes the
+                // connection.
+                tcp.finish(streamKey.reversed, now: now, reportingEnd: false, into: &scratch)
+            }
+            if isStraggler {
+                scratch.append(
+                    TCPSegmentDelivery(
+                        stream: streamKey, data: Data(), sequenceNumber: tcpLayer.sequenceNumber,
+                        gapLength: 0, isEnd: true))
+            } else {
+                updateConnectionRole(connKey: connKey, streamKey: streamKey, tcp: tcpLayer, now: now)
+                tcp.ingest(tcpLayer, key: streamKey, now: now, copyRetained: copyRetained, into: &scratch)
+            }
             if !scratch.isEmpty {
                 mapDeliveries(isRST: tcpLayer.rst, now: now, forceCloseConnection: false, into: &events)
             }

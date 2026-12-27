@@ -61,19 +61,38 @@ For each call the time is, in order of preference:
    `flush()` / `close()` with no time);
 4. the wall clock, only until the first explicit or packet time arrives.
 
-The clock never runs backwards: it is the largest time seen so far. A packet
-stamped earlier (merged or non-monotonic captures) counts as arriving at the
-current clock time. Wall-clock readings taken before the first real
+The clock is the largest time seen so far. A packet stamped earlier (merged or
+non-monotonic captures) counts as arriving at the current clock time. The
+clock moves back only when 16 times in a row are more than the timeout behind
+it, so a single bogus far-future timestamp cannot switch off idle eviction.
+Wall-clock readings taken before the first real
 timestamp are provisional and are replaced by it.
 
 A packet decoded from bare bytes (`Packet.decode(_:startingAt:using:)`) has
 no capture metadata. Pass `now:` or `nowNanoseconds:` with it, or the
 reassembler falls back to rules 3 and 4.
 
+### Where streams begin and end
+
+A FIN ends one direction; a RST ends the stream, and in
+`TCPConnectionAssembler` both directions of the connection. Ended streams are
+remembered for the stream timeout, so the final ACK and late retransmits are
+ignored. Data past the end is still delivered, as a stream picked up
+mid-connection, because a RST may have been injected.
+
+A SYN with a new initial sequence number means the addresses and ports are
+being reused. A stream still tracked under them is drained and ended first.
+
+`HTTPStreamAssembler` matches responses to the requests it saw on the other
+direction, because a response to `HEAD` has no body even when it declares a
+`Content-Length`.
+
 ### Limits and eviction
 
 `TCPReassembler.Configuration.maximumStreams` (also the connection cap for
 `TCPConnectionAssembler`) and `IPDefragmenter.Configuration.maximumDatagrams`
 bound memory. At the cap the least recently active entry is evicted in
-constant time. `flush` visits only idle streams unless `force` is `true`, and
+constant time, and the HTTP, TLS, and SSH assemblers drop their state for it
+too. An evicted stream that carries on is picked up from its next segment, not
+joined to what came before. `flush` visits only idle streams unless `force` is `true`, and
 results that span several streams come out least recently active first.

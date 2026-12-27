@@ -2,6 +2,10 @@
 // SWIFTPACKET_RECORD_REASSEMBLY_GOLDEN through the actor API at commit 117038d
 // (before the synchronous engines, packet-time clock, LRU eviction and the
 // allocation work of Task 4), with an explicit `now:` on every call.
+// Re-recorded once since, for the scenarios changed by the stream lifecycle
+// fixes that followed 0.4.0 (ended streams are remembered, a reset ends both
+// directions, cap evictions reach the stream engines); every difference was
+// checked against the old transcripts.
 // Format per line: <scenario> <transcript line count> <FNV-1a 64 of the
 // transcript>. Regenerate only against pre-change code; recording also writes
 // the full transcripts to <path>.full for diffing.
@@ -15,23 +19,23 @@ conn/tcp/1 83 2fb9ab5d42302f24
 tcp/2 163 c2698d64be3f183e
 conn/tcp/2 163 f94d566961d90f3a
 tcp/3 229 18b8fd01f2d0fe48
-conn/tcp/3 229 e94a0cf546eaca29
+conn/tcp/3 229 f6e76c630231c377
 tcp/4 250 2cbb450e95d656dd
 conn/tcp/4 250 3e2bde3800f8b2e3
 tcp/5 136 bf9c3fefdd2f6c01
 conn/tcp/5 136 68111c1ae12c6619
 tcp/6 125 14894987b61e71ce
-conn/tcp/6 125 f2d695a636b9a070
+conn/tcp/6 125 5dca295c21e0f74b
 tcp/7 85 2a5982104402cb6b
 conn/tcp/7 85 0893a0fea01d22ee
 tcp/8 11 97eaf4883bb57a50
 conn/tcp/8 11 8e832dddbf305f0c
 tcp/9 200 0ad31daaf11587c2
-conn/tcp/9 200 89e633a126fc0409
+conn/tcp/9 200 a0745ecda31151c0
 tcp/10 186 94fcc7fa92ee5ada
 conn/tcp/10 186 c53ffcf0cc5ba9f4
 tcp/11 112 3ccc77b6172ec7da
-conn/tcp/11 112 2ddd136b1b9b4719
+conn/tcp/11 112 199d89f4de3d46da
 tcp/12 37 cbd8cdd70d3b08e7
 conn/tcp/12 37 4ca633defee040cd
 tcp/13 123 9ce33e76babef96a
@@ -41,7 +45,7 @@ conn/tcp/14 80 dbbcc5d8bdc36ea4
 tcp/15 98 b638391457b901b2
 conn/tcp/15 98 73beabbcc828f342
 tcp/16 150 964272b9faa93ce1
-conn/tcp/16 150 4ed0fd10c6755d86
+conn/tcp/16 150 e08fd3d828fe07fe
 tcp/17 90 e250de9ce082f9d8
 conn/tcp/17 90 779d4ee844689030
 tcp/18 70 0baae5aa3d3265bd
@@ -66,8 +70,8 @@ tcp/27 54 4fc4561b1aec9c5f
 conn/tcp/27 54 b7f7e44160109af7
 tcp/28 92 23be761f2cd51d96
 conn/tcp/28 92 c62a092a14fc833a
-tcp/29 190 ef1409afcdd416dc
-conn/tcp/29 190 c342c5911d659825
+tcp/29 189 211d933f99f0aea7
+conn/tcp/29 189 fe5bec6d7a44d5fe
 tcp/30 10 0d1df276ccf1cfc8
 conn/tcp/30 10 e374f70ebd1c56a8
 tcp/31 162 ba767f10706c1506
@@ -81,19 +85,19 @@ conn/tcp/34 155 ae72c2160d9d6114
 tcp/35 91 55997fccd1b2783a
 conn/tcp/35 91 977ec373cdf06e98
 tcp/36 65 f1952171460683fc
-conn/tcp/36 65 4c90160009b1cd6d
+conn/tcp/36 65 2ec11fc46d1aae74
 tcp/37 44 c29a8265f87e43fa
 conn/tcp/37 44 4c0d29dd7af3ef3c
 tcp/38 64 519f197327dab37b
 conn/tcp/38 64 47fd106e29f08bbf
 tcp/39 17 714d9f2cbdeacc1a
 conn/tcp/39 17 ff0f543d97a3f062
-tcp/40 204 e183f6b4ce8b6c6a
-conn/tcp/40 204 05af4200ffeb7823
+tcp/40 202 ab2afecd4d2ca9f4
+conn/tcp/40 202 2e30defad543daee
 tcp/41 100 d9b8479a96cf9231
 conn/tcp/41 100 2aaeada61c5d0f22
 tcp/42 234 2788591c883649c3
-conn/tcp/42 234 9974019be50fdf15
+conn/tcp/42 234 baa034c30ec13a87
 tcp/43 123 3d16394fb333e2d6
 conn/tcp/43 123 96b110df74593fc4
 tcp/44 32 6af46ef3f6084ac7
@@ -101,9 +105,9 @@ conn/tcp/44 32 92f1b7f7cab941ad
 tcp/45 31 e821b80154fa3c0d
 conn/tcp/45 31 04e82728df3d9031
 tcp/46 106 4db515ad15dd7778
-conn/tcp/46 106 b50904faeb724119
+conn/tcp/46 103 2593f154e14a9463
 tcp/47 38 c1f6c9b09ae5e854
-conn/tcp/47 38 9e4c8d3f684cf8c3
+conn/tcp/47 38 359cda43c6efe1bd
 http/0 67 4f3b5c833f0218de
 http/1 23 b068abfa80d36a7c
 http/2 45 4b759a1721ca5408
@@ -152,7 +156,7 @@ tls/4 53 0215caa892784d19
 tls/5 17 a752035f5ccbf59d
 tls/6 62 e7ccd910d028aade
 tls/7 49 9bd31d7259e9374b
-tls/8 39 3645f5ebee7d6eb1
+tls/8 39 e06c71b12dc4d833
 tls/9 19 b9666b2c977b83de
 tls/10 30 b20ebd858728d20f
 tls/11 30 e5cf7be530357ca1
