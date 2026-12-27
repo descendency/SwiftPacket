@@ -576,68 +576,93 @@ public struct DNSDecoder: LayerDecoder {
         maxJumps: Int = 64
     ) throws -> (name: String, next: Int) {
         let base = data.startIndex
-        var labels: [String] = []
-        var totalWireLength = 0
-        var offset = position
-        var continuation: Int?
-        var jumps = 0
-
-        while true {
-            guard offset >= base, offset < data.endIndex else {
-                throw DecodingError.malformed("DNS name ran past end of message")
-            }
-            let length = Int(data[offset])
-            let kind = length & 0xC0
-
-            if length == 0 {
-                offset += 1
-                if continuation == nil { continuation = offset }
-                break
-            } else if kind == 0xC0 {
-                guard offset + 1 < data.endIndex else {
-                    throw DecodingError.malformed("truncated DNS compression pointer")
-                }
-                let pointer = ((length & 0x3F) << 8) | Int(data[offset + 1])
-                if continuation == nil { continuation = offset + 2 }
-                jumps += 1
-                guard jumps <= maxJumps else {
-                    throw DecodingError.malformed("DNS name compression loop")
-                }
-                offset = base + pointer
-            } else if kind == 0 {
-                totalWireLength += 1 + length
-                guard totalWireLength <= 255 else {
-                    throw DecodingError.malformed("DNS name exceeds 255 octets")
-                }
-                let start = offset + 1
-                let labelEnd = start + length
-                guard labelEnd <= data.endIndex else {
-                    throw DecodingError.malformed("DNS label runs past end of message")
-                }
-                labels.append(String(decoding: data[start..<labelEnd], as: UTF8.self))
-                offset = labelEnd
-            } else {
-                throw DecodingError.malformed("unsupported DNS label type")
-            }
+        let (name, next) = try data.withUnsafeBytes {
+            try parseName($0, at: position - base, maxJumps: maxJumps)
         }
+        return (name, base + next)
+    }
 
-        return (labels.joined(separator: "."), continuation ?? offset)
+    /// The same on raw bytes, with offsets counted from the start of the message.
+    private static func parseName(
+        _ bytes: UnsafeRawBufferPointer, at position: Int, maxJumps: Int
+    ) throws -> (name: String, next: Int) {
+        // The labels' bytes joined by dots: shorter than the wire form.
+        try withUnsafeTemporaryAllocation(byteCount: 256, alignment: 1) { text in
+            var textLength = 0
+            var totalWireLength = 0
+            var offset = position
+            var continuation: Int?
+            var jumps = 0
+
+            while true {
+                guard offset >= 0, offset < bytes.count else {
+                    throw DecodingError.malformed("DNS name ran past end of message")
+                }
+                let length = Int(bytes[offset])
+                let kind = length & 0xC0
+
+                if length == 0 {
+                    offset += 1
+                    if continuation == nil { continuation = offset }
+                    break
+                } else if kind == 0xC0 {
+                    guard offset + 1 < bytes.count else {
+                        throw DecodingError.malformed("truncated DNS compression pointer")
+                    }
+                    let pointer = ((length & 0x3F) << 8) | Int(bytes[offset + 1])
+                    if continuation == nil { continuation = offset + 2 }
+                    jumps += 1
+                    guard jumps <= maxJumps else {
+                        throw DecodingError.malformed("DNS name compression loop")
+                    }
+                    offset = pointer
+                } else if kind == 0 {
+                    totalWireLength += 1 + length
+                    guard totalWireLength <= 255 else {
+                        throw DecodingError.malformed("DNS name exceeds 255 octets")
+                    }
+                    let start = offset + 1
+                    let labelEnd = start + length
+                    guard labelEnd <= bytes.count else {
+                        throw DecodingError.malformed("DNS label runs past end of message")
+                    }
+                    if textLength > 0 {
+                        text[textLength] = UInt8(ascii: ".")
+                        textLength += 1
+                    }
+                    for index in start..<labelEnd {
+                        text[textLength] = bytes[index]
+                        textLength += 1
+                    }
+                    offset = labelEnd
+                } else {
+                    throw DecodingError.malformed("unsupported DNS label type")
+                }
+            }
+
+            let name = String(decoding: UnsafeRawBufferPointer(text)[..<textLength], as: UTF8.self)
+            return (name, continuation ?? offset)
+        }
     }
 
     static func readUInt16(_ data: Data, _ offset: Int) throws -> UInt16 {
         guard offset >= data.startIndex, offset + 2 <= data.endIndex else {
             throw DecodingError.insufficientBytes(needed: 2, available: max(0, data.endIndex - offset))
         }
-        return UInt16(data[offset]) << 8 | UInt16(data[offset + 1])
+        let start = offset - data.startIndex
+        return data.withUnsafeBytes {
+            UInt16(bigEndian: $0.loadUnaligned(fromByteOffset: start, as: UInt16.self))
+        }
     }
 
     static func readUInt32(_ data: Data, _ offset: Int) throws -> UInt32 {
         guard offset >= data.startIndex, offset + 4 <= data.endIndex else {
             throw DecodingError.insufficientBytes(needed: 4, available: max(0, data.endIndex - offset))
         }
-        var value: UInt32 = 0
-        for index in 0..<4 { value = value << 8 | UInt32(data[offset + index]) }
-        return value
+        let start = offset - data.startIndex
+        return data.withUnsafeBytes {
+            UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: start, as: UInt32.self))
+        }
     }
 }
 

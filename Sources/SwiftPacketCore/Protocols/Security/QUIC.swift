@@ -210,6 +210,7 @@ public struct QUICDecoder: LayerDecoder {
                     let pnOffset = reader.bytesRead
                     let packetEnd = pnOffset + Int(min(payloadLen, UInt64(reader.remaining)))
                     if packetEnd <= data.count,
+                        Self.mayBeFromClient(dcid: dcid, token: token),
                         let decrypted = Self.decryptInitial(
                             packet: data[data.startIndex..<(data.startIndex + packetEnd)],
                             pnOffset: pnOffset,
@@ -236,6 +237,18 @@ public struct QUICDecoder: LayerDecoder {
         return DecodeResult(layer: layer, next: .done)
     }
 
+    /// Whether an Initial can have been sent by a client whose keys come from
+    /// the packet's own Destination Connection ID, which is all that can be
+    /// tried on one packet.
+    ///
+    /// Such a client chose the ID itself, at least 8 bytes long (RFC 9000
+    /// §7.2), or was given it in a Retry and then sends the Retry's token.
+    /// The replies of a server to a client with a short (often empty)
+    /// connection ID fail both, and there is no need to try decrypting them.
+    private static func mayBeFromClient(dcid: Data, token: Data) -> Bool {
+        dcid.count >= 8 || !token.isEmpty
+    }
+
     // MARK: - RFC 9000 §16 Variable-Length Integers
 
     static func readVarInt(_ reader: inout ByteReader) -> UInt64? {
@@ -252,19 +265,39 @@ public struct QUICDecoder: LayerDecoder {
 
     // MARK: - RFC 9001 / RFC 9369 Initial Decryption
 
-    private static func hkdfExpandLabel(
-        prk: HashedAuthenticationCode<SHA256>, label: String, length: Int
-    ) -> Data {
-        let fullLabel = Array(("tls13 " + label).utf8)
-        var info = Data()
-        info.append(UInt8((length >> 8) & 0xFF))
-        info.append(UInt8(length & 0xFF))
-        info.append(UInt8(fullLabel.count))
-        info.append(contentsOf: fullLabel)
-        info.append(0)  // empty context
-        let derived = HKDF<SHA256>.expand(
-            pseudoRandomKey: prk, info: info, outputByteCount: length)
-        return derived.withUnsafeBytes { Data($0) }
+    /// A pseudorandom key set up for HKDF-Expand (RFC 5869 §2.3). Setting up
+    /// the HMAC costs as much as using it once, so every label expanded from
+    /// one key starts from a copy of it.
+    private struct ExpandKey {
+        private let hmac: HMAC<SHA256>
+
+        init(_ key: SymmetricKey) { hmac = HMAC<SHA256>(key: key) }
+
+        /// TLS 1.3 HKDF-Expand-Label with an empty context, for at most one
+        /// hash's worth (32 bytes) of output.
+        func expand(_ label: StaticString, length: Int) -> [UInt8] {
+            // length(2), label length(1), "tls13 " + label, context length(1),
+            // and the T(1) block counter.
+            var info: [UInt8] = [0, UInt8(length), UInt8(6 + label.utf8CodeUnitCount)]
+            info.reserveCapacity(32)
+            info.append(contentsOf: "tls13 ".utf8)
+            info.append(contentsOf: UnsafeBufferPointer(start: label.utf8Start, count: label.utf8CodeUnitCount))
+            info.append(0)
+            info.append(1)
+            var hmac = self.hmac
+            hmac.update(data: info)
+            return Array(hmac.finalize().prefix(length))
+        }
+    }
+
+    /// The Initial secret of one direction, from which its keys are expanded.
+    private static func initialSecret(dcid: Data, version: UInt32, isClient: Bool) -> ExpandKey {
+        let salt = (version == version2) ? v2InitialSalt : v1InitialSalt
+        // HKDF-Extract (RFC 5869 §2.2) is an HMAC keyed with the salt.
+        let initial = HMAC<SHA256>.authenticationCode(for: dcid, using: SymmetricKey(data: salt))
+        let direction = ExpandKey(SymmetricKey(data: initial))
+            .expand(isClient ? "client in" : "server in", length: 32)
+        return ExpandKey(SymmetricKey(data: direction))
     }
 
     /// Derives RFC 9001 / RFC 9369 Initial packet keys (`key`, `iv`, `hp`) from
@@ -277,20 +310,13 @@ public struct QUICDecoder: LayerDecoder {
     public static func deriveInitialKeys(
         dcid: Data, version: UInt32, isClient: Bool = true
     ) -> (key: Data, iv: Data, hp: Data) {
-        let salt = (version == version2) ? v2InitialSalt : v1InitialSalt
-        let keyLabel = (version == version2) ? "quicv2 key" : "quic key"
-        let ivLabel = (version == version2) ? "quicv2 iv" : "quic iv"
-        let hpLabel = (version == version2) ? "quicv2 hp" : "quic hp"
-        let directionLabel = isClient ? "client in" : "server in"
-
-        let initialSecret = HKDF<SHA256>.extract(
-            inputKeyMaterial: SymmetricKey(data: dcid), salt: salt)
-        let directionSecret = hkdfExpandLabel(
-            prk: initialSecret, label: directionLabel, length: 32)
-        let key = hkdfExpandLabelRawPRK(prk: directionSecret, label: keyLabel, length: 16)
-        let iv = hkdfExpandLabelRawPRK(prk: directionSecret, label: ivLabel, length: 12)
-        let hp = hkdfExpandLabelRawPRK(prk: directionSecret, label: hpLabel, length: 16)
-        return (key, iv, hp)
+        let secret = initialSecret(dcid: dcid, version: version, isClient: isClient)
+        let isV2 = version == version2
+        return (
+            key: Data(secret.expand(isV2 ? "quicv2 key" : "quic key", length: 16)),
+            iv: Data(secret.expand(isV2 ? "quicv2 iv" : "quic iv", length: 12)),
+            hp: Data(secret.expand(isV2 ? "quicv2 hp" : "quic hp", length: 16))
+        )
     }
 
     /// Decrypts a QUIC v1/v2 Server Initial packet using the client's original
@@ -334,21 +360,6 @@ public struct QUICDecoder: LayerDecoder {
             dcid: clientDCID,
             version: version,
             isClient: false)
-    }
-
-    /// RFC 5869 §2.3 HKDF-Expand (single block, output <= 32 bytes) directly
-    /// from a raw 32-byte PRK, avoiding CryptoKit's opaque PRK constructor gap.
-    private static func hkdfExpandLabelRawPRK(prk: Data, label: String, length: Int) -> Data {
-        let fullLabel = Array(("tls13 " + label).utf8)
-        var info = Data()
-        info.append(UInt8((length >> 8) & 0xFF))
-        info.append(UInt8(length & 0xFF))
-        info.append(UInt8(fullLabel.count))
-        info.append(contentsOf: fullLabel)
-        info.append(0)
-        info.append(1)  // T(1) counter byte
-        let mac = HMAC<SHA256>.authenticationCode(for: info, using: SymmetricKey(data: prk))
-        return Data(mac.prefix(length))
     }
 
     private static func decryptInitial(

@@ -618,73 +618,45 @@ extension IPDefragmenter {
             return covered >= total
         }
 
-        /// Returns the fully reassembled payload if `pieces` cover `0..<total`
-        /// with no gaps, resolving overlaps according to
+        /// Returns the fully reassembled payload of `pieces`, which must cover
+        /// `0..<total` with no gaps, resolving overlaps according to
         /// ``Configuration/overlapPolicy``.
         private func reassemble(_ pieces: [Piece], total: Int) -> Data? {
             guard total >= 0, total <= min(configuration.maximumDatagramBytes, 65_535) else {
                 return nil
             }
-            var filled = [Bool](repeating: false, count: total)
-            var buffer = [UInt8](repeating: 0, count: total)
-
+            // Pieces are copied whole, so the one that should win an overlap
+            // has to be copied last.
+            let order: [Int]
             switch configuration.overlapPolicy {
             case .firstWins:
-                for piece in pieces {
-                    for (index, byte) in piece.data.enumerated() {
-                        let position = piece.offset + index
-                        guard position < total else { break }
-                        if !filled[position] {
-                            filled[position] = true
-                            buffer[position] = byte
-                        }
-                    }
-                }
+                order = pieces.indices.reversed()
             case .lastWins:
-                for piece in pieces {
-                    for (index, byte) in piece.data.enumerated() {
-                        let position = piece.offset + index
-                        guard position < total else { break }
-                        filled[position] = true
-                        buffer[position] = byte
-                    }
-                }
+                order = Array(pieces.indices)
             case .bsd:
-                let ordered = pieces.enumerated().sorted { lhs, rhs in
-                    if lhs.element.offset != rhs.element.offset {
-                        return lhs.element.offset < rhs.element.offset
-                    }
-                    return lhs.offset < rhs.offset
-                }
-                for (_, piece) in ordered {
-                    for (index, byte) in piece.data.enumerated() {
-                        let position = piece.offset + index
-                        guard position < total else { break }
-                        if !filled[position] {
-                            filled[position] = true
-                            buffer[position] = byte
-                        }
-                    }
+                // The lowest offset wins, then the earliest arrival.
+                order = pieces.indices.sorted {
+                    (pieces[$0].offset, $0) > (pieces[$1].offset, $1)
                 }
             case .linux:
-                let ordered = pieces.enumerated().sorted { lhs, rhs in
-                    if lhs.element.offset != rhs.element.offset {
-                        return lhs.element.offset < rhs.element.offset
-                    }
-                    return lhs.offset > rhs.offset
+                // The lowest offset wins, then the latest arrival.
+                order = pieces.indices.sorted {
+                    (pieces[$0].offset, -$0) > (pieces[$1].offset, -$1)
                 }
-                for (_, piece) in ordered {
-                    for (index, byte) in piece.data.enumerated() {
-                        let position = piece.offset + index
-                        guard position < total else { break }
-                        if !filled[position] {
-                            filled[position] = true
-                            buffer[position] = byte
-                        }
+            }
+            var buffer = Data(count: total)
+            buffer.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
+                for index in order {
+                    let piece = pieces[index]
+                    guard piece.offset < total else { continue }
+                    piece.data.withUnsafeBytes { bytes in
+                        let count = min(bytes.count, total - piece.offset)
+                        UnsafeMutableRawBufferPointer(rebasing: buffer[piece.offset...])
+                            .copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[..<count]))
                     }
                 }
             }
-            return filled.allSatisfy { $0 } ? Data(buffer) : nil
+            return buffer
         }
 
         // MARK: - Eviction

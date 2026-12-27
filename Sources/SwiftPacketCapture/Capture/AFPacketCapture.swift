@@ -164,19 +164,7 @@
         ) throws {
             try config.validate()
             try config.afPacket.validate()
-            var hardwareType: Int32 = -1
-            let fd = interface.withCString {
-                swiftpacket_afpacket_open($0, config.promiscuous ? 1 : 0, &hardwareType)
-            }
-            guard fd >= 0 else {
-                throw PcapError(
-                    kind: PcapError.Kind(errno: -fd),
-                    message:
-                        "AF_PACKET open on \(interface) failed: \(Self.errorText(-fd)) "
-                        + "(needs root or CAP_NET_RAW)",
-                    code: fd
-                )
-            }
+            var (fd, hardwareType) = try Self.openSocket(interface, promiscuous: config.promiscuous)
 
             // IMPORTANT: Set up TPACKET_V3 RX ring BEFORE joining PACKET_FANOUT.
             // Linux's `packet_set_ring()` returns -EBUSY if `po->fanout` is
@@ -190,6 +178,13 @@
                 frameSize,
                 config.timeoutMilliseconds,
                 &ringError)
+            if createdRing == nil {
+                // Ring setup may have failed halfway: once the kernel has the
+                // ring, it delivers packets only there, so the plain reads
+                // below would never see one. Start over with a clean socket.
+                swiftpacket_afpacket_close(fd)
+                (fd, hardwareType) = try Self.openSocket(interface, promiscuous: config.promiscuous)
+            }
 
             if let fanoutGroup {
                 let status = swiftpacket_afpacket_set_fanout(fd, fanoutGroup, fanoutMode.rawValue)
@@ -213,6 +208,26 @@
                 createdRing == nil
                 ? [UInt8](repeating: 0, count: Int(config.snapshotLength))
                 : []
+        }
+
+        /// Opens a socket bound to `interface`, and reads its hardware type.
+        private static func openSocket(
+            _ interface: String, promiscuous: Bool
+        ) throws -> (descriptor: Int32, hardwareType: Int32) {
+            var hardwareType: Int32 = -1
+            let fd = interface.withCString {
+                swiftpacket_afpacket_open($0, promiscuous ? 1 : 0, &hardwareType)
+            }
+            guard fd >= 0 else {
+                throw PcapError(
+                    kind: PcapError.Kind(errno: -fd),
+                    message:
+                        "AF_PACKET open on \(interface) failed: \(errorText(-fd)) "
+                        + "(needs root or CAP_NET_RAW)",
+                    code: fd
+                )
+            }
+            return (fd, hardwareType)
         }
 
         /// Maps Linux `ARPHRD_*` hardware types (`SIOCGIFHWADDR`) to ``LinkType``.
@@ -314,13 +329,14 @@
             }
         }
 
-        /// Compiles `expression` with libpcap (on a dead Ethernet handle, so
-        /// no capture privileges are needed for compilation) and attaches the
-        /// resulting classic-BPF program natively.
+        /// Compiles `expression` with libpcap (on a dead handle of this
+        /// interface's link type, so no capture privileges are needed for
+        /// compilation) and attaches the resulting classic-BPF program
+        /// natively.
         func setFilter(_ expression: String, optimize: Bool = true) throws {
             try queue.sync {
                 try ensureOpen()
-                guard let dead = pcap_open_dead(LinkType.ethernet.rawValue, snapshotLength)
+                guard let dead = pcap_open_dead(linkType.rawValue, snapshotLength)
                 else {
                     throw PcapError(kind: .other, message: "pcap_open_dead failed")
                 }

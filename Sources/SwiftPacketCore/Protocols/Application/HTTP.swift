@@ -153,174 +153,266 @@ public enum HTTPFramer {
 
     /// Frames the HTTP message head at the start of `data`.
     public static func parse(_ data: Data) -> HTTPParseResult {
+        var progress = HeadProgress()
+        return parse(data, resuming: &progress)
+    }
+
+    /// How far the search for the end of a head has got, so that a head which
+    /// arrives in many pieces is not searched from the start for each piece.
+    package struct HeadProgress: Sendable {
+        /// The offset of the start line's line feed, once it has been seen and
+        /// the start line accepted.
+        fileprivate var firstLineFeed: Int?
+        /// No line feed before this offset is the one being looked for.
+        fileprivate var searched = 0
+
+        package init() {}
+    }
+
+    /// Like ``parse(_:)``, continuing after an earlier `.incomplete` result for
+    /// a prefix of `data`. Start over with a new `progress` after any other
+    /// result.
+    package static func parse(_ data: Data, resuming progress: inout HeadProgress) -> HTTPParseResult {
         guard !data.isEmpty else { return .incomplete }
+        return data.withUnsafeBytes { parse($0, resuming: &progress) }
+    }
+
+    private static func parse(
+        _ bytes: UnsafeRawBufferPointer, resuming progress: inout HeadProgress
+    ) -> HTTPParseResult {
+        let scanLimit = min(bytes.count, maximumHeaderBytes)
+        let incomplete: HTTPParseResult = bytes.count >= maximumHeaderBytes ? .notHTTP : .incomplete
 
         // Reject binary protocols (TLS, SSH binary, etc.) eagerly rather than
         // returning `.incomplete` forever when a blank line never appears.
-        let scanLimit = min(data.count, maximumHeaderBytes)
-        let base = data.startIndex
-        if let firstLF = findLF(in: data, limit: scanLimit) {
-            let lineEnd = (firstLF > 0 && data[base + firstLF - 1] == 0x0D) ? (firstLF - 1) : firstLF
-            let firstLine = String(decoding: data[base..<(base + lineEnd)], as: UTF8.self)
-            guard parseStartLine(firstLine) != nil else { return .notHTTP }
-        } else {
-            // Check for obviously non-HTTP leading bytes (NUL or non-printable
-            // control chars other than CR/LF/HTAB) before the first LF.
-            let prefixEnd = base + min(scanLimit, 256)
-            for idx in base..<prefixEnd {
-                let byte = data[idx]
-                if byte == 0 || (byte < 0x20 && byte != 0x09 && byte != 0x0D && byte != 0x0A)
-                    || byte >= 0x7F
-                {
+        if progress.firstLineFeed == nil {
+            var offset = progress.searched
+            while offset < scanLimit, bytes[offset] != 0x0A { offset += 1 }
+            guard offset < scanLimit else {
+                // Check for obviously non-HTTP leading bytes (NUL or
+                // non-printable control chars other than CR/LF/HTAB) before
+                // the first LF.
+                for byte in bytes[0..<min(scanLimit, 256)]
+                where (byte < 0x20 && byte != 0x09 && byte != 0x0D) || byte >= 0x7F {
                     return .notHTTP
                 }
+                progress.searched = scanLimit
+                return incomplete
             }
-            return data.count >= maximumHeaderBytes ? .notHTTP : .incomplete
+            guard parseStartLine(bytes, 0..<trimmingCR(bytes, 0..<offset)) != nil else { return .notHTTP }
+            progress.firstLineFeed = offset
+            progress.searched = offset
         }
 
-        guard let headerBounds = endOfHeaders(data, limit: scanLimit) else {
-            return data.count >= maximumHeaderBytes ? .notHTTP : .incomplete
-        }
-        let headerEnd = headerBounds.contentEnd
-        let totalHeaderLength = headerBounds.totalLength
-        let headEnd = base + headerEnd
-
-        var anomalies: HTTPFramingAnomalies = []
-        // Scan the entire head (including terminator) for bare LF.
-        for offset in 0..<totalHeaderLength {
-            if data[base + offset] == 0x0A {
-                if offset == 0 || data[base + offset - 1] != 0x0D {
-                    anomalies.insert(.bareLineFeed)
+        // The blank line ending the head: `\r\n\r\n`, `\n\n`, `\r\n\n`, or `\n\r\n`.
+        var lineFeed = progress.searched
+        var headLength: Int?
+        while lineFeed < scanLimit {
+            if bytes[lineFeed] == 0x0A {
+                let next = lineFeed + 1
+                if next < scanLimit, bytes[next] == 0x0A {
+                    headLength = next + 1
+                    break
+                }
+                if next + 1 < scanLimit, bytes[next] == 0x0D, bytes[next + 1] == 0x0A {
+                    headLength = next + 2
                     break
                 }
             }
+            lineFeed += 1
         }
+        guard let headLength, let firstLineFeed = progress.firstLineFeed else {
+            // A line feed among the last two bytes may still turn out to be it.
+            progress.searched = max(progress.searched, scanLimit - 2)
+            return incomplete
+        }
+        // Without the last line's own line ending.
+        let headerEnd = trimmingCR(bytes, 0..<lineFeed)
 
-        // Split lines on LF, trimming a single trailing CR per line.
-        var rawLines: [String] = []
-        var lineStart = 0
-        var idx = 0
-        while idx < headerEnd {
-            if data[base + idx] == 0x0A {
-                let end = (idx > lineStart && data[base + idx - 1] == 0x0D) ? (idx - 1) : idx
-                rawLines.append(String(decoding: data[(base + lineStart)..<(base + end)], as: UTF8.self))
-                lineStart = idx + 1
+        var anomalies: HTTPFramingAnomalies = []
+        for offset in 0..<headLength where bytes[offset] == 0x0A {
+            if offset == 0 || bytes[offset - 1] != 0x0D {
+                anomalies.insert(.bareLineFeed)
+                break
             }
-            idx += 1
-        }
-        if lineStart < headerEnd {
-            let end = (headerEnd > lineStart && data[base + headerEnd - 1] == 0x0D)
-                ? (headerEnd - 1) : headerEnd
-            rawLines.append(String(decoding: data[(base + lineStart)..<(base + end)], as: UTF8.self))
         }
 
-        guard let startLine = rawLines.first else { return .notHTTP }
-        guard let kind = parseStartLine(startLine) else { return .notHTTP }
+        guard let kind = parseStartLine(bytes, 0..<trimmingCR(bytes, 0..<min(firstLineFeed, headerEnd)))
+        else { return .notHTTP }
 
+        // Split the rest on LF, trimming a single trailing CR per line.
+        var fields = FieldList()
+        var lineStart = firstLineFeed + 1
+        while lineStart < headerEnd {
+            var end = lineStart
+            var allBits: UInt8 = 0
+            while end < headerEnd, bytes[end] != 0x0A {
+                allBits |= bytes[end]
+                end += 1
+            }
+            let line = lineStart..<trimmingCR(bytes, lineStart..<end)
+            if allBits < 0x80 {
+                fields.append(bytes, asciiLine: line, anomalies: &anomalies)
+            } else {
+                fields.append(
+                    line: String(decoding: bytes[line], as: UTF8.self), anomalies: &anomalies)
+            }
+            lineStart = end + 1
+        }
+
+        let bodyFraming = fields.bodyFraming(kind: kind, anomalies: &anomalies)
+        let blockStart = firstLineFeed + 1
+        return .message(
+            HTTPMessage(
+                kind: kind, headers: fields.headers, headerLength: headLength,
+                bodyFraming: bodyFraming,
+                rawHeaderBlock: blockStart < headerEnd ? Data(bytes[blockStart..<headerEnd]) : Data(),
+                anomalies: anomalies))
+    }
+
+    /// The end of `line` without its last byte if that is a CR.
+    private static func trimmingCR(_ bytes: UnsafeRawBufferPointer, _ line: Range<Int>) -> Int {
+        !line.isEmpty && bytes[line.upperBound - 1] == 0x0D ? line.upperBound - 1 : line.upperBound
+    }
+
+    /// The header fields of one head, as they are read.
+    ///
+    /// Lines of ASCII, which is nearly all of them, are handled as bytes. Any
+    /// other line goes through `String`, whose Unicode rules then decide what
+    /// is a separator and which names are equal.
+    private struct FieldList {
         var headers: [HTTPHeader] = []
-        for line in rawLines.dropFirst() {
-            if line.isEmpty { continue }
-            if let first = line.first, first == " " || first == "\t" {
-                anomalies.insert(.obsoleteLineFolding)
-                if let last = headers.popLast() {
-                    let folded = last.value + " " + line.trimmingCharacters(in: .whitespaces)
-                    headers.append(HTTPHeader(name: last.name, value: folded))
-                }
-                continue
+        private var hasNonASCIINames = false
+
+        init() { headers.reserveCapacity(16) }
+
+        mutating func append(
+            _ bytes: UnsafeRawBufferPointer, asciiLine line: Range<Int>,
+            anomalies: inout HTTPFramingAnomalies
+        ) {
+            guard let first = line.first else { return }
+            if Self.isBlank(bytes[first]) {
+                fold(Self.text(bytes, line), anomalies: &anomalies)
+                return
             }
-            guard let colon = line.firstIndex(of: ":") else { continue }
+            guard let colon = line.first(where: { bytes[$0] == 0x3A }) else { return }
+            let name = Self.text(bytes, line.lowerBound..<colon)
+            guard !name.isEmpty else { return }
+            headers.append(HTTPHeader(name: name, value: Self.text(bytes, (colon + 1)..<line.upperBound)))
+        }
+
+        mutating func append(line: String, anomalies: inout HTTPFramingAnomalies) {
+            guard let first = line.first else { return }
+            if first == " " || first == "\t" {
+                fold(line.trimmingCharacters(in: .whitespaces), anomalies: &anomalies)
+                return
+            }
+            guard let colon = line.firstIndex(of: ":") else { return }
             let name = String(line[line.startIndex..<colon]).trimmingCharacters(in: .whitespaces)
             let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            if !name.isEmpty { headers.append(HTTPHeader(name: name, value: value)) }
+            guard !name.isEmpty else { return }
+            hasNonASCIINames = hasNonASCIINames || !name.utf8.allSatisfy { $0 < 0x80 }
+            headers.append(HTTPHeader(name: name, value: value))
         }
 
-        // Inspect Content-Length and Transfer-Encoding for RFC 7230 framing anomalies.
-        var hasTransferEncoding = false
-        var contentLengthValues: [Int] = []
-        var contentLengthTokenCount = 0
-        for h in headers {
-            if h.name.caseInsensitiveCompare("Transfer-Encoding") == .orderedSame {
-                hasTransferEncoding = true
-            } else if h.name.caseInsensitiveCompare("Content-Length") == .orderedSame {
-                let parts = h.value.split(separator: ",", omittingEmptySubsequences: false)
-                for part in parts {
-                    contentLengthTokenCount += 1
-                    let trimmed = part.trimmingCharacters(in: .whitespaces)
-                    if !trimmed.isEmpty,
-                        trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
-                        let parsed = Int(trimmed), parsed >= 0
-                    {
-                        contentLengthValues.append(parsed)
-                    } else {
-                        anomalies.insert(.invalidContentLength)
+        /// Adds a continuation line to the header before it.
+        private mutating func fold(_ text: String, anomalies: inout HTTPFramingAnomalies) {
+            anomalies.insert(.obsoleteLineFolding)
+            if let last = headers.popLast() {
+                headers.append(HTTPHeader(name: last.name, value: last.value + " " + text))
+            }
+        }
+
+        private static func isBlank(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x09 }
+
+        /// The ASCII text in `range`, without blanks around it.
+        private static func text(_ bytes: UnsafeRawBufferPointer, _ range: Range<Int>) -> String {
+            var (start, end) = (range.lowerBound, range.upperBound)
+            while start < end, isBlank(bytes[start]) { start += 1 }
+            while end > start, isBlank(bytes[end - 1]) { end -= 1 }
+            return String(decoding: bytes[start..<end], as: UTF8.self)
+        }
+
+        /// Whether `header` is called `name` (which is lowercase ASCII).
+        private func isNamed(_ name: StaticString, _ header: HTTPHeader) -> Bool {
+            if hasNonASCIINames {
+                return header.name.caseInsensitiveCompare("\(name)") == .orderedSame
+            }
+            guard header.name.utf8.count == name.utf8CodeUnitCount else { return false }
+            var expected = name.utf8Start
+            for byte in header.name.utf8 {
+                let lowercase = (0x41...0x5A).contains(byte) ? byte | 0x20 : byte
+                guard lowercase == expected.pointee else { return false }
+                expected += 1
+            }
+            return true
+        }
+
+        /// Works out how the body is delimited, noting anomalies in
+        /// Content-Length and Transfer-Encoding (RFC 7230).
+        func bodyFraming(
+            kind: HTTPMessage.Kind, anomalies: inout HTTPFramingAnomalies
+        ) -> HTTPBodyFraming {
+            var transferEncoding: String?
+            var contentLength: String?
+            var contentLengthValues: [Int] = []
+            var contentLengthTokenCount = 0
+            for header in headers {
+                if isNamed("transfer-encoding", header) {
+                    transferEncoding = transferEncoding ?? header.value
+                } else if isNamed("content-length", header) {
+                    contentLength = contentLength ?? header.value
+                    let parts = header.value.split(separator: ",", omittingEmptySubsequences: false)
+                    for part in parts {
+                        contentLengthTokenCount += 1
+                        if let parsed = decimal(part.trimmingCharacters(in: .whitespaces)) {
+                            contentLengthValues.append(parsed)
+                        } else {
+                            anomalies.insert(.invalidContentLength)
+                        }
                     }
                 }
             }
-        }
-        if hasTransferEncoding && contentLengthTokenCount > 0 {
-            anomalies.insert(.conflictingContentLengthAndTransferEncoding)
-        }
-        if contentLengthTokenCount > 1 {
-            anomalies.insert(.duplicateContentLength)
-            if Set(contentLengthValues).count > 1 {
-                anomalies.insert(.multipleDifferentContentLengths)
+            if transferEncoding != nil && contentLengthTokenCount > 0 {
+                anomalies.insert(.conflictingContentLengthAndTransferEncoding)
             }
-        }
-
-        let rawHeaderBlock: Data
-        if let firstLF = findLF(in: data, limit: headerEnd) {
-            let blockStart = base + firstLF + 1
-            rawHeaderBlock = blockStart < headEnd ? Data(data[blockStart..<headEnd]) : Data()
-        } else {
-            rawHeaderBlock = Data()
-        }
-
-        let framing = bodyFraming(kind: kind, headers: headers)
-        let message = HTTPMessage(
-            kind: kind, headers: headers, headerLength: totalHeaderLength,
-            bodyFraming: framing, rawHeaderBlock: rawHeaderBlock,
-            anomalies: anomalies)
-        return .message(message)
-    }
-
-    private static func findLF(in data: Data, limit: Int) -> Int? {
-        let base = data.startIndex
-        var offset = 0
-        while offset < limit {
-            if data[base + offset] == 0x0A {
-                return offset
-            }
-            offset += 1
-        }
-        return nil
-    }
-
-    /// Finds the blank line ending the header block (`\r\n\r\n`, `\n\n`, `\r\n\n`, or `\n\r\n`).
-    /// Returns `(contentEnd, totalLength)` relative to `data.startIndex`.
-    private static func endOfHeaders(_ data: Data, limit: Int) -> (contentEnd: Int, totalLength: Int)? {
-        guard limit >= 2 else { return nil }
-        let base = data.startIndex
-        var offset = 0
-        while offset < limit {
-            if data[base + offset] == 0x0A {
-                let lineEnd = (offset > 0 && data[base + offset - 1] == 0x0D) ? (offset - 1) : offset
-                let next = offset + 1
-                if next < limit && data[base + next] == 0x0A {
-                    // `...\n\n` or `...\r\n\n`
-                    return (lineEnd, next + 1)
-                }
-                if next + 1 < limit && data[base + next] == 0x0D && data[base + next + 1] == 0x0A {
-                    // `...\r\n\r\n` or `...\n\r\n`
-                    return (lineEnd, next + 2)
+            if contentLengthTokenCount > 1 {
+                anomalies.insert(.duplicateContentLength)
+                if Set(contentLengthValues).count > 1 {
+                    anomalies.insert(.multipleDifferentContentLengths)
                 }
             }
-            offset += 1
+
+            if let transferEncoding, transferEncoding.lowercased().contains("chunked") {
+                return .chunked
+            }
+            if let length = contentLength.flatMap(decimal) { return .length(length) }
+            switch kind {
+            case .request:
+                // A request with neither header has no body.
+                return .none
+            case .response(_, let status, _):
+                // 1xx, 204, and 304 responses carry no body.
+                if (100..<200).contains(status) || status == 204 || status == 304 {
+                    return .none
+                }
+                return .untilClose
+            }
         }
-        return nil
+
+        /// The value of a string of nothing but ASCII digits.
+        private func decimal(_ text: String) -> Int? {
+            guard !text.isEmpty, text.utf8.allSatisfy({ (0x30...0x39).contains($0) }) else { return nil }
+            return Int(text)
+        }
     }
 
     private static func isTokenChar(_ ch: Character) -> Bool {
         guard let ascii = ch.asciiValue else { return false }
+        return isTokenByte(ascii)
+    }
+
+    private static func isTokenByte(_ ascii: UInt8) -> Bool {
         switch ascii {
         case 0x30...0x39, 0x41...0x5A, 0x61...0x7A: return true  // 0-9, A-Z, a-z
         case 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B, 0x2D, 0x2E, 0x5E, 0x5F, 0x60, 0x7C,
@@ -331,6 +423,37 @@ public enum HTTPFramer {
         }
     }
 
+    private static func parseStartLine(
+        _ bytes: UnsafeRawBufferPointer, _ line: Range<Int>
+    ) -> HTTPMessage.Kind? {
+        guard bytes[line].allSatisfy({ $0 < 0x80 }) else {
+            return parseStartLine(String(decoding: bytes[line], as: UTF8.self))
+        }
+        guard let space1 = line.first(where: { bytes[$0] == 0x20 }),
+            let space2 = ((space1 + 1)..<line.upperBound).first(where: { bytes[$0] == 0x20 })
+        else { return nil }
+        let first = line.lowerBound..<space1
+        let second = (space1 + 1)..<space2
+        let third = (space2 + 1)..<line.upperBound
+        func text(_ range: Range<Int>) -> String { String(decoding: bytes[range], as: UTF8.self) }
+
+        if bytes[first].starts(with: "HTTP/".utf8) {
+            // Response: VERSION STATUS REASON
+            guard second.count == 3, bytes[second].allSatisfy({ (0x30...0x39).contains($0) }) else {
+                return nil
+            }
+            let status = bytes[second].reduce(0) { $0 * 10 + Int($1 - 0x30) }
+            guard status >= 100 else { return nil }
+            return .response(version: text(first), statusCode: status, reason: text(third))
+        }
+        // Request: METHOD TARGET VERSION
+        guard bytes[third].starts(with: "HTTP/".utf8), !first.isEmpty, !second.isEmpty,
+            bytes[first].allSatisfy(isTokenByte)
+        else { return nil }
+        return .request(method: text(first), target: text(second), version: text(third))
+    }
+
+    /// The same for a line that is not all ASCII.
     private static func parseStartLine(_ line: String) -> HTTPMessage.Kind? {
         let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
         guard parts.count == 3 else { return nil }
@@ -352,32 +475,6 @@ public enum HTTPFramer {
             return .request(method: method, target: String(parts[1]), version: String(parts[2]))
         }
         return nil
-    }
-
-    private static func bodyFraming(kind: HTTPMessage.Kind, headers: [HTTPHeader]) -> HTTPBodyFraming {
-        func value(_ name: String) -> String? {
-            headers.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.value
-        }
-        if let te = value("Transfer-Encoding"), te.lowercased().contains("chunked") {
-            return .chunked
-        }
-        if let cl = value("Content-Length"),
-            cl.allSatisfy({ $0.isASCII && $0.isNumber }),
-            let length = Int(cl), length >= 0
-        {
-            return .length(length)
-        }
-        switch kind {
-        case .request:
-            // A request with neither header has no body.
-            return .none
-        case .response(_, let status, _):
-            // 1xx, 204, and 304 responses carry no body.
-            if (100..<200).contains(status) || status == 204 || status == 304 {
-                return .none
-            }
-            return .untilClose
-        }
     }
 }
 

@@ -83,7 +83,9 @@ this original design:
 - Cancellation is a stop flag checked between poll timeouts, not
   `shutdown(2)` — AF_PACKET sockets don't support `shutdown`, so the poll
   interval (`CaptureConfig.timeoutMilliseconds`) bounds cancellation latency.
-- The ring is the **default**; the plain socket is the fallback.
+- The ring is the **default**; the plain socket is the fallback. It is a fresh
+  socket: one whose ring setup failed halfway delivers nothing to `recvmsg`.
+- `AFPacketLoopbackTests` runs both paths, and a filter, on `lo` in CI.
 
 ### 3. `AFPacketCapture: PacketSource` — two phases
 

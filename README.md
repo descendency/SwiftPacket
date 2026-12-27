@@ -4,7 +4,7 @@ A packet capture, decoding, and serialization library for macOS and Linux,
 written in idiomatic Swift 6. Spiritually a Swift analogue of Google's
 [GoPacket](https://github.com/google/gopacket).
 
-> **Version 0.4.1** — a complete, tested capture → decode → serialize → filter
+> **Version 0.4.2** — a complete, tested capture → decode → serialize → filter
 > pipeline with GoPacket-class protocol breadth, QUIC/DTLS/HTTP2/TLS decryption,
 > JA4-family fingerprints, zero-copy capture & fast-path decoding, on macOS 13+
 > and Linux (Swift 6 toolchain + libpcap).
@@ -15,7 +15,7 @@ Add SwiftPacket to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/yourname/SwiftPacket.git", from: "0.4.1")
+    .package(url: "https://github.com/yourname/SwiftPacket.git", from: "0.4.2")
 ]
 ```
 
@@ -468,8 +468,12 @@ for try await captured in reader.packets() {
 let writer = try CaptureFileWriter(
     url: out, linkType: .ethernet, format: .pcapng, timestampPrecision: .nanosecond)
 for packet in packets { try writer.write(packet) }
+try writer.flush()  // optional: reports I/O errors, which close() does not
 writer.close()
 ```
+
+The writer keeps up to 64 KiB of recent packets in memory. Call `flush()` when
+another process should see them, or before the process may be killed.
 
 The libpcap-backed `PcapFileReader`/`PcapFileWriter` remain available in
 `SwiftPacketCapture`.

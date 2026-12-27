@@ -207,6 +207,42 @@ struct RawByteReader {
         return UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: cursor, as: UInt32.self))
     }
 
+    // MARK: Without errors
+    //
+    // For parsers that treat running out of bytes as the end of a list. Making
+    // and discarding a thrown error costs more than the read itself.
+
+    /// The next byte, or `nil` at the end.
+    @inline(__always)
+    mutating func nextUInt8() -> UInt8? {
+        guard remaining >= 1 else { return nil }
+        defer { cursor += 1 }
+        return byte(0)
+    }
+
+    /// The next big-endian integer, or `nil` (consuming nothing) if it is cut off.
+    @inline(__always)
+    mutating func nextUInt16() -> UInt16? {
+        guard remaining >= 2 else { return nil }
+        defer { cursor += 2 }
+        return UInt16(byte(0)) << 8 | UInt16(byte(1))
+    }
+
+    /// A reader over the next `n` bytes, or `nil` (consuming nothing) if there
+    /// are fewer.
+    @inline(__always)
+    mutating func nextReader(_ n: Int) -> RawByteReader? {
+        guard n >= 0, remaining >= n else { return nil }
+        defer { cursor += n }
+        return RawByteReader(bytes: UnsafeRawBufferPointer(rebasing: bytes[cursor..<(cursor + n)]))
+    }
+
+    /// The bytes not yet consumed. Valid only as long as the reader is.
+    @inline(__always)
+    var rest: UnsafeRawBufferPointer { UnsafeRawBufferPointer(rebasing: bytes[cursor...]) }
+
+    // MARK: Throwing
+
     @inline(__always)
     mutating func readUInt64() throws -> UInt64 {
         try require(8)

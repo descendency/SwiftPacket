@@ -4,6 +4,32 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.2] — 2026-12-27
+
+Fixes a crash in 0.4.1 when a read is cancelled while a live capture closes, fixes two `AF_PACKET` bugs, and speeds up file writing, reassembly and several parsers. The two notes under *Changed* describe behaviour changes; the first affects anyone who reads a capture file while it is being written.
+
+### Fixed
+
+- `LiveCapture`: cancelling a read at the moment the capture was being closed could end the process with `SIGPIPE`, or write one stray byte into an unrelated file or socket that had just been given the same descriptor.
+- `AFPacketCapture`: when the memory-mapped ring could be created but not mapped, the plain-socket fallback received no packets. It now starts over with a clean socket.
+- `AFPacketCapture`: filters are compiled for the interface's own link type. On interfaces without Ethernet framing (TUN, 802.11 monitor mode) they looked at the wrong offsets, so they matched the wrong packets.
+
+### Changed
+
+- **`CaptureFileWriter` buffers.** Up to 64 KiB of recent packets wait in memory instead of each being written at once. They reach the file on `flush()`, `close()`, or when the writer is released, so call `flush()` if another process follows the file or yours may be killed. An I/O error can be reported by a later `write` than the one whose packet it affects; `flush()` reports it and `close()` does not. After an error, writing can be retried without damaging the file.
+- `QUICDecoder` no longer tries to decrypt an Initial packet that cannot carry a client's own keys: one with a destination connection ID shorter than 8 bytes (RFC 9000 §7.2) and no token. These are normally a server's replies, and never decrypted. `decryptServerInitial` is unaffected.
+
+### Performance
+
+Measured on one Mac, release build, before → after:
+
+- `CaptureFileWriter.write`, 200-byte packet: 1.8 → 0.07 µs (pcap), 2.0 → 0.09 µs (pcapng); `encode` is 8–9 times faster.
+- `HTTPFramer.parse`, 13 headers: 12.3 → 0.9 µs. A head arriving in many small segments is no longer searched from its start each time (6.7 KB one byte at a time: 75 → 4 ms).
+- `TCPReassembler` with `.lastWins`, 20,000 segments out of order: 1,114 → 54 ms, the same as `.firstWins`.
+- `IPDefragmenter`, 64 KB datagram: 242 → 21 µs.
+- DNS response with 4 records: 1.7 → 0.8 µs. TLS ClientHello: 1.4 → 1.0 µs.
+- QUIC Initial that does not decrypt: 10.6 → 8.6 µs, or 0.1 µs when it is skipped as above.
+
 ## [0.4.1] — 2026-12-27
 
 A bug-fix release. It restores packets that 0.4.0 could lose, and fixes capture-file fields and TCP stream lifecycle handling. The two notes under *Changed* describe small behaviour changes.

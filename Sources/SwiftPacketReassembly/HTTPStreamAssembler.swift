@@ -128,11 +128,21 @@ extension HTTPStreamAssembler {
             case ignored
         }
 
+        /// How far into the unconsumed bytes the searches below have looked,
+        /// so that bytes arriving in small pieces are not searched again for
+        /// each piece. Reset whenever the searched bytes are consumed.
+        fileprivate struct SearchProgress: Sendable {
+            var head = HTTPFramer.HeadProgress()
+            /// No trailer section ends before this offset.
+            var trailers = 0
+        }
+
         fileprivate struct StreamState: Sendable {
             /// Unconsumed bytes, always engine-owned storage (possibly a slice
             /// of it, with the consumed prefix not yet compacted away).
             var buffer = Data()
             var phase: Phase = .header
+            var progress = SearchProgress()
             var lastActivity: Int64
         }
 
@@ -418,7 +428,7 @@ extension HTTPStreamAssembler {
             }
 
             advance(
-                &state.phase, window: &window, owned: &owned, stream: delivery.stream,
+                &state.phase, progress: &state.progress, window: &window, owned: &owned, stream: delivery.stream,
                 isEnd: delivery.isEnd, now: now, events: &events)
 
             // Keep only what is left: copy it when it is still the delivery's
@@ -454,8 +464,8 @@ extension HTTPStreamAssembler {
         /// parsing always runs on owned bytes, because the parsed message keeps
         /// slices of its input.
         private mutating func advance(
-            _ phase: inout Phase, window: inout Data, owned: inout Bool, stream: TCPStreamKey, isEnd: Bool,
-            now: Int64, events: inout [HTTPStreamEvent]
+            _ phase: inout Phase, progress: inout SearchProgress, window: inout Data, owned: inout Bool,
+            stream: TCPStreamKey, isEnd: Bool, now: Int64, events: inout [HTTPStreamEvent]
         ) {
             while true {
                 switch phase {
@@ -468,7 +478,7 @@ extension HTTPStreamAssembler {
                         window = Data(window)
                         owned = true
                     }
-                    switch HTTPFramer.parse(window) {
+                    switch HTTPFramer.parse(window, resuming: &progress.head) {
                     case .incomplete:
                         return
                     case .notHTTP:
@@ -476,6 +486,7 @@ extension HTTPStreamAssembler {
                         window = Data()
                         return
                     case let .message(message):
+                        progress.head = .init()
                         window.removeFirst(message.headerLength)
                         switch framing(of: message, on: stream, now: now) {
                         case .none, .length(0):
@@ -604,7 +615,8 @@ extension HTTPStreamAssembler {
                             continue
                         }
                     }
-                    if let end = Self.findDoubleCRLF(in: window) {
+                    if let end = Self.findDoubleCRLF(in: window, from: progress.trailers) {
+                        progress.trailers = 0
                         window.removeFirst(end + 4)
                         events.append(
                             HTTPStreamEvent(
@@ -612,6 +624,7 @@ extension HTTPStreamAssembler {
                                 bodyBytesObserved: observed, bodyTruncated: truncated))
                         phase = .header
                     } else {
+                        progress.trailers = max(0, window.count - 3)
                         if window.count > HTTPFramer.maximumHeaderBytes {
                             phase = .ignored
                             window = Data()
@@ -650,17 +663,19 @@ extension HTTPStreamAssembler {
             return nil
         }
 
-        private static func findDoubleCRLF(in data: Data) -> Int? {
-            guard data.count >= 4 else { return nil }
-            let base = data.startIndex
-            for offset in 0...(data.count - 4) {
-                if data[base + offset] == 0x0D && data[base + offset + 1] == 0x0A
-                    && data[base + offset + 2] == 0x0D && data[base + offset + 3] == 0x0A
-                {
-                    return offset
+        private static func findDoubleCRLF(in data: Data, from start: Int) -> Int? {
+            data.withUnsafeBytes { bytes in
+                var offset = start
+                while offset + 4 <= bytes.count {
+                    if bytes[offset] == 0x0D && bytes[offset + 1] == 0x0A
+                        && bytes[offset + 2] == 0x0D && bytes[offset + 3] == 0x0A
+                    {
+                        return offset
+                    }
+                    offset += 1
                 }
+                return nil
             }
-            return nil
         }
     }
 }
