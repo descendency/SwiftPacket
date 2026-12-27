@@ -557,40 +557,41 @@ public struct TLSDecoder: LayerDecoder {
     /// Both hello messages share a prefix: version(2) random(32)
     /// session_id<0..32>. Returns nil on underflow (tolerated, not fatal).
     private static func parseHelloPrefix(
-        _ reader: inout ByteReader
+        _ reader: inout RawByteReader, of body: Data
     ) -> (version: UInt16, random: Data, sessionID: Data)? {
         guard
-            let version = try? reader.readUInt16(),
-            let random = try? reader.readBytes(32),
-            let sessionIDLength = try? reader.readUInt8(),
+            let version = reader.nextUInt16(),
+            let random = try? reader.readBytes(of: body, 32),
+            let sessionIDLength = reader.nextUInt8(),
             sessionIDLength <= 32,
-            let sessionID = try? reader.readBytes(Int(sessionIDLength))
+            let sessionID = try? reader.readBytes(of: body, Int(sessionIDLength))
         else { return nil }
         return (version, random, sessionID)
     }
 
     static func parseClientHello(_ body: Data, isDTLS: Bool = false) -> TLSClientHello? {
-        var reader = ByteReader(body)
-        guard let prefix = parseHelloPrefix(&reader) else { return nil }
+        body.withByteReader { parseClientHello(&$0, of: body, isDTLS: isDTLS) }
+    }
+
+    private static func parseClientHello(
+        _ reader: inout RawByteReader, of body: Data, isDTLS: Bool
+    ) -> TLSClientHello? {
+        guard let prefix = parseHelloPrefix(&reader, of: body) else { return nil }
 
         // DTLS ClientHello inserts `opaque cookie<0..2^8-1>` after session_id.
         if isDTLS {
-            guard let cookieLen = try? reader.readUInt8(),
-                (try? reader.skip(Int(cookieLen))) != nil
+            guard let cookieLen = reader.nextUInt8(), reader.nextReader(Int(cookieLen)) != nil
             else { return nil }
         }
 
         guard
-            let cipherSuitesLength = try? reader.readUInt16(),
+            let cipherSuitesLength = reader.nextUInt16(),
             cipherSuitesLength % 2 == 0,
-            let cipherSuiteBytes = try? reader.readBytes(Int(cipherSuitesLength)),
-            let compressionCount = try? reader.readUInt8(),
-            let compressionMethods = try? reader.readBytes(Int(compressionCount))
+            var suites = reader.nextReader(Int(cipherSuitesLength)),
+            let compressionCount = reader.nextUInt8(),
+            let compressionMethods = reader.nextReader(Int(compressionCount))
         else { return nil }
-
-        var cipherSuites: [UInt16] = []
-        var suites = ByteReader(cipherSuiteBytes)
-        while let suite = try? suites.readUInt16() { cipherSuites.append(suite) }
+        let cipherSuites = readUInt16s(&suites)
 
         // Extensions are optional in ancient hellos.
         var extensionTypes: [UInt16] = []
@@ -603,68 +604,52 @@ public struct TLSDecoder: LayerDecoder {
         var keyShareGroups: [UInt16] = []
         var quicTransportParams: QUICTransportParameters?
 
-        for (type, content) in parseExtensions(&reader) {
+        extensionTypes.reserveCapacity(20)
+        var extensions = extensionsReader(&reader)
+        while let (type, content) = nextExtension(&extensions) {
             extensionTypes.append(type)
-            var ext = ByteReader(content)
+            var ext = content
             switch type {
             case 0:  // server_name: list length, then entries (type(1), length(2), name)
-                if let listLen = try? ext.readUInt16(),
-                    let listData = try? ext.readBytes(Int(listLen))
-                {
-                    var names = ByteReader(listData)
-                    while let nameType = try? names.readUInt8(),
-                        let nameLength = try? names.readUInt16(),
-                        let name = try? names.readBytes(Int(nameLength))
+                if let listLen = ext.nextUInt16(), var names = ext.nextReader(Int(listLen)) {
+                    while let nameType = names.nextUInt8(),
+                        let nameLength = names.nextUInt16(),
+                        let name = names.nextReader(Int(nameLength))
                     {
                         if nameType == 0 && serverName == nil {
-                            serverName = String(decoding: name, as: UTF8.self)
+                            serverName = String(decoding: name.rest, as: UTF8.self)
                         }
                     }
                 }
             case 10:  // supported_groups
                 supportedGroups = readUInt16List(&ext)
             case 11:  // ec_point_formats: length(1), bytes
-                if let count = try? ext.readUInt8(),
-                    let bytes = try? ext.readBytes(Int(count))
-                {
-                    ecPointFormats = Array(bytes)
+                if let count = ext.nextUInt8(), let formats = ext.nextReader(Int(count)) {
+                    ecPointFormats = Array(formats.rest)
                 }
             case 13:  // signature_algorithms
                 signatureAlgorithms = readUInt16List(&ext)
             case 16:  // ALPN: list length(2), then length(1)-prefixed names
-                if let listLen = try? ext.readUInt16(),
-                    let listData = try? ext.readBytes(Int(listLen))
-                {
-                    var list = ByteReader(listData)
-                    while let length = try? list.readUInt8(),
-                        let name = try? list.readBytes(Int(length))
-                    {
-                        alpnProtocols.append(String(decoding: name, as: UTF8.self))
+                if let listLen = ext.nextUInt16(), var list = ext.nextReader(Int(listLen)) {
+                    while let length = list.nextUInt8(), let name = list.nextReader(Int(length)) {
+                        alpnProtocols.append(String(decoding: name.rest, as: UTF8.self))
                     }
                 }
             case 43:  // supported_versions (client form): length(1), UInt16s
-                if let listLen = try? ext.readUInt8(),
-                    let listData = try? ext.readBytes(Int(listLen))
-                {
-                    var list = ByteReader(listData)
-                    while let version = try? list.readUInt16() {
-                        supportedVersions.append(version)
-                    }
+                if let listLen = ext.nextUInt8(), var list = ext.nextReader(Int(listLen)) {
+                    supportedVersions += readUInt16s(&list)
                 }
             case 51:  // key_share (client form): client_shares length(2), then (group(2), key_exchange_len(2), bytes)
-                if let listLen = try? ext.readUInt16(),
-                    let listData = try? ext.readBytes(Int(listLen))
-                {
-                    var list = ByteReader(listData)
-                    while let group = try? list.readUInt16(),
-                        let keyLen = try? list.readUInt16(),
-                        (try? list.skip(Int(keyLen))) != nil
+                if let listLen = ext.nextUInt16(), var list = ext.nextReader(Int(listLen)) {
+                    while let group = list.nextUInt16(),
+                        let keyLen = list.nextUInt16(),
+                        list.nextReader(Int(keyLen)) != nil
                     {
                         keyShareGroups.append(group)
                     }
                 }
             case 0x0039, 0xFFA5:  // quic_transport_parameters (RFC 9001 / legacy draft)
-                quicTransportParams = QUICTransportParameters.parse(content)
+                quicTransportParams = QUICTransportParameters.parse(Data(content.rest))
             default:
                 break
             }
@@ -675,7 +660,7 @@ public struct TLSDecoder: LayerDecoder {
             random: prefix.random,
             sessionID: prefix.sessionID,
             cipherSuites: cipherSuites,
-            compressionMethods: Array(compressionMethods),
+            compressionMethods: Array(compressionMethods.rest),
             extensionTypes: extensionTypes,
             serverName: serverName,
             alpnProtocols: alpnProtocols,
@@ -689,10 +674,15 @@ public struct TLSDecoder: LayerDecoder {
     }
 
     static func parseServerHello(_ body: Data) -> TLSServerHello? {
-        var reader = ByteReader(body)
-        guard let prefix = parseHelloPrefix(&reader),
-            let cipherSuite = try? reader.readUInt16(),
-            let compressionMethod = try? reader.readUInt8()
+        body.withByteReader { parseServerHello(&$0, of: body) }
+    }
+
+    private static func parseServerHello(
+        _ reader: inout RawByteReader, of body: Data
+    ) -> TLSServerHello? {
+        guard let prefix = parseHelloPrefix(&reader, of: body),
+            let cipherSuite = reader.nextUInt16(),
+            let compressionMethod = reader.nextUInt8()
         else { return nil }
 
         var extensionTypes: [UInt16] = []
@@ -701,27 +691,23 @@ public struct TLSDecoder: LayerDecoder {
         var keyShareGroup: UInt16?
         var quicTransportParams: QUICTransportParameters?
 
-        for (type, content) in parseExtensions(&reader) {
+        var extensions = extensionsReader(&reader)
+        while let (type, content) = nextExtension(&extensions) {
             extensionTypes.append(type)
-            var ext = ByteReader(content)
+            var ext = content
             switch type {
             case 16:
-                if let listLen = try? ext.readUInt16(),
-                    let listData = try? ext.readBytes(Int(listLen))
+                if let listLen = ext.nextUInt16(), var list = ext.nextReader(Int(listLen)),
+                    let length = list.nextUInt8(), let name = list.nextReader(Int(length))
                 {
-                    var list = ByteReader(listData)
-                    if let length = try? list.readUInt8(),
-                        let name = try? list.readBytes(Int(length))
-                    {
-                        alpnProtocol = String(decoding: name, as: UTF8.self)
-                    }
+                    alpnProtocol = String(decoding: name.rest, as: UTF8.self)
                 }
             case 43:  // supported_versions (server form): a single UInt16
-                supportedVersion = try? ext.readUInt16()
+                supportedVersion = ext.nextUInt16()
             case 51:  // key_share (server form): group(2) [+ key_exchange_len(2) + bytes]
-                keyShareGroup = try? ext.readUInt16()
+                keyShareGroup = ext.nextUInt16()
             case 0x0039, 0xFFA5:
-                quicTransportParams = QUICTransportParameters.parse(content)
+                quicTransportParams = QUICTransportParameters.parse(Data(content.rest))
             default:
                 break
             }
@@ -760,30 +746,36 @@ public struct TLSDecoder: LayerDecoder {
         return certificates
     }
 
-    /// Reads a full extensions block: total length(2), then type(2) length(2)
-    /// value entries. Returns an empty list when absent or malformed.
-    private static func parseExtensions(_ reader: inout ByteReader) -> [(UInt16, Data)] {
-        guard let totalLength = try? reader.readUInt16(),
-            let block = try? reader.readBytes(Int(totalLength))
-        else { return [] }
-        var extensions: [(UInt16, Data)] = []
-        var cursor = ByteReader(block)
-        while let type = try? cursor.readUInt16(),
-            let length = try? cursor.readUInt16(),
-            let content = try? cursor.readBytes(Int(length))
-        {
-            extensions.append((type, content))
-        }
-        return extensions
+    /// A reader over the extensions block (total length(2), then entries);
+    /// `nil` when absent or malformed.
+    private static func extensionsReader(_ reader: inout RawByteReader) -> RawByteReader? {
+        reader.nextUInt16().flatMap { reader.nextReader(Int($0)) }
     }
 
-    private static func readUInt16List(_ reader: inout ByteReader) -> [UInt16] {
-        guard let listLength = try? reader.readUInt16(),
-            let bytes = try? reader.readBytes(Int(listLength))
+    /// The next extension of a block: type(2) length(2) value.
+    private static func nextExtension(
+        _ extensions: inout RawByteReader?
+    ) -> (type: UInt16, content: RawByteReader)? {
+        guard let type = extensions?.nextUInt16(),
+            let length = extensions?.nextUInt16(),
+            let content = extensions?.nextReader(Int(length))
+        else { return nil }
+        return (type, content)
+    }
+
+    /// A list of integers behind its length(2).
+    private static func readUInt16List(_ reader: inout RawByteReader) -> [UInt16] {
+        guard let listLength = reader.nextUInt16(),
+            var list = reader.nextReader(Int(listLength))
         else { return [] }
+        return readUInt16s(&list)
+    }
+
+    /// Every whole integer left in `reader`.
+    private static func readUInt16s(_ reader: inout RawByteReader) -> [UInt16] {
         var values: [UInt16] = []
-        var cursor = ByteReader(bytes)
-        while let value = try? cursor.readUInt16() { values.append(value) }
+        values.reserveCapacity(reader.remaining / 2)
+        while let value = reader.nextUInt16() { values.append(value) }
         return values
     }
 }

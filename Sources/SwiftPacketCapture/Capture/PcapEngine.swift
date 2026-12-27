@@ -44,9 +44,9 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// Selectable file descriptor for live capture handles (`-1` when unsupported
     /// or for savefiles).
     private let selectableFD: Int32
-    /// Self-pipe fds used to wake `poll()` immediately on cancellation/close.
-    private var wakeReadFD: Int32 = -1
-    private var wakeWriteFD: Int32 = -1
+    /// Wakes `poll()` immediately on cancellation/close. Only live handles
+    /// with a selectable descriptor have one.
+    private let wakePipe: WakePipe?
     /// Whether the live handle is in non-blocking mode. Then reads are tried
     /// first and `poll()` runs only when the buffer is empty, rather than a
     /// `poll()` syscall before every packet. Set once in `init`.
@@ -68,28 +68,24 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         self.queue = DispatchQueue(label: "com.swiftpacket.capture")
 
         var nonBlocking = false
+        var wakePipe: WakePipe?
         if isLive {
             let sfd = pcap_get_selectable_fd(handle)
             self.selectableFD = sfd
-            if sfd >= 0 {
-                var fds: [Int32] = [-1, -1]
-                if pipe(&fds) == 0 {
-                    _ = fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK)
-                    _ = fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK)
-                    self.wakeReadFD = fds[0]
-                    self.wakeWriteFD = fds[1]
-                    // Only with a pollable fd and a wake pipe: otherwise an
-                    // empty non-blocking read would have nothing to wait on.
-                    // On failure, stay in blocking mode (reads wait out the
-                    // capture timeout, as before).
-                    var errbuf = [CChar](repeating: 0, count: Int(PCAP_ERRBUF_SIZE))
-                    nonBlocking = pcap_setnonblock(handle, 1, &errbuf) == 0
-                }
+            if sfd >= 0 { wakePipe = WakePipe() }
+            if wakePipe != nil {
+                // Only with a pollable fd and a wake pipe: otherwise an
+                // empty non-blocking read would have nothing to wait on.
+                // On failure, stay in blocking mode (reads wait out the
+                // capture timeout, as before).
+                var errbuf = [CChar](repeating: 0, count: Int(PCAP_ERRBUF_SIZE))
+                nonBlocking = pcap_setnonblock(handle, 1, &errbuf) == 0
             }
         } else {
             self.selectableFD = -1
         }
         self.nonBlocking = nonBlocking
+        self.wakePipe = wakePipe
         queue.setSpecific(key: queueKey, value: ObjectIdentifier(self))
     }
 
@@ -110,16 +106,11 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         lock.lock()
         let alreadyClosed = closed
         closed = true
-        let rfd = wakeReadFD
-        let wfd = wakeWriteFD
-        wakeReadFD = -1
-        wakeWriteFD = -1
         lock.unlock()
         if !alreadyClosed {
             pcap_close(handle)
         }
-        if rfd >= 0 { _ = DarwinOrGlibc.closeFD(rfd) }
-        if wfd >= 0 { _ = DarwinOrGlibc.closeFD(wfd) }
+        wakePipe?.close()
     }
 
     /// Explicitly interrupts any in-flight capture read and closes the handle.
@@ -150,16 +141,11 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         lock.lock()
         let alreadyClosed = closed
         closed = true
-        let rfd = wakeReadFD
-        let wfd = wakeWriteFD
-        wakeReadFD = -1
-        wakeWriteFD = -1
         lock.unlock()
         if !alreadyClosed {
             pcap_close(handle)
         }
-        if rfd >= 0 { _ = DarwinOrGlibc.closeFD(rfd) }
-        if wfd >= 0 { _ = DarwinOrGlibc.closeFD(wfd) }
+        wakePipe?.close()
     }
 
     /// Wraps this engine in a single-pass async sequence.
@@ -439,23 +425,20 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     }
 
     /// Called only when a non-blocking read found nothing buffered: waits on
-    /// `[selectableFD, wakeReadFD]` so new traffic resumes reading promptly
+    /// `selectableFD` and `wakePipe` so new traffic resumes reading promptly
     /// and cancellation wakes an idle interface in microseconds (SP-26).
     /// Returns `false` if stop/close was requested.
     private func waitForTraffic() -> Bool {
-        lock.lock()
-        let rfd = wakeReadFD
-        let stopped = stopRequested || closed
-        lock.unlock()
-        if stopped || rfd < 0 { return !stopped }
+        if shouldStop { return false }
+        guard let wakePipe else { return true }
 
         // Stack storage: no per-wait array allocation.
         var fds = (
             pollfd(fd: selectableFD, events: Int16(POLLIN), revents: 0),
-            pollfd(fd: rfd, events: Int16(POLLIN), revents: 0)
+            pollfd(fd: wakePipe.readDescriptor, events: Int16(POLLIN), revents: 0)
         )
         // Bounded 50ms timeout so BSD BPF read timeouts still flush buffered
-        // packets even when BIOCIMMEDIATE is off, while wakeReadFD wakes in µs.
+        // packets even when BIOCIMMEDIATE is off, while wakePipe wakes in µs.
         _ = withUnsafeMutablePointer(to: &fds) { pair in
             pair.withMemoryRebound(to: pollfd.self, capacity: 2) { poll($0, 2, 50) }
         }
@@ -601,17 +584,11 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     private func requestStop() {
         lock.lock()
         stopRequested = true
-        let wfd = wakeWriteFD
-        let handleClosed = closed
-        if !handleClosed {
+        if !closed {
             pcap_breakloop(handle)
         }
         lock.unlock()
-
-        if wfd >= 0 {
-            var byte: UInt8 = 1
-            _ = DarwinOrGlibc.writeByte(wfd, &byte)
-        }
+        wakePipe?.wake()
     }
 }
 
@@ -644,26 +621,4 @@ private func pcapBatchCallback(
             info: CaptureInfo(header, nanosecondPrecision: collector.nanosecondTimestamps),
             linkType: collector.linkType
         ))
-}
-
-private enum DarwinOrGlibc {
-    static func closeFD(_ fd: Int32) -> Int32 {
-        #if canImport(Darwin)
-            return Darwin.close(fd)
-        #elseif canImport(Glibc)
-            return Glibc.close(fd)
-        #else
-            return 0
-        #endif
-    }
-
-    static func writeByte(_ fd: Int32, _ byte: UnsafePointer<UInt8>) -> Int {
-        #if canImport(Darwin)
-            return Darwin.write(fd, byte, 1)
-        #elseif canImport(Glibc)
-            return Glibc.write(fd, byte, 1)
-        #else
-            return 0
-        #endif
-    }
 }

@@ -723,33 +723,37 @@ extension TCPReassembler {
                 let newEnd = newStart &+ UInt32(newData.count)
 
                 // Buffered segments never overlap under lastWins (each insert
-                // clips them), so clipping keeps the descending order.
-                var updated: [Segment] = []
-                updated.reserveCapacity(stream.buffered.count + 2)
-                var updatedBytes = 0
-                for old in stream.buffered {
+                // clips them), so those this one overlaps are neighbours, and
+                // clipping them in place keeps the descending order.
+                let first = Self.insertionIndex(newEnd &- 1, in: stream.buffered)
+                var end = first
+                var kept: [Segment] = []
+                while end < stream.buffered.count {
+                    let old = stream.buffered[end]
                     let oldStart = old.sequence
                     let oldEnd = oldStart &+ UInt32(old.data.count)
-                    if Self.le(oldEnd, newStart) || Self.le(newEnd, oldStart) {
-                        updated.append(old)
-                        updatedBytes += old.data.count
-                    } else {
-                        if Self.lt(newEnd, oldEnd) {
-                            let right = old.data.dropFirst(Int(newEnd &- oldStart))
-                            updated.append(Segment(sequence: newEnd, data: right, arrival: old.arrival))
-                            updatedBytes += right.count
-                        }
-                        if Self.lt(oldStart, newStart) {
-                            let left = old.data.prefix(Int(newStart &- oldStart))
-                            updated.append(Segment(sequence: oldStart, data: left, arrival: old.arrival))
-                            updatedBytes += left.count
-                        }
+                    guard Self.lt(newStart, oldEnd) else { break }
+                    stream.bufferedBytes -= old.data.count
+                    if Self.lt(newEnd, oldEnd) {
+                        let right = old.data.dropFirst(Int(newEnd &- oldStart))
+                        kept.append(Segment(sequence: newEnd, data: right, arrival: old.arrival))
+                        stream.bufferedBytes += right.count
                     }
+                    if Self.lt(oldStart, newStart) {
+                        let left = old.data.prefix(Int(newStart &- oldStart))
+                        kept.append(Segment(sequence: oldStart, data: left, arrival: old.arrival))
+                        stream.bufferedBytes += left.count
+                    }
+                    end += 1
                 }
                 let segment = Segment(sequence: newStart, data: newData, arrival: arrival)
-                updated.insert(segment, at: Self.insertionIndex(newStart, in: updated))
-                stream.buffered = updated
-                stream.bufferedBytes = updatedBytes + newData.count
+                stream.bufferedBytes += newData.count
+                if kept.isEmpty && first == end {
+                    stream.buffered.insert(segment, at: first)
+                } else {
+                    kept.insert(segment, at: Self.insertionIndex(newStart, in: kept))
+                    stream.buffered.replaceSubrange(first..<end, with: kept)
+                }
             } else {
                 let segment = Segment(sequence: sequence, data: copy ? Data(data) : data, arrival: arrival)
                 stream.buffered.insert(segment, at: Self.insertionIndex(sequence, in: stream.buffered))

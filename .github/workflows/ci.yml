@@ -55,12 +55,13 @@ jobs:
         run: swift build -v
       - name: Build tests
         run: swift build --build-tests
-      # No setcap on the test binary. The swift:* containers run as root, and
-      # no test opens a capture socket. Marking the binary as needing
+      # No setcap on the test binary. The swift:* containers run as root with
+      # CAP_NET_RAW (a Docker default), which is what the AF_PACKET loopback
+      # tests need; they do not use promiscuous mode. Marking the binary as needing
       # CAP_NET_ADMIN made the kernel refuse to run it at all (posix_spawn:
       # Operation not permitted), because the container's capability bounding
-      # set does not include it. If a test ever needs to open AF_PACKET
-      # sockets, add the capabilities to the container (`options: --cap-add`)
+      # set does not include it. If a test ever needs
+      # CAP_NET_ADMIN, add the capability to the container (`options: --cap-add`)
       # rather than to the file.
       - name: Test
         run: swift test

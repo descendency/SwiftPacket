@@ -19,7 +19,8 @@ struct QUICTests: TLSHelloBuilding {
         clientOriginalDCID: Data,
         plaintextFrames: Data,
         isClient: Bool,
-        packetNumber: UInt8 = 1
+        packetNumber: UInt8 = 1,
+        token: [UInt8] = []
     ) throws -> Data {
         let keys = QUICDecoder.deriveInitialKeys(dcid: clientOriginalDCID, version: 0x0000_0001, isClient: isClient)
         let pnBytes = Data([packetNumber])
@@ -31,7 +32,8 @@ struct QUICTests: TLSHelloBuilding {
         header.append(dcid)
         header.append(UInt8(scid.count))
         header.append(scid)
-        header.append(0x00)  // token length 0
+        header.append(UInt8(token.count))
+        header.append(contentsOf: token)
         // 2-byte varint length (0x4000 | payloadLen)
         header.append(UInt8(0x40 | ((payloadLen >> 8) & 0x3F)))
         header.append(UInt8(payloadLen & 0xFF))
@@ -213,6 +215,27 @@ struct QUICTests: TLSHelloBuilding {
         #expect(quic1.cryptoFragments.count == 1)
         #expect(quic1.cryptoFragments[0].offset == 0)
         #expect(quic1.cryptoFragments[0].data == Data(part1))
+    }
+
+    @Test("an Initial is tried with client keys only when a client can have sent it")
+    func shortConnectionIDs() throws {
+        let frames = Data([0x06, 0x00, 0x04, 1, 2, 3, 4]) + Data(repeating: 0, count: 32)
+        func fragments(connectionID: Data, token: [UInt8]) throws -> Int {
+            let packet = try Self.encryptQUICInitial(
+                dcid: connectionID, scid: Data(), clientOriginalDCID: connectionID,
+                plaintextFrames: frames, isClient: true, token: token)
+            let layer = try #require(QUICDecoder().decode(packet).layer as? QUIC)
+            #expect(layer.packetType == .initial)
+            #expect(layer.token == Data(token))
+            return layer.cryptoFragments.count
+        }
+        #expect(try fragments(connectionID: Data(1...8), token: []) == 1)
+        // A server picks the ID a client uses after a Retry, of any length.
+        #expect(try fragments(connectionID: Data(1...4), token: [9, 9]) == 1)
+        #expect(try fragments(connectionID: Data(), token: [9]) == 1)
+        // A client's own first ID has at least 8 bytes (RFC 9000 §7.2).
+        #expect(try fragments(connectionID: Data(1...7), token: []) == 0)
+        #expect(try fragments(connectionID: Data(), token: []) == 0)
     }
 
     @Test("SP-03: QUIC Server Initial decryption recovers TLSServerHello and q13 JA4S")

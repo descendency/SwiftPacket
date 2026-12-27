@@ -468,8 +468,12 @@ for try await captured in reader.packets() {
 let writer = try CaptureFileWriter(
     url: out, linkType: .ethernet, format: .pcapng, timestampPrecision: .nanosecond)
 for packet in packets { try writer.write(packet) }
+try writer.flush()  // optional: reports I/O errors, which close() does not
 writer.close()
 ```
+
+The writer keeps up to 64 KiB of recent packets in memory. Call `flush()` when
+another process should see them, or before the process may be killed.
 
 The libpcap-backed `PcapFileReader`/`PcapFileWriter` remain available in
 `SwiftPacketCapture`.
