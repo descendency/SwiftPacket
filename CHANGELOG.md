@@ -4,7 +4,9 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.1] — 2026-12-27
+
+A bug-fix release. It restores packets that 0.4.0 could lose, and fixes capture-file fields and TCP stream lifecycle handling. The two notes under *Changed* describe small behaviour changes.
 
 ### Fixed
 
