@@ -12,7 +12,7 @@ allocate and in how you get at the layers.
 
 | Path | Gives you | Cost per packet¹ | Use it for |
 |---|---|---|---|
-| `Packet.decode(_:startingAt:using:)`, `CapturedPacket.decoded(using:)` | A ``Packet``: an array of boxed `any Layer`, `layer(_:)` lookup, serialization | ~650 ns (Ethernet/IPv4/TCP), ~550 ns (UDP) | General inspection, crafting and re-serializing, anything that keeps packets |
+| `Packet.decode(_:startingAt:using:)`, `CapturedPacket.decoded(using:)` | A ``Packet``: an array of boxed `any Layer`, `layer(_:)` lookup, serialization | ~480 ns (Ethernet/IPv4/TCP), ~400 ns (UDP) | General inspection, crafting and re-serializing, anything that keeps packets |
 | `StackDecoder` into a reused ``DecodedStack`` | Typed slots (`ethernet`, `ipv4`, `ipv6`, `tcp`, `udp`, …) plus `overflow` for other layers | ~150 ns (TCP or UDP), ~165 ns from a `CapturedPacket` | Hot loops over many packets: flow tables, counters, feeding reassembly |
 | `CapturedPacket.lazyLayers(using:)`, `firstLayer(_:using:)` | Layers decoded one at a time as you iterate | Not measured by `packet-bench`; you pay only for the layers you reach | Stopping early, e.g. "is there DNS?" |
 
@@ -83,3 +83,23 @@ func isDNS(_ captured: CapturedPacket) -> Bool {
 
 Use `Packet.decode` instead once you need most of the layers anyway: the
 lazy sequence does the same work per layer, just on demand.
+
+### Decoding on several threads
+
+Decoding uses no locks and no shared mutable state, so packets can be decoded
+on as many threads as you like. To keep the threads from slowing each other
+down:
+
+- Give each thread its own `StackDecoder`, `DecodedStack`, and reassembly
+  engines.
+- Give each thread its own packet bytes. `Data` slices share their parent's
+  reference count, so threads that decode slices of *one* large buffer (one
+  in-memory capture, or a file opened with `copiesPacketData: false`) all
+  update the same counter, and several threads can be slower than one. Copy
+  the packets when you hand them out, or split the file and open a reader per
+  thread.
+- A customized ``DecoderRegistry`` is reference counted too; ``DecoderRegistry/standard``
+  is not. `Packet.decode` retains a customized registry for each packet, while
+  a `StackDecoder` keeps the one it was created with.
+
+`packet-bench` prints the decode rate for increasing numbers of threads.

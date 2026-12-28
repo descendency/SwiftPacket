@@ -5,8 +5,9 @@ import Foundation
 /// This is the lazy primitive underneath decoding: each `next()` decodes exactly
 /// one more layer. A consumer that stops early — for example `first(where:)`
 /// looking for the transport layer — never pays to decode the layers beyond it.
-/// The eager ``Packet/decode(_:startingAt:using:layerLimit:)`` is simply this
-/// iterator run to exhaustion.
+/// The eager ``Packet/decode(_:startingAt:using:layerLimit:)`` gives the same
+/// layers as this iterator run to exhaustion. It has its own loop, so change
+/// the two together.
 public struct LayerIterator: IteratorProtocol {
     private let registry: DecoderRegistry
     private let limit: Int

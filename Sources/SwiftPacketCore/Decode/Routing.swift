@@ -292,9 +292,8 @@ struct TransportRoutes: Sendable {
 }
 
 /// The routing tables behind a ``DecoderRegistry``, held in one immutable
-/// reference so copying a registry (which every `Packet.decode` does) costs a
-/// single retain however many tables there are. Mutations build a new
-/// instance; they happen at configuration time, not per packet.
+/// reference. Mutations build a new instance; they happen at configuration
+/// time, not per packet.
 final class RouteStorage: Sendable {
     /// EtherTypes whose layer differs from the standard mapping.
     let etherTypeOverrides: [EtherType: LayerType]

@@ -5,9 +5,10 @@ packets themselves.
 
 ## Overview
 
-SwiftPacketReassembly (re-exported by `import SwiftPacket`) has six
+SwiftPacketReassembly (re-exported by `import SwiftPacket`) has seven
 reassemblers: `IPDefragmenter`, `TCPReassembler`, `TCPConnectionAssembler`,
-`TLSStreamAssembler`, `HTTPStreamAssembler`, and `SSHStreamAssembler`.
+`TLSStreamAssembler`, `HTTPStreamAssembler`, `SSHStreamAssembler`, and
+`StreamAssembler`, which does the work of the previous three at once.
 
 ### Actors or engines
 
@@ -45,6 +46,27 @@ decoded from a `BorrowedPacketView`); see <doc:BytesAndLifetimes>. Every
 engine also has `process(_:into:)`, `flush(force:nowNanoseconds:into:)`,
 and `close(nowNanoseconds:into:)` overloads that append to an array you
 reuse.
+
+### Several protocols at once
+
+`TLSStreamAssembler`, `HTTPStreamAssembler`, and `SSHStreamAssembler` each
+reassemble TCP for themselves. To recover more than one of the protocols, use
+a `StreamAssembler`: it reassembles TCP once, so every segment and every
+stream's buffer is handled once, and it gives the same events.
+
+```swift
+var streams = StreamAssembler.Engine(configuration: .init(ssh: nil))  // HTTP and TLS
+let reader = try CaptureFileReader(contentsOf: URL(fileURLWithPath: "capture.pcap"))
+for try await captured in reader.packets() {
+    for event in streams.process(captured.decoded(using: .standard)) {
+        switch event {
+        case .http(let http): print(http.stream, http.message.kind)
+        case .tls(let tls): print(tls.stream, tls.discovery)
+        case .ssh: break  // not configured
+        }
+    }
+}
+```
 
 ### Packet time
 
@@ -92,7 +114,7 @@ direction, because a response to `HEAD` has no body even when it declares a
 `TCPReassembler.Configuration.maximumStreams` (also the connection cap for
 `TCPConnectionAssembler`) and `IPDefragmenter.Configuration.maximumDatagrams`
 bound memory. At the cap the least recently active entry is evicted in
-constant time, and the HTTP, TLS, and SSH assemblers drop their state for it
+constant time, and the assemblers for HTTP, TLS, and SSH drop their state for it
 too. An evicted stream that carries on is picked up from its next segment, not
 joined to what came before. `flush` visits only idle streams unless `force` is `true`, and
 results that span several streams come out least recently active first.

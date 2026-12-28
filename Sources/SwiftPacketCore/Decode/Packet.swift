@@ -131,11 +131,49 @@ extension Packet {
         // Typical stacks are 3–5 layers; one up-front allocation instead of
         // growing 1 → 2 → 4 → 8.
         layers.reserveCapacity(Swift.min(layerLimit, 8))
-        var iterator = LayerIterator(data: data, first: first, registry: registry, limit: layerLimit)
-        while let layer = iterator.next() {
-            layers.append(layer)
+        // The same walk as `LayerIterator`, written out: it saves the
+        // iterator's bookkeeping and its copy of `registry`.
+        var type = first
+        var current = data
+        while layers.count < layerLimit, let decoder = registry.decoder(for: type) {
+            let next: NextDecode
+            do {
+                let result = try decoder.decode(current)
+                layers.appendLayer(result.layer)
+                next = result.next
+            } catch {
+                layers.appendLayer(DecodeFailure(unconsumed: current, error: error, failedLayerType: type))
+                return layers
+            }
+            guard case let .next(nextType, rest) = next, !rest.isEmpty else { return layers }
+            type =
+                nextType.isRoutingRequest
+                ? registry.layerType(forRoutingRequestID: nextType.id, payload: rest) : nextType
+            current = rest
         }
+        // Layer budget exhausted, or no decoder for this type: the rest is
+        // opaque bytes.
+        if !current.isEmpty { layers.appendLayer(Payload(current)) }
         return layers
+    }
+}
+
+extension [any Layer] {
+    /// Appends `layer` without copying the box that holds it. Use this, not
+    /// `append`, on the decode paths.
+    ///
+    /// A layer is too big to be stored inline in an `any Layer`, so it lives in
+    /// a heap box. Given an `append` of a statically known layer type anywhere
+    /// in the module, the optimizer rewrites `append` to take the concrete type,
+    /// and every call then unwraps its argument and boxes it again: two more
+    /// allocations per layer. Those go through `swift_allocBox`, which updates
+    /// a process-wide counter whenever the type differs from the last one, so
+    /// decoding hardly got faster with more threads. Appending a collection
+    /// moves the existing box instead. `packet-bench` prints how decoding
+    /// scales with threads.
+    @inline(__always)
+    mutating func appendLayer(_ layer: any Layer) {
+        append(contentsOf: CollectionOfOne(layer))
     }
 }
 

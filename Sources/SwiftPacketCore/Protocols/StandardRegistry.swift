@@ -78,91 +78,118 @@ extension DecoderRegistry {
     ///
     /// It is a value: copy it and customize the copy (see
     /// <doc:ExtendingDecoding>); `standard` itself never changes.
-    public static let standard: DecoderRegistry = {
-        var registry = DecoderRegistry()
+    public static let standard = DecoderRegistry(includingStandardDecoders: true)
+}
 
-        registry.register(.ethernet, decoder: EthernetDecoder())
-        registry.register(.loopback, decoder: LoopbackDecoder())
-        registry.register(.rawIP, decoder: RawIPDecoder())
-        registry.register(.ipv4, decoder: IPv4Decoder())
-        registry.register(.ipv6, decoder: IPv6Decoder())
-        registry.register(.arp, decoder: ARPDecoder())
-        registry.register(.tcp, decoder: TCPDecoder())
-        registry.register(.udp, decoder: UDPDecoder())
-        registry.register(.icmpv4, decoder: ICMPv4Decoder())
-        registry.register(.icmpv6, decoder: ICMPv6Decoder())
-        registry.register(.dns, decoder: DNSDecoder())
-        registry.register(.tls, decoder: TLSDecoder())
+/// What ``DecoderRegistry/standard`` is made of. Looking something up touches
+/// no reference count, so any number of threads can decode at once.
+enum StandardDecoders {
+    static let layerTypes: [LayerType] = registrations.map(\.type)
+
+    @inline(__always)
+    static func decoder(for type: LayerType) -> (any LayerDecoder)? {
+        guard type.id >= 0, type.id <= LayerType.highestBuiltInID else { return nil }
+        return table[type.id]
+    }
+
+    /// The decoder for each built-in layer type, by id. Never freed.
+    nonisolated(unsafe) private static let table: UnsafePointer<(any LayerDecoder)?> = {
+        let count = LayerType.highestBuiltInID + 1
+        let table = UnsafeMutablePointer<(any LayerDecoder)?>.allocate(capacity: count)
+        table.initialize(repeating: nil, count: count)
+        for (type, decoder) in registrations { table[type.id] = decoder }
+        return UnsafePointer(table)
+    }()
+
+    static func initialLayerType(for link: LinkType) -> LayerType? {
+        switch link {
+        case .ethernet: return .ethernet
+        case .null: return .loopback
+        case .loop: return .loopback
+        case .raw: return .rawIP
+        case .linuxSLL: return .linuxSLL
+        case .linuxSLL2: return .linuxSLL2
+        case .pflog: return .pflog
+        case .ieee80211: return .dot11
+        case .ieee80211Radio: return .radiotap
+        default: return nil
+        }
+    }
+
+    private static let registrations: [(type: LayerType, decoder: any LayerDecoder)] = {
+        var all: [(type: LayerType, decoder: any LayerDecoder)] = []
+        func register(_ type: LayerType, _ decoder: any LayerDecoder) { all.append((type, decoder)) }
+
+        register(.ethernet, EthernetDecoder())
+        register(.loopback, LoopbackDecoder())
+        register(.rawIP, RawIPDecoder())
+        register(.ipv4, IPv4Decoder())
+        register(.ipv6, IPv6Decoder())
+        register(.arp, ARPDecoder())
+        register(.tcp, TCPDecoder())
+        register(.udp, UDPDecoder())
+        register(.icmpv4, ICMPv4Decoder())
+        register(.icmpv6, ICMPv6Decoder())
+        register(.dns, DNSDecoder())
+        register(.tls, TLSDecoder())
 
         // Link layers.
-        registry.register(.vlan, decoder: Dot1QDecoder())
-        registry.register(.mpls, decoder: MPLSDecoder())
-        registry.register(.llc, decoder: LLCDecoder())
-        registry.register(.stp, decoder: STPDecoder())
-        registry.register(.lldp, decoder: LLDPDecoder())
-        registry.register(.eapol, decoder: EAPOLDecoder())
-        registry.register(.linuxSLL, decoder: LinuxSLLDecoder())
-        registry.register(.linuxSLL2, decoder: LinuxSLL2Decoder())
-        registry.register(.pflog, decoder: PFLogDecoder())
+        register(.vlan, Dot1QDecoder())
+        register(.mpls, MPLSDecoder())
+        register(.llc, LLCDecoder())
+        register(.stp, STPDecoder())
+        register(.lldp, LLDPDecoder())
+        register(.eapol, EAPOLDecoder())
+        register(.linuxSLL, LinuxSLLDecoder())
+        register(.linuxSLL2, LinuxSLL2Decoder())
+        register(.pflog, PFLogDecoder())
 
         // Tunnels.
-        registry.register(.gre, decoder: GREDecoder())
-        registry.register(.vxlan, decoder: VXLANDecoder())
-        registry.register(.etherIP, decoder: EtherIPDecoder())
-        registry.register(.erspan, decoder: ERSPANDecoder())
-        registry.register(.pppoe, decoder: PPPoEDecoder())
-        registry.register(.ppp, decoder: PPPDecoder())
+        register(.gre, GREDecoder())
+        register(.vxlan, VXLANDecoder())
+        register(.etherIP, EtherIPDecoder())
+        register(.erspan, ERSPANDecoder())
+        register(.pppoe, PPPoEDecoder())
+        register(.ppp, PPPDecoder())
 
         // IP-carried protocols & IPv6 extension headers.
-        registry.register(.igmp, decoder: IGMPDecoder())
-        registry.register(.ipv6HopByHop, decoder: IPv6HopByHopDecoder())
-        registry.register(.ipv6Routing, decoder: IPv6RoutingDecoder())
-        registry.register(.ipv6Fragment, decoder: IPv6FragmentDecoder())
-        registry.register(.ipv6DestinationOptions, decoder: IPv6DestinationOptionsDecoder())
-        registry.register(.ospf, decoder: OSPFDecoder())
+        register(.igmp, IGMPDecoder())
+        register(.ipv6HopByHop, IPv6HopByHopDecoder())
+        register(.ipv6Routing, IPv6RoutingDecoder())
+        register(.ipv6Fragment, IPv6FragmentDecoder())
+        register(.ipv6DestinationOptions, IPv6DestinationOptionsDecoder())
+        register(.ospf, OSPFDecoder())
 
         // Enterprise / discovery.
-        registry.register(.cdp, decoder: CDPDecoder())
-        registry.register(.eap, decoder: EAPDecoder())
+        register(.cdp, CDPDecoder())
+        register(.eap, EAPDecoder())
 
         // Wireless.
-        registry.register(.radiotap, decoder: RadiotapDecoder())
-        registry.register(.dot11, decoder: Dot11Decoder())
-        registry.register(.esp, decoder: ESPDecoder())
-        registry.register(.ah, decoder: AHDecoder())
-        registry.register(.sctp, decoder: SCTPDecoder())
-        registry.register(.udpLite, decoder: UDPLiteDecoder())
-        registry.register(.vrrp, decoder: VRRPDecoder())
+        register(.radiotap, RadiotapDecoder())
+        register(.dot11, Dot11Decoder())
+        register(.esp, ESPDecoder())
+        register(.ah, AHDecoder())
+        register(.sctp, SCTPDecoder())
+        register(.udpLite, UDPLiteDecoder())
+        register(.vrrp, VRRPDecoder())
 
         // UDP applications & modern/on-demand protocols.
-        registry.register(.dhcpv4, decoder: DHCPv4Decoder())
-        registry.register(.dhcpv6, decoder: DHCPv6Decoder())
-        registry.register(.ntp, decoder: NTPDecoder())
-        registry.register(.quic, decoder: QUICDecoder())
-        registry.register(.wireGuard, decoder: WireGuardDecoder())
-        registry.register(.radius, decoder: RADIUSDecoder())
-        registry.register(.sip, decoder: SIPDecoder())
-        registry.register(.gtpv1, decoder: GTPv1Decoder())
-        registry.register(.bfd, decoder: BFDDecoder())
-        registry.register(.syslog, decoder: SyslogDecoder())
-        registry.register(.netflow, decoder: NetFlowDecoder())
-        registry.register(.sflow, decoder: SFlowDecoder())
-        registry.register(.geneve, decoder: GeneveDecoder())
-        registry.register(.l2tp, decoder: L2TPDecoder())
-        registry.register(.rudp, decoder: RUDPDecoder())
-        registry.register(.dtls, decoder: DTLSDecoder())
-
-        registry.mapLink(.ethernet, to: .ethernet)
-        registry.mapLink(.null, to: .loopback)
-        registry.mapLink(.loop, to: .loopback)
-        registry.mapLink(.raw, to: .rawIP)
-        registry.mapLink(.linuxSLL, to: .linuxSLL)
-        registry.mapLink(.linuxSLL2, to: .linuxSLL2)
-        registry.mapLink(.pflog, to: .pflog)
-        registry.mapLink(.ieee80211, to: .dot11)
-        registry.mapLink(.ieee80211Radio, to: .radiotap)
-
-        registry.usesStandardFastPath = true
-        return registry
+        register(.dhcpv4, DHCPv4Decoder())
+        register(.dhcpv6, DHCPv6Decoder())
+        register(.ntp, NTPDecoder())
+        register(.quic, QUICDecoder())
+        register(.wireGuard, WireGuardDecoder())
+        register(.radius, RADIUSDecoder())
+        register(.sip, SIPDecoder())
+        register(.gtpv1, GTPv1Decoder())
+        register(.bfd, BFDDecoder())
+        register(.syslog, SyslogDecoder())
+        register(.netflow, NetFlowDecoder())
+        register(.sflow, SFlowDecoder())
+        register(.geneve, GeneveDecoder())
+        register(.l2tp, L2TPDecoder())
+        register(.rudp, RUDPDecoder())
+        register(.dtls, DTLSDecoder())
+        return all
     }()
 }

@@ -266,15 +266,7 @@ extension HTTPStreamAssembler {
             let now = resolve(nowNanoseconds, nil)
             tcp.flush(force: force, at: now, into: &scratch)
             consumeScratch(now: now, into: &events)
-            let timeout = timeoutNanoseconds
-            states = states.filter {
-                !ReassemblyClock.isIdle(last: $0.value.lastActivity, now: now, timeout: timeout)
-            }
-            while let idle = unanswered.withOldest({ _, requests in
-                ReassemblyClock.isIdle(last: requests.lastActivity, now: now, timeout: timeout)
-            }), idle {
-                unanswered.removeOldest()
-            }
+            dropIdle(now: now)
         }
 
         /// Flushes reassembly and drops idle streams.
@@ -290,16 +282,7 @@ extension HTTPStreamAssembler {
             let now = resolve(nowNanoseconds, nil)
             tcp.closeAll(into: &scratch)
             consumeScratch(now: now, into: &events)
-            for (key, state) in states {
-                if case let .untilClose(message, body, observed, truncated) = state.phase {
-                    events.append(
-                        HTTPStreamEvent(
-                            stream: key, message: message, body: body,
-                            bodyBytesObserved: observed, bodyTruncated: truncated))
-                }
-            }
-            states.removeAll()
-            unanswered.removeAll()
+            finish(into: &events)
         }
 
         /// Drains everything at end of capture.
@@ -316,24 +299,33 @@ extension HTTPStreamAssembler {
             let (now, adjustment) = clock.advance(explicit: explicit, packet: packet)
             if adjustment != .none {
                 tcp.restamp(adjustment, now: now)
-                unanswered.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) }
-                for index in states.values.indices {
-                    adjustment.apply(to: &states.values[index].lastActivity, now: now)
-                }
+                restamp(adjustment, now: now)
             }
             return now
         }
 
         /// Handles and then clears the TCP deliveries in `scratch`.
         private mutating func consumeScratch(now: Int64, into events: inout [HTTPStreamEvent]) {
-            for delivery in scratch {
+            consume(scratch, evicted: tcp.takeEvicted(), now: now, into: &events)
+            scratch.removeAll(keepingCapacity: true)
+        }
+
+        // MARK: Composition (used by `StreamAssembler.Engine`, which has its
+        // own clock and TCP engine, and leaves the ones here unused)
+
+        /// Handles what one call on a TCP engine produced: its deliveries, and
+        /// the streams its cap evicted.
+        mutating func consume(
+            _ deliveries: [TCPSegmentDelivery], evicted: [TCPStreamKey], now: Int64,
+            into events: inout [HTTPStreamEvent]
+        ) {
+            for delivery in deliveries {
                 handle(delivery, now: now, events: &events)
             }
-            scratch.removeAll(keepingCapacity: true)
             // Keep only streams the TCP engine still tracks: it bounds them,
             // and a stream picked up again after eviction has bytes missing,
             // which must not be spliced into the message being read.
-            for stream in tcp.takeEvicted() {
+            for stream in evicted {
                 if let state = states.removeValue(forKey: stream),
                     case let .untilClose(message, body, observed, _) = state.phase
                 {
@@ -347,6 +339,42 @@ extension HTTPStreamAssembler {
                 _ = unanswered.take(stream)
                 _ = unanswered.take(stream.reversed)
             }
+        }
+
+        /// Adjusts every last-activity time after the owning clock jumped.
+        mutating func restamp(_ adjustment: ReassemblyClock.Adjustment, now: Int64) {
+            unanswered.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) }
+            for index in states.values.indices {
+                adjustment.apply(to: &states.values[index].lastActivity, now: now)
+            }
+        }
+
+        /// Drops the state of streams idle at `now`.
+        mutating func dropIdle(now: Int64) {
+            let timeout = timeoutNanoseconds
+            states = states.filter {
+                !ReassemblyClock.isIdle(last: $0.value.lastActivity, now: now, timeout: timeout)
+            }
+            while let idle = unanswered.withOldest({ _, requests in
+                ReassemblyClock.isIdle(last: requests.lastActivity, now: now, timeout: timeout)
+            }), idle {
+                unanswered.removeOldest()
+            }
+        }
+
+        /// Drops all state at end of capture, appending pending close-delimited
+        /// messages.
+        mutating func finish(into events: inout [HTTPStreamEvent]) {
+            for (key, state) in states {
+                if case let .untilClose(message, body, observed, truncated) = state.phase {
+                    events.append(
+                        HTTPStreamEvent(
+                            stream: key, message: message, body: body,
+                            bodyBytesObserved: observed, bodyTruncated: truncated))
+                }
+            }
+            states.removeAll()
+            unanswered.removeAll()
         }
 
         /// Notes a message head and returns how its body is framed, given the

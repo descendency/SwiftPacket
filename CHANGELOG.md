@@ -4,6 +4,23 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] — 2026-12-27
+
+Makes `Packet.decode` faster, especially on several threads, and adds `StreamAssembler`, which recovers HTTP, TLS and SSH from one pass over the TCP streams. Existing APIs are unchanged.
+
+### Added
+
+- `StreamAssembler` (and its synchronous `StreamAssembler.Engine`) recovers HTTP, TLS and SSH, or any of them, over one shared TCP reassembly. It gives the same events as `HTTPStreamAssembler`, `TLSStreamAssembler` and `SSHStreamAssembler`, which each reassemble TCP for themselves.
+- `packet-bench` prints decode rates by number of threads, and compares separate stream assemblers with a shared one.
+
+### Performance
+
+Measured on one Mac (M4 Pro), release build, 0.4.2 → 0.5.0:
+
+- **`Packet.decode` now gets faster with more threads.** It got slower: 1.5 → 0.9 million packets/s from 1 to 8 threads. It now goes from 2.4 to 6 or more. Every packet updated counters shared by all threads, both when copying `DecoderRegistry.standard` and when storing each layer. `DecoderRegistry.standard` no longer holds any reference; a customized registry holds one.
+- `Packet.decode` on one thread: TCP ACK 570 → 360 ns (10 → 4 allocations), DNS response 1,050 → 790 ns (16 → 8), TLS ClientHello 1,750 → 1,370 ns (27 → 19). `StackDecoder` makes two fewer allocations for each layer it puts in `overflow`.
+- Reading, decoding and recovering HTTP and TLS: 1,540 → 1,250 ns per packet with one `StreamAssembler.Engine` instead of two engines; with SSH as well, 2,280 → 1,450 ns.
+
 ## [0.4.3] — 2026-12-27
 
 Speeds up TLS, HTTP and SSH fingerprints. No API or output changes.

@@ -38,15 +38,16 @@ SwiftPM targets, all re-exported by the `SwiftPacket` umbrella module:
 
 ## Disposition of Existing Stateful Assemblers in SwiftPacket
 
-SwiftPacket ships six standalone reassembly actors in the `SwiftPacketReassembly` module (`Sources/SwiftPacketReassembly/`):
+SwiftPacket ships seven standalone reassembly actors in the `SwiftPacketReassembly` module (`Sources/SwiftPacketReassembly/`):
 
 - `IPDefragmenter` (IPv4/IPv6 datagram defragmentation + stateless `mayBeFragment(_:)` pre-check)
 - `TCPReassembler` & `TCPConnectionAssembler` (GoPacket `tcpassembly` counterpart)
 - `TLSStreamAssembler`
 - `HTTPStreamAssembler`
 - `SSHStreamAssembler`
+- `StreamAssembler` (HTTP, TLS and SSH over one shared TCP reassembly)
 
-Each actor is a thin wrapper (one actor hop per call) around a synchronous, embeddable value type with the same results: `IPDefragmenter.Engine`, `TCPReassembler.Engine`, `TCPConnectionAssembler.Engine`, `TLSStreamAssembler.Engine`, `HTTPStreamAssembler.Engine`, `SSHStreamAssembler.Engine`. The stream engines store a `TCPReassembler.Engine` inline instead of calling an actor. Engines are `Sendable` but not thread-safe; the owner provides isolation. They take `Packet` or `DecodedStack` input (with `PacketBufferOwnership` saying whether retained bytes must be copied off a borrowed buffer). Their timeouts run on packet time, as `Int64` nanoseconds from `CaptureInfo`, not the wall clock, and each table cap evicts the least recently active entry in O(1).
+Each actor is a thin wrapper (one actor hop per call) around a synchronous, embeddable value type with the same results: `IPDefragmenter.Engine`, `TCPReassembler.Engine`, `TCPConnectionAssembler.Engine`, `TLSStreamAssembler.Engine`, `HTTPStreamAssembler.Engine`, `SSHStreamAssembler.Engine`, `StreamAssembler.Engine`. The stream engines store a `TCPReassembler.Engine` inline instead of calling an actor. Engines are `Sendable` but not thread-safe; the owner provides isolation. They take `Packet` or `DecodedStack` input (with `PacketBufferOwnership` saying whether retained bytes must be copied off a borrowed buffer). Their timeouts run on packet time, as `Int64` nanoseconds from `CaptureInfo`, not the wall clock, and each table cap evicts the least recently active entry in O(1).
 
 ### Policy
 - **Retained for GoPacket parity and standalone CLI/library callers** (such as `dump-pcap --tls`, small scripts, and GoPacket-style single-purpose tools). No breaking removals are planned.

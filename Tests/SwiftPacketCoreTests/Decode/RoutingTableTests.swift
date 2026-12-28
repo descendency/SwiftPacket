@@ -405,6 +405,47 @@ struct RoutingTableTests {
         #expect(Self.names(Self.tcp(1, 2, Self.opaque), using: registry) == ["Ethernet", "IPv4", "TCP", "Payload"])
     }
 
+    @Test("the standard registry holds no reference")
+    func standardHoldsNoReference() {
+        // `Packet.decode(…, using: .standard)` copies the registry for every
+        // packet. A reference in it would be one that all threads count.
+        for child in Mirror(reflecting: DecoderRegistry.standard).children {
+            let mirror = Mirror(reflecting: child.value)
+            #expect(mirror.displayStyle != .class && mirror.displayStyle != .dictionary, "\(child)")
+            if mirror.displayStyle == .optional { #expect(mirror.children.isEmpty, "\(child)") }
+        }
+    }
+
+    @Test("customizing a registry leaves the rest of it, and other copies, alone")
+    func customizationsAccumulate() {
+        var registry = DecoderRegistry.standard
+        registry.register(Self.myProto, decoder: MyProtoDecoder())
+        let before = registry
+        registry.route(udpPort: 9999, to: Self.myProto)
+        registry.mapLink(LinkType(rawValue: 147), to: Self.myProto)
+        registry.mapLink(.raw, to: .ipv4)
+        registry.register(.dns, decoder: MyProtoDecoder())
+
+        #expect(registry.decoder(for: Self.myProto) is MyProtoDecoder)
+        #expect(registry.decoder(for: .dns) is MyProtoDecoder)
+        #expect(registry.decoder(for: .tls) is TLSDecoder)
+        #expect(registry.initialLayerType(for: LinkType(rawValue: 147)) == Self.myProto)
+        #expect(registry.initialLayerType(for: .raw) == .ipv4)
+        #expect(registry.initialLayerType(for: .ethernet) == .ethernet)
+        #expect(registry.customizedRoutes == .udp)
+        #expect(registry.registeredLayerTypes.count == DecoderRegistry.standard.registeredLayerTypes.count + 1)
+
+        #expect(before.decoder(for: .dns) is DNSDecoder)
+        #expect(before.initialLayerType(for: .raw) == .rawIP)
+        #expect(before.customizedRoutes.isEmpty)
+
+        var empty = DecoderRegistry()
+        #expect(empty.decoder(for: .tcp) == nil)
+        #expect(empty.initialLayerType(for: .ethernet) == nil)
+        empty.register(.tcp, decoder: TCPDecoder())
+        #expect(empty.registeredLayerTypes == [.tcp])
+    }
+
     // MARK: - Tables reproduce the static switches
 
     @Test("the table path reproduces the standard static routing for every port")

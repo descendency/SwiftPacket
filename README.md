@@ -4,7 +4,7 @@ A packet capture, decoding, and serialization library for macOS and Linux,
 written in idiomatic Swift 6. Spiritually a Swift analogue of Google's
 [GoPacket](https://github.com/google/gopacket).
 
-> **Version 0.4.3** — a complete, tested capture → decode → serialize → filter
+> **Version 0.5.0** — a complete, tested capture → decode → serialize → filter
 > pipeline with GoPacket-class protocol breadth, QUIC/DTLS/HTTP2/TLS decryption,
 > JA4-family fingerprints, zero-copy capture & fast-path decoding, on macOS 13+
 > and Linux (Swift 6 toolchain + libpcap).
@@ -15,7 +15,7 @@ Add SwiftPacket to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/yourname/SwiftPacket.git", from: "0.4.3")
+    .package(url: "https://github.com/yourname/SwiftPacket.git", from: "0.5.0")
 ]
 ```
 
@@ -29,7 +29,7 @@ To pull in less, depend on one of the focused products instead:
 | `SwiftPacket` | Everything below, re-exported by `import SwiftPacket` | yes |
 | `SwiftPacketCore` | Byte readers/writers, addresses, `Packet` / `Layer` / `DecoderRegistry` / `StackDecoder`, every protocol decoder, serialization and checksums, fingerprints, TLS/QUIC decryption, `LinkType`, `CaptureInfo` / `CapturedPacket`, `PacketSource` / `PacketSequence`, and the pure-Swift pcap/pcapng `CaptureFileReader` / `CaptureFileWriter` | **no** (no C dependencies at all) |
 | `SwiftPacketCapture` | `LiveCapture`, `AFPacketCapture` (Linux), libpcap-backed `PcapFileReader` / `PcapFileWriter`, `BPFProgram` / `MultiLinkBPFProgram`, `Devices` / `Interface`, `CaptureConfig`, `CaptureStatistics`, `PcapError` | yes |
-| `SwiftPacketReassembly` | `IPDefragmenter`, `TCPReassembler`, `TCPConnectionAssembler`, `TLSStreamAssembler`, `HTTPStreamAssembler`, `SSHStreamAssembler` (actors, each with a synchronous `.Engine`) | no |
+| `SwiftPacketReassembly` | `IPDefragmenter`, `TCPReassembler`, `TCPConnectionAssembler`, `TLSStreamAssembler`, `HTTPStreamAssembler`, `SSHStreamAssembler`, `StreamAssembler` (actors, each with a synchronous `.Engine`) | no |
 | `SwiftPacketOUI` | MAC OUI vendor lookup (depends on `SwiftPacketCore` only) | no |
 
 For example, a tool that only decodes bytes or reads capture files can use
@@ -172,11 +172,25 @@ let pairs = TCPConnectionAssembler()   // client↔server pairing
 // … plus HTTPStreamAssembler and SSHStreamAssembler.
 ```
 
-**Synchronous engines.** Each of the six assemblers is an `actor` wrapping a
+To recover more than one of HTTP, TLS and SSH, use a `StreamAssembler`. It
+gives the same events as the separate assemblers but reassembles TCP only once:
+
+```swift
+let all = StreamAssembler(configuration: .init(ssh: nil))   // HTTP and TLS
+for event in await all.process(packet) {
+    switch event {
+    case .http(let http): print(http.message.kind, http.body.count)
+    case .tls(let tls): print(tls.tls.serverName ?? "-")
+    case .ssh: break
+    }
+}
+```
+
+**Synchronous engines.** Each of the seven assemblers is an `actor` wrapping a
 synchronous value type, `IPDefragmenter.Engine`, `TCPReassembler.Engine`,
 `TCPConnectionAssembler.Engine`, `TLSStreamAssembler.Engine`,
-`HTTPStreamAssembler.Engine` and `SSHStreamAssembler.Engine`, with the same
-results. The actor does one hop per call. A single-threaded decode loop, or a
+`HTTPStreamAssembler.Engine`, `SSHStreamAssembler.Engine` and
+`StreamAssembler.Engine`, with the same results. The actor does one hop per call. A single-threaded decode loop, or a
 larger engine that wants reassembly inside its own state, uses the engine
 directly with no `await`. The stream engines store a `TCPReassembler.Engine`
 inline, and the sink-style `process(_:into:)` overloads append to an array you

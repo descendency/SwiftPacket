@@ -299,10 +299,7 @@ extension TLSStreamAssembler {
             let now = resolve(nowNanoseconds, nil)
             tcp.flush(force: force, at: now, into: &scratch)
             consumeScratch(now: now, into: &events)
-            let timeout = timeoutNanoseconds
-            states = states.filter {
-                !ReassemblyClock.isIdle(last: $0.value.lastActivity, now: now, timeout: timeout)
-            }
+            dropIdle(now: now)
         }
 
         /// Flushes reassembly and drops idle streams.
@@ -317,7 +314,7 @@ extension TLSStreamAssembler {
             let now = resolve(nowNanoseconds, nil)
             tcp.closeAll(into: &scratch)
             consumeScratch(now: now, into: &events)
-            states.removeAll()
+            finish()
         }
 
         /// Drains all streams at end-of-capture.
@@ -334,21 +331,52 @@ extension TLSStreamAssembler {
             let (now, adjustment) = clock.advance(explicit: explicit, packet: packet)
             if adjustment != .none {
                 tcp.restamp(adjustment, now: now)
-                for index in states.values.indices {
-                    adjustment.apply(to: &states.values[index].lastActivity, now: now)
-                }
+                restamp(adjustment, now: now)
             }
             return now
         }
 
+        /// Handles and then clears the TCP deliveries in `scratch`.
         private mutating func consumeScratch(now: Int64, into events: inout [TLSHandshakeEvent]) {
-            for delivery in scratch {
+            consume(scratch, evicted: tcp.takeEvicted(), now: now, into: &events)
+            scratch.removeAll(keepingCapacity: true)
+        }
+
+        // MARK: Composition (used by `StreamAssembler.Engine`, which has its
+        // own clock and TCP engine, and leaves the ones here unused)
+
+        /// Handles what one call on a TCP engine produced: its deliveries, and
+        /// the streams its cap evicted.
+        mutating func consume(
+            _ deliveries: [TCPSegmentDelivery], evicted: [TCPStreamKey], now: Int64,
+            into events: inout [TLSHandshakeEvent]
+        ) {
+            for delivery in deliveries {
                 handle(delivery, now: now, events: &events)
             }
-            scratch.removeAll(keepingCapacity: true)
             // Keep only streams the TCP engine still tracks: it bounds them,
             // and a stream picked up again after eviction has bytes missing.
-            for stream in tcp.takeEvicted() { states[stream] = nil }
+            for stream in evicted { states[stream] = nil }
+        }
+
+        /// Adjusts every last-activity time after the owning clock jumped.
+        mutating func restamp(_ adjustment: ReassemblyClock.Adjustment, now: Int64) {
+            for index in states.values.indices {
+                adjustment.apply(to: &states.values[index].lastActivity, now: now)
+            }
+        }
+
+        /// Drops the state of streams idle at `now`.
+        mutating func dropIdle(now: Int64) {
+            let timeout = timeoutNanoseconds
+            states = states.filter {
+                !ReassemblyClock.isIdle(last: $0.value.lastActivity, now: now, timeout: timeout)
+            }
+        }
+
+        /// Drops all state at end of capture.
+        mutating func finish() {
+            states.removeAll()
         }
 
         private mutating func handle(_ delivery: TCPSegmentDelivery, now: Int64, events: inout [TLSHandshakeEvent]) {

@@ -195,6 +195,67 @@ _ = time("StackDecoder UDP route hit") {
     }
 }
 
+// MARK: - Threads
+
+// How decoding speeds up with threads. Each thread decodes its own copy of the
+// frame: threads that share one `Data` contend for its reference count, which
+// is a property of the input, not of the decoder. The rate should grow with
+// the thread count, less steeply once the fast cores are all in use.
+final class RateTotal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var total = 0.0
+    func add(_ rate: Double) { lock.withLock { total += rate } }
+    var value: Double { lock.withLock { total } }
+}
+func threadRate(_ threads: Int, _ work: @escaping @Sendable (Int) -> Int) -> Double {
+    let total = RateTotal()
+    DispatchQueue.concurrentPerform(iterations: threads) { _ in
+        // A fixed time, not a fixed count, so slow cores don't hold up the rest.
+        let start = DispatchTime.now().uptimeNanoseconds
+        var now = start
+        var count = 0
+        while now - start < 200_000_000 {
+            if work(5_000) == .min { print("unreachable") }
+            count += 5_000
+            now = DispatchTime.now().uptimeNanoseconds
+        }
+        total.add(Double(count) / Double(now - start) * 1000)
+    }
+    return total.value
+}
+func printScaling(_ label: String, _ work: @escaping @Sendable (Int) -> Int) {
+    let cores = ProcessInfo.processInfo.activeProcessorCount
+    let counts = [1, 2, 4, 8, 16, 32, 64].filter { $0 < cores } + [cores]
+    let rates = counts.map { threads in
+        "\(threads): " + String(format: "%.1f", threadRate(threads, work))
+    }
+    print(label.padding(toLength: 30, withPad: " ", startingAt: 0) + " " + rates.joined(separator: "  "))
+}
+do {
+    let bytes = [UInt8](frame)
+    print("\nMillion packets/sec by number of threads")
+    printScaling("Packet.decode") { count in
+        let input = Data(bytes)
+        var ports = 0
+        for _ in 0..<count {
+            let packet = Packet.decode(input, startingAt: .ethernet, using: .standard)
+            ports &+= Int(packet.layer(TCP.self)?.destinationPort ?? 0)
+        }
+        return ports
+    }
+    printScaling("StackDecoder") { count in
+        let input = Data(bytes)
+        let decoder = StackDecoder()
+        var stack = DecodedStack()
+        var ports = 0
+        for _ in 0..<count {
+            decoder.decode(input, startingAt: .ethernet, into: &stack)
+            ports &+= Int(stack.tcp?.destinationPort ?? 0)
+        }
+        return ports
+    }
+}
+
 // MARK: - Stream reassembly
 
 // Builds an Ethernet/IPv4/TCP frame carrying `payload` at sequence `seq`
@@ -353,6 +414,34 @@ do {
     let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
     print("HTTPStreamAssembler.Engine: \(bodyBytes) body bytes in " + String(format: "%.1f ms", ms))
     sink &+= UInt64(bodyBytes)
+}
+// HTTP and TLS over many concurrent flows: two assemblers that each track every
+// TCP stream, against one `StreamAssembler` that tracks them once.
+do {
+    let configuration = TCPReassembler.Configuration(maximumStreams: 4096)
+    var http = HTTPStreamAssembler.Engine(reassemblerConfiguration: configuration)
+    var tls = TLSStreamAssembler.Engine(reassemblerConfiguration: configuration)
+    var count = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, packet) in flowPackets.enumerated() {
+        let now = 1_600_000_000_000_000_000 + Int64(index) * 1_000_000
+        count += http.process(packet, nowNanoseconds: now).count
+        count += tls.process(packet, nowNanoseconds: now).count
+    }
+    printPerPacket("HTTP + TLS engines flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
+    sink &+= UInt64(count)
+}
+do {
+    var streams = StreamAssembler.Engine(
+        configuration: .init(ssh: nil), reassemblerConfiguration: .init(maximumStreams: 4096))
+    var count = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    for (index, packet) in flowPackets.enumerated() {
+        let now = 1_600_000_000_000_000_000 + Int64(index) * 1_000_000
+        count += streams.process(packet, nowNanoseconds: now).count
+    }
+    printPerPacket("StreamAssembler.Engine flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
+    sink &+= UInt64(count)
 }
 
 // MARK: - Serialization and checksums

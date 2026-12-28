@@ -2,7 +2,7 @@
 
 Audited against [google/gopacket](https://github.com/google/gopacket).
 GoPacket is the core package plus fifteen sub-packages; this compares each
-against SwiftPacket 0.4.3. Priorities are chosen for SwiftPacket's driving
+against SwiftPacket 0.5.0. Priorities are chosen for SwiftPacket's driving
 consumer — a Zeek-style network monitor — where that differs from generic
 parity.
 
@@ -18,7 +18,8 @@ Worth stating first, because parity is not the ceiling:
   decryption or X.509 parser.
 - **Fingerprinting & application stream assemblers**: JA4/JA4S, HASSH/HASSH-Server,
   Community ID v1 (including ICMPv4/v6 pairing), plus stateful
-  `TLSStreamAssembler`, `HTTPStreamAssembler`, and `SSHStreamAssembler` actors.
+  `TLSStreamAssembler`, `HTTPStreamAssembler`, and `SSHStreamAssembler` actors
+  (or `StreamAssembler` for all three over one TCP reassembly).
 - **Memory safety as a tested invariant**: bounds-checked reads that throw,
   never trap, backed by fuzz suites. GoPacket recovers from panics instead.
 - **Structured concurrency**: backpressured `AsyncSequence` capture with
@@ -29,7 +30,7 @@ Worth stating first, because parity is not the ceiling:
 
 ## Feature matrix
 
-| GoPacket component | What it is | SwiftPacket 0.4.3 status |
+| GoPacket component | What it is | SwiftPacket 0.5.0 status |
 |---|---|---|
 | core: Packet/Layer/lazy decode | decode model | ✅ have (`Packet`, `LayerIterator`, `layers(ofType:)`, `lastLayer(_:)`) |
 | core: `DecodeFailure`-style recovery | partial packets survive | ✅ have |
