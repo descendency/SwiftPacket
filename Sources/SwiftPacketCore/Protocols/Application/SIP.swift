@@ -12,6 +12,7 @@ public struct SIP: Layer {
 
     public let kind: Kind
     public let headers: [HTTPHeader]
+    /// The bytes after the headers, up to `Content-Length` if that is present.
     public let body: Data
 
     fileprivate let bytes: Data
@@ -31,16 +32,13 @@ public struct SIPDecoder: LayerDecoder {
     public init() {}
 
     public func decode(_ data: Data) throws -> DecodeResult {
-        let text = String(decoding: data, as: UTF8.self)
-        let separator = "\r\n\r\n"
         let headText: String
-        let bodyData: Data
-        if let range = text.range(of: separator) {
-            headText = String(text[..<range.lowerBound])
-            bodyData = Data(text[range.upperBound...].utf8)
+        var body = Data()
+        if let separator = data.range(of: Data("\r\n\r\n".utf8)) {
+            headText = String(decoding: data[..<separator.lowerBound], as: UTF8.self)
+            body = data[separator.upperBound...]
         } else {
-            headText = text
-            bodyData = Data()
+            headText = String(decoding: data, as: UTF8.self)
         }
 
         let lines = headText.split(separator: "\r\n", omittingEmptySubsequences: false)
@@ -63,12 +61,27 @@ public struct SIPDecoder: LayerDecoder {
 
         var headers: [HTTPHeader] = []
         for line in lines.dropFirst() {
+            // A line starting with a blank continues the header before it
+            // (RFC 3261 §7.3.1).
+            if line.first == " " || line.first == "\t" {
+                if let last = headers.popLast() {
+                    let text = last.value + " " + line.trimmingCharacters(in: .whitespaces)
+                    headers.append(HTTPHeader(name: last.name, value: text.trimmingCharacters(in: .whitespaces)))
+                }
+                continue
+            }
             guard let colon = line.firstIndex(of: ":") else { continue }
             let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
             let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
             if !name.isEmpty { headers.append(HTTPHeader(name: name, value: value)) }
         }
-        let layer = SIP(kind: kind, headers: headers, body: bodyData, bytes: data)
+        let contentLength = headers.first {
+            $0.name.equalsIgnoringASCIICase("content-length") || $0.name.equalsIgnoringASCIICase("l")
+        }
+        if let length = contentLength.flatMap({ Int($0.value) }), length >= 0 {
+            body = body.prefix(length)
+        }
+        let layer = SIP(kind: kind, headers: headers, body: Data(body), bytes: data)
         return DecodeResult(layer: layer, next: .done)
     }
 }

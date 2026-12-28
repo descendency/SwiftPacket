@@ -51,6 +51,19 @@ package enum TLSFixtures {
         return body
     }
 
+    /// A minimal one-cipher ClientHello carrying `extensions` (already encoded).
+    package static func clientHello(
+        version: UInt16 = 0x0303, isDTLS: Bool = false, extensions: [UInt8]
+    ) -> Data {
+        var body: [UInt8] = u16(version)
+        body += [UInt8](repeating: 1, count: 32)
+        body += isDTLS ? [0, 0] : [0]  // session id (and DTLS cookie): empty
+        body += u16(2) + u16(0x1301)
+        body += [1, 0]  // compression: null
+        body += u16(UInt16(extensions.count)) + extensions
+        return Data(body)
+    }
+
     /// A TLS 1.2 ServerHello selecting ECDHE-RSA-AES128-GCM-SHA256 and h2.
     /// JA3S string: `771,49199,16`
     package static func serverHelloBody() -> [UInt8] {
@@ -66,9 +79,10 @@ package enum TLSFixtures {
         return body
     }
 
-    /// A Certificate handshake message carrying the RSA test certificate.
-    package static func certificateBody() -> [UInt8] {
-        let der = Array(X509Fixtures.rsaCertificate)
+    /// A Certificate handshake message carrying one certificate (the RSA test
+    /// certificate by default).
+    package static func certificateBody(_ certificate: Data = X509Fixtures.rsaCertificate) -> [UInt8] {
+        let der = Array(certificate)
         let entry = [UInt8(der.count >> 16), UInt8((der.count >> 8) & 0xFF), UInt8(der.count & 0xFF)] + der
         let total = [UInt8(entry.count >> 16), UInt8((entry.count >> 8) & 0xFF), UInt8(entry.count & 0xFF)]
         return total + entry
@@ -77,6 +91,39 @@ package enum TLSFixtures {
 
 /// Certificate fixtures (formerly statics on `X509Tests`).
 package enum X509Fixtures {
+
+    /// One DER element with a definite length of up to 65,535 bytes.
+    package static func der(_ tag: UInt8, _ content: [UInt8]) -> [UInt8] {
+        if content.count < 128 { return [tag, UInt8(content.count)] + content }
+        return [tag, 0x82, UInt8(content.count >> 8), UInt8(content.count & 0xFF)] + content
+    }
+
+    /// An unsigned certificate (subject CN=leaf.test) built from DER parts.
+    package static func certificate(
+        version: [UInt8] = [2],
+        issuerCommonName: [UInt8] = der(0x0C, Array("ca.test".utf8)),
+        notBefore: [UInt8] = der(0x17, Array("260101000000Z".utf8)),
+        publicKeyInfo: [UInt8]? = nil,
+        extensions: [UInt8] = []
+    ) -> Data {
+        func name(_ value: [UInt8]) -> [UInt8] {
+            let attribute = der(0x30, der(0x06, [0x55, 0x04, 0x03]) + value)
+            return der(0x30, der(0x31, attribute))
+        }
+        let sha256RSA = der(0x06, [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B])
+        let algorithm = der(0x30, sha256RSA)
+        let ed25519 = der(0x30, der(0x30, der(0x06, [0x2B, 0x65, 0x70])) + der(0x03, [0, 1, 2]))
+
+        var tbs = der(0xA0, der(0x02, version))
+        tbs += der(0x02, [1])
+        tbs += algorithm
+        tbs += name(issuerCommonName)
+        tbs += der(0x30, notBefore + der(0x17, Array("270101000000Z".utf8)))
+        tbs += name(der(0x0C, Array("leaf.test".utf8)))
+        tbs += publicKeyInfo ?? ed25519
+        if !extensions.isEmpty { tbs += der(0xA3, der(0x30, extensions)) }
+        return Data(der(0x30, der(0x30, tbs) + algorithm + der(0x03, [0, 0])))
+    }
 
     // A self-signed RSA-2048 certificate generated with OpenSSL:
     //   subject/issuer CN=test.swiftpacket.example, O=SwiftPacket Test, …

@@ -65,7 +65,7 @@ public final class CaptureFileWriter: @unchecked Sendable {
         timestampPrecision: TimestampPrecision = .microsecond,
         interfaceName: String? = nil
     ) throws {
-        FileManager.default.createFile(atPath: url.path, contents: nil)
+        _ = FileManager.default.createFile(atPath: url.path, contents: nil)
         self.handle = try FileHandle(forWritingTo: url)
         self.linkType = linkType
         self.format = format
@@ -142,13 +142,35 @@ public final class CaptureFileWriter: @unchecked Sendable {
         interfaceID: UInt32 = 0,
         comment: String? = nil
     ) throws {
+        try packet.data.withUnsafeBytes { bytes in
+            try write(bytes, info: packet.info, interfaceID: interfaceID, comment: comment)
+        }
+    }
+
+    /// Appends one borrowed packet, without making a ``CapturedPacket`` of it
+    /// first; otherwise like ``write(_:interfaceID:comment:)-(CapturedPacket,_,_)``.
+    /// - Throws: ``CaptureFileWriteError/closed`` after close, or I/O errors.
+    public func write(
+        _ packet: borrowing BorrowedPacketView,
+        interfaceID: UInt32 = 0,
+        comment: String? = nil
+    ) throws {
+        let info = packet.info
+        try packet.withUnsafeBytes { bytes in
+            try write(bytes, info: info, interfaceID: interfaceID, comment: comment)
+        }
+    }
+
+    private func write(
+        _ bytes: UnsafeRawBufferPointer, info: CaptureInfo, interfaceID: UInt32, comment: String?
+    ) throws {
         try append(pcapngOnly: false) { out in
             switch format {
             case .pcap:
-                Self.appendClassicRecord(to: &out, packet, precision: precision)
+                Self.appendClassicRecord(to: &out, bytes, info, precision: precision)
             case .pcapng:
                 Self.appendEnhancedPacket(
-                    to: &out, packet, interfaceID: interfaceID, comment: comment, precision: precision)
+                    to: &out, bytes, info, interfaceID: interfaceID, comment: comment, precision: precision)
             }
         }
     }
@@ -209,14 +231,18 @@ public final class CaptureFileWriter: @unchecked Sendable {
         switch format {
         case .pcap:
             for packet in packets {
-                appendClassicRecord(to: &out, packet, precision: timestampPrecision)
+                packet.data.withUnsafeBytes {
+                    appendClassicRecord(to: &out, $0, packet.info, precision: timestampPrecision)
+                }
             }
         case .pcapng:
             for secrets in decryptionSecrets { appendDecryptionSecrets(to: &out, secrets) }
             if !nameRecords.isEmpty { appendNameResolution(to: &out, nameRecords) }
             for packet in packets {
-                appendEnhancedPacket(
-                    to: &out, packet, interfaceID: 0, comment: nil, precision: timestampPrecision)
+                packet.data.withUnsafeBytes {
+                    appendEnhancedPacket(
+                        to: &out, $0, packet.info, interfaceID: 0, comment: nil, precision: timestampPrecision)
+                }
             }
         }
         return Data(out)
@@ -284,16 +310,18 @@ public final class CaptureFileWriter: @unchecked Sendable {
     // MARK: Classic pcap
 
     private static func appendClassicRecord(
-        to out: inout [UInt8], _ packet: CapturedPacket, precision: TimestampPrecision
+        to out: inout [UInt8], _ bytes: UnsafeRawBufferPointer, _ info: CaptureInfo,
+        precision: TimestampPrecision
     ) {
         let (seconds, subseconds) = ticks(
-            forNanoseconds: packet.info.timestampNanoseconds, precision: precision)
-        let caplen = packet.data.count
-        out.appendLittleEndian(seconds)
-        out.appendLittleEndian(subseconds)
-        out.appendLittleEndian(UInt32(truncatingIfNeeded: caplen))
-        out.appendLittleEndian(UInt32(truncatingIfNeeded: max(caplen, packet.info.originalLength)))
-        out.appendBytes(of: packet.data)
+            forNanoseconds: info.timestampNanoseconds, precision: precision)
+        let header = (
+            seconds.littleEndian, subseconds.littleEndian,
+            UInt32(truncatingIfNeeded: bytes.count).littleEndian,
+            UInt32(truncatingIfNeeded: max(bytes.count, info.originalLength)).littleEndian
+        )
+        withUnsafeBytes(of: header) { out.append(contentsOf: $0) }
+        out.append(contentsOf: bytes)
     }
 
     // MARK: pcapng
@@ -328,6 +356,16 @@ public final class CaptureFileWriter: @unchecked Sendable {
         out.appendPadding(since: start)
     }
 
+    /// `text` in UTF-8, cut at a character boundary if need be: option
+    /// lengths are 16-bit, and one that is too long would wrap.
+    private static func optionText(_ text: String) -> Substring.UTF8View {
+        let limit = 65_532
+        guard text.utf8.count > limit else { return text[...].utf8 }
+        var end = text.utf8.index(text.utf8.startIndex, offsetBy: limit)
+        while end.samePosition(in: text.unicodeScalars) == nil { end = text.utf8.index(before: end) }
+        return text[..<end].utf8
+    }
+
     private static func appendInterfaceDescription(
         to out: inout [UInt8], linkType: LinkType, snapshotLength: UInt32,
         precision: TimestampPrecision, name: String?
@@ -337,7 +375,7 @@ public final class CaptureFileWriter: @unchecked Sendable {
             out.appendLittleEndian(UInt16(0))  // reserved
             out.appendLittleEndian(snapshotLength)
             if let name, !name.isEmpty {
-                appendOption(to: &out, code: 2) { $0.append(contentsOf: name.utf8) }  // if_name
+                appendOption(to: &out, code: 2) { $0.append(contentsOf: optionText(name)) }  // if_name
             }
             // if_tsresol (code 9): 6 = 1e-6, 9 = 1e-9.
             appendOption(to: &out, code: 9) { $0.append(precision == .nanosecond ? 9 : 6) }
@@ -346,30 +384,29 @@ public final class CaptureFileWriter: @unchecked Sendable {
     }
 
     private static func appendEnhancedPacket(
-        to out: inout [UInt8], _ packet: CapturedPacket, interfaceID: UInt32, comment: String?,
-        precision: TimestampPrecision
+        to out: inout [UInt8], _ bytes: UnsafeRawBufferPointer, _ info: CaptureInfo, interfaceID: UInt32,
+        comment: String?, precision: TimestampPrecision
     ) {
         let totalTicks = combinedTicks(
-            forNanoseconds: packet.info.timestampNanoseconds, precision: precision)
-        let caplen = packet.data.count
+            forNanoseconds: info.timestampNanoseconds, precision: precision)
         appendBlock(to: &out, type: 0x0000_0006) { out in
-            out.appendLittleEndian(interfaceID)
-            out.appendLittleEndian(UInt32(totalTicks >> 32))
-            out.appendLittleEndian(UInt32(totalTicks & 0xFFFF_FFFF))
-            out.appendLittleEndian(UInt32(truncatingIfNeeded: caplen))
-            out.appendLittleEndian(UInt32(truncatingIfNeeded: max(caplen, packet.info.originalLength)))
+            let header = (
+                interfaceID.littleEndian,
+                UInt32(totalTicks >> 32).littleEndian,
+                UInt32(totalTicks & 0xFFFF_FFFF).littleEndian,
+                UInt32(truncatingIfNeeded: bytes.count).littleEndian,
+                UInt32(truncatingIfNeeded: max(bytes.count, info.originalLength)).littleEndian
+            )
+            withUnsafeBytes(of: header) { out.append(contentsOf: $0) }
             let start = out.count
-            out.appendBytes(of: packet.data)
+            out.append(contentsOf: bytes)
             out.appendPadding(since: start)
 
             let options = out.count
-            if let comment = comment ?? packet.info.comment, !comment.isEmpty {
-                // Option lengths are 16-bit; a longer comment is cut, not wrapped.
-                appendOption(to: &out, code: 1) {  // opt_comment
-                    $0.append(contentsOf: comment.utf8.prefix(65_532))
-                }
+            if let comment = comment ?? info.comment, !comment.isEmpty {
+                appendOption(to: &out, code: 1) { $0.append(contentsOf: optionText(comment)) }  // opt_comment
             }
-            if let direction = packet.info.direction {
+            if let direction = info.direction {
                 // epb_flags (code 2): bits 0-1 are 1 = inbound, 2 = outbound.
                 appendOption(to: &out, code: 2) {
                     $0.appendLittleEndian(UInt32(direction == .inbound ? 1 : 2))
@@ -382,19 +419,29 @@ public final class CaptureFileWriter: @unchecked Sendable {
     private static func appendNameResolution(to out: inout [UInt8], _ records: [PcapNGNameRecord]) {
         appendBlock(to: &out, type: 0x0000_0004) { out in
             for record in records {
-                // A record is laid out like an option.
+                // A record is laid out like an option, so its length is 16-bit
+                // too: names that do not fit go in more records for the same
+                // address. (No real name is that long by itself; one that is
+                // cannot be stored.)
                 let fields: (type: UInt16, address: [UInt8], names: [String])
                 switch record {
                 case .ipv4(let address, let names): fields = (1, Array(address.bytes), names)
                 case .ipv6(let address, let names): fields = (2, Array(address.bytes), names)
                 }
-                appendOption(to: &out, code: fields.type) { out in
-                    out.append(contentsOf: fields.address)
-                    for name in fields.names {
-                        out.append(contentsOf: name.utf8)
-                        out.append(0)
+                let room = 65_535 - fields.address.count
+                var rest = fields.names.filter { $0.utf8.count < room }[...]
+                repeat {
+                    appendOption(to: &out, code: fields.type) { out in
+                        out.append(contentsOf: fields.address)
+                        var used = 0
+                        while let name = rest.first, used + name.utf8.count + 1 <= room {
+                            out.append(contentsOf: name.utf8)
+                            out.append(0)
+                            used += name.utf8.count + 1
+                            rest.removeFirst()
+                        }
                     }
-                }
+                } while !rest.isEmpty
             }
             out.appendLittleEndian(UInt32(0))  // nrb_record_end
         }

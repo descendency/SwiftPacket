@@ -187,8 +187,38 @@ struct CaptureFileCursor: Sendable {
         let linkType: LinkType
         /// Most bytes captured per packet; 0 means no limit.
         let snapshotLength: UInt32
+        let clock: Clock
+    }
+
+    /// How an interface's timestamps turn into nanoseconds since 1970.
+    private struct Clock: Sendable {
         /// Tick-to-nanosecond conversion from `if_tsresol` (default 1e-6).
-        let resolution: PcapNGTimestampResolution
+        var resolution = PcapNGTimestampResolution.microseconds
+        /// `if_tsoffset`: seconds to add to every timestamp.
+        var offsetSeconds: Int64 = 0
+
+        /// Takes in the options that describe the clock.
+        mutating func read(_ option: BlockOption, bigEndian: Bool) {
+            switch option.code {
+            case 9:  // if_tsresol
+                if let code = option.value.first { resolution = PcapNGTimestampResolution(code: code) }
+            case 14:  // if_tsoffset
+                if let bits = CaptureFileCursor.readUInt64Option(option.value, bigEndian: bigEndian) {
+                    offsetSeconds = Int64(bitPattern: bits)
+                }
+            default: break
+            }
+        }
+
+        /// Saturates at the limits of `Int64`.
+        func nanoseconds(fromTicks ticks: UInt64) -> Int64 {
+            let time = resolution.nanoseconds(fromTicks: ticks)
+            if offsetSeconds == 0 { return time }
+            let (offset, tooLarge) = offsetSeconds.multipliedReportingOverflow(by: 1_000_000_000)
+            let (sum, overflow) = time.addingReportingOverflow(offset)
+            if tooLarge || overflow { return offsetSeconds < 0 ? .min : .max }
+            return sum
+        }
     }
 
     private struct BlockOption {
@@ -244,9 +274,10 @@ struct CaptureFileCursor: Sendable {
             self.reader = EndianReader(data, bigEndian: bigEndian)
             self.classicNanosecondsPerTick = 1_000
             self.linkType = LinkType(rawValue: 1)
-            // Pre-scan initial SHB + leading IDBs (before the first packet block)
-            // so `linkType` is known immediately upon opening the reader.
-            while let peekType = peekBlockType(), peekType == 0x0A0D_0D0A || peekType == 0x0000_0001 {
+            // Read ahead to the first interface block, so that `linkType` is
+            // known as soon as the reader is open. Other blocks (names,
+            // secrets) may come before it; packets cannot.
+            while interfaces.isEmpty, let type = peekBlockType(), !Self.isPacketBlock(type) {
                 if !consumeNonPacketBlock() { break }
             }
             if let first = interfaces.first {
@@ -269,10 +300,15 @@ struct CaptureFileCursor: Sendable {
     /// Locates the next packet and advances past it.
     @inline(__always)
     mutating func nextRecord() -> CapturePacketRecord? {
+        let record: CapturePacketRecord?
         switch format {
-        case .pcap: return nextClassic()
-        case .pcapng: return nextPcapNG()
+        case .pcap: record = nextClassic()
+        case .pcapng: record = nextPcapNG()
         }
+        // The end, or bytes that do not hold a whole record. Stay at the end:
+        // reading on from the middle of a record would invent packets.
+        if record == nil { reader.seek(to: reader.data.count) }
+        return record
     }
 
     // MARK: - Classic pcap
@@ -315,6 +351,10 @@ struct CaptureFileCursor: Sendable {
         return reader.bigEndian ? be : be.byteSwapped
     }
 
+    private static func isPacketBlock(_ type: UInt32) -> Bool { type == 2 || type == 3 || type == 6 }
+
+    /// Reads one block that is not a packet; `false`, without moving, when it
+    /// is damaged.
     private mutating func consumeNonPacketBlock() -> Bool {
         let blockStart = reader.offset
         guard let peeked = peekBlockType() else { return false }
@@ -327,7 +367,10 @@ struct CaptureFileCursor: Sendable {
         guard let blockType = reader.u32(), let blockTotalLength = reader.u32(),
             blockTotalLength >= 12, blockTotalLength % 4 == 0,
             blockStart + Int(blockTotalLength) <= reader.data.count
-        else { return false }
+        else {
+            reader.seek(to: blockStart)
+            return false
+        }
         let bodyLength = Int(blockTotalLength) - 12
 
         switch blockType {
@@ -368,7 +411,10 @@ struct CaptureFileCursor: Sendable {
                 }
             case 0x0000_0006:  // Enhanced Packet Block
                 emitted = Self.parseEnhancedPacket(
-                    &reader, bodyLength: bodyLength, interfaces: interfaces)
+                    &reader, bodyLength: bodyLength, interfaces: interfaces, isObsoleteForm: false)
+            case 0x0000_0002:  // Packet Block, which old files have instead
+                emitted = Self.parseEnhancedPacket(
+                    &reader, bodyLength: bodyLength, interfaces: interfaces, isObsoleteForm: true)
             case 0x0000_0003:  // Simple Packet Block
                 emitted = Self.parseSimplePacket(
                     &reader, bodyLength: bodyLength, interfaces: interfaces)
@@ -392,29 +438,32 @@ struct CaptureFileCursor: Sendable {
             let snapshotLength = reader.u32()
         else { return nil }
 
-        // Options: default timestamp resolution is 1e-6 unless if_tsresol says.
-        var resolution = PcapNGTimestampResolution.microseconds
+        var clock = Clock()
+        let bigEndian = reader.bigEndian
         let optionsConsumed = reader.offset - bodyStart
-        for option in parseOptions(&reader, available: bodyLength - optionsConsumed) {
-            if option.code == 9, let first = option.value.first {  // if_tsresol
-                resolution = PcapNGTimestampResolution(code: first)
-            }
+        forEachOption(&reader, available: bodyLength - optionsConsumed) {
+            clock.read($0, bigEndian: bigEndian)
         }
         return Interface(
             linkType: LinkType(fileValue: Int32(linkTypeValue)),
             snapshotLength: snapshotLength,
-            resolution: resolution)
+            clock: clock)
     }
 
+    /// An Enhanced Packet Block, or the obsolete Packet Block: the same but for
+    /// its first word, which holds a 16-bit interface ID and a drop count.
     private static func parseEnhancedPacket(
-        _ reader: inout EndianReader, bodyLength: Int, interfaces: [Interface]
+        _ reader: inout EndianReader, bodyLength: Int, interfaces: [Interface], isObsoleteForm: Bool
     ) -> CapturePacketRecord? {
         let bodyStart = reader.offset
         guard bodyLength >= 20,
-            let (interfaceID, tsHigh, tsLow, capturedLength, originalLength) = reader.u32x5(),
+            let (firstWord, tsHigh, tsLow, capturedLength, originalLength) = reader.u32x5(),
             Int(capturedLength) <= bodyLength - 20,
             let payload = reader.take(Int(capturedLength))
         else { return nil }
+
+        var interfaceID = firstWord
+        if isObsoleteForm { interfaceID = reader.bigEndian ? firstWord >> 16 : firstWord & 0xFFFF }
 
         // Skip 32-bit alignment padding after packet data, then parse optional EPB options.
         let padding = (4 - Int(capturedLength) % 4) % 4
@@ -423,7 +472,8 @@ struct CaptureFileCursor: Sendable {
         if reader.skip(padding) {
             let consumed = reader.offset - bodyStart
             if consumed < bodyLength {
-                for option in parseOptions(&reader, available: bodyLength - consumed) {
+                let bigEndian = reader.bigEndian
+                forEachOption(&reader, available: bodyLength - consumed) { option in
                     switch option.code {
                     case 1:  // opt_comment
                         let text = String(decoding: option.value, as: UTF8.self)
@@ -433,7 +483,7 @@ struct CaptureFileCursor: Sendable {
                             comment = text
                         }
                     case 2 where option.value.count >= 4:  // epb_flags
-                        var flagReader = EndianReader(option.value, bigEndian: reader.bigEndian)
+                        var flagReader = EndianReader(option.value, bigEndian: bigEndian)
                         if let flags = flagReader.u32() {
                             switch flags & 0x03 {
                             case 1: direction = .inbound
@@ -451,7 +501,7 @@ struct CaptureFileCursor: Sendable {
         let interface = interfaces.indices.contains(Int(interfaceID))
             ? interfaces[Int(interfaceID)] : interfaces.first
         let ticks = UInt64(tsHigh) << 32 | UInt64(tsLow)
-        let nanoseconds = (interface?.resolution ?? .microseconds).nanoseconds(fromTicks: ticks)
+        let nanoseconds = (interface?.clock ?? Clock()).nanoseconds(fromTicks: ticks)
 
         return CapturePacketRecord(
             offset: payload, length: Int(capturedLength),
@@ -557,7 +607,7 @@ struct CaptureFileCursor: Sendable {
 
     private static func parseInterfaceDescription(
         _ reader: inout EndianReader, bodyLength: Int, id: UInt32
-    ) -> (PcapNGInterfaceDescription, PcapNGTimestampResolution)? {
+    ) -> (PcapNGInterfaceDescription, Clock)? {
         guard bodyLength >= 8 else { return nil }
         let bodyStart = reader.offset
         guard let linkTypeValue = reader.u16(),
@@ -568,23 +618,20 @@ struct CaptureFileCursor: Sendable {
         var name: String?
         var desc: String?
         var os: String?
-        var resolution = PcapNGTimestampResolution.microseconds
+        var clock = Clock()
+        let bigEndian = reader.bigEndian
 
         let consumed = reader.offset - bodyStart
-        for option in parseOptions(&reader, available: bodyLength - consumed) {
+        forEachOption(&reader, available: bodyLength - consumed) { option in
             switch option.code {
             case 2:  // if_name
                 name = String(decoding: option.value, as: UTF8.self)
             case 3:  // if_description
                 desc = String(decoding: option.value, as: UTF8.self)
-            case 9:  // if_tsresol
-                if let first = option.value.first {
-                    resolution = PcapNGTimestampResolution(code: first)
-                }
             case 12:  // if_os
                 os = String(decoding: option.value, as: UTF8.self)
             default:
-                break
+                clock.read(option, bigEndian: bigEndian)
             }
         }
         let description = PcapNGInterfaceDescription(
@@ -594,8 +641,8 @@ struct CaptureFileCursor: Sendable {
             name: name,
             description: desc,
             os: os,
-            timestampResolutionSeconds: resolution.secondsPerTick)
-        return (description, resolution)
+            timestampResolutionSeconds: clock.resolution.secondsPerTick)
+        return (description, clock)
     }
 
     private static func readUInt64Option(_ data: Data, bigEndian: Bool) -> UInt64? {
@@ -609,7 +656,7 @@ struct CaptureFileCursor: Sendable {
 
     private static func parseInterfaceStatistics(
         _ reader: inout EndianReader, bodyLength: Int,
-        resolutionByID: [UInt32: PcapNGTimestampResolution]
+        clocksByID: [UInt32: Clock]
     ) -> PcapNGInterfaceStatistics? {
         guard bodyLength >= 12 else { return nil }
         let bodyStart = reader.offset
@@ -619,8 +666,7 @@ struct CaptureFileCursor: Sendable {
         else { return nil }
 
         let ticks = UInt64(tsHigh) << 32 | UInt64(tsLow)
-        let timestampNanoseconds = (resolutionByID[interfaceID] ?? .microseconds)
-            .nanoseconds(fromTicks: ticks)
+        let timestampNanoseconds = (clocksByID[interfaceID] ?? Clock()).nanoseconds(fromTicks: ticks)
 
         var received: UInt64?
         var dropped: UInt64?
@@ -628,14 +674,15 @@ struct CaptureFileCursor: Sendable {
         var osDropped: UInt64?
         var deliveredToUser: UInt64?
 
+        let bigEndian = reader.bigEndian
         let consumed = reader.offset - bodyStart
-        for option in parseOptions(&reader, available: bodyLength - consumed) {
+        forEachOption(&reader, available: bodyLength - consumed) { option in
             switch option.code {
-            case 4: received = readUInt64Option(option.value, bigEndian: reader.bigEndian)
-            case 5: dropped = readUInt64Option(option.value, bigEndian: reader.bigEndian)
-            case 6: filterAccepted = readUInt64Option(option.value, bigEndian: reader.bigEndian)
-            case 7: osDropped = readUInt64Option(option.value, bigEndian: reader.bigEndian)
-            case 8: deliveredToUser = readUInt64Option(option.value, bigEndian: reader.bigEndian)
+            case 4: received = readUInt64Option(option.value, bigEndian: bigEndian)
+            case 5: dropped = readUInt64Option(option.value, bigEndian: bigEndian)
+            case 6: filterAccepted = readUInt64Option(option.value, bigEndian: bigEndian)
+            case 7: osDropped = readUInt64Option(option.value, bigEndian: bigEndian)
+            case 8: deliveredToUser = readUInt64Option(option.value, bigEndian: bigEndian)
             default: break
             }
         }
@@ -669,7 +716,7 @@ struct CaptureFileCursor: Sendable {
         var nameRecords: [PcapNGNameRecord] = []
         var secrets: [PcapNGDecryptionSecrets] = []
         var sectionInterfaceCount: UInt32 = 0
-        var resolutionByID: [UInt32: PcapNGTimestampResolution] = [:]
+        var clocksByID: [UInt32: Clock] = [:]
 
         while r.remaining >= 12 {
             let blockStart = r.offset
@@ -692,21 +739,21 @@ struct CaptureFileCursor: Sendable {
             switch blockType {
             case 0x0A0D_0D0A:  // SHB resets per-section interface ID counter
                 sectionInterfaceCount = 0
-                resolutionByID.removeAll(keepingCapacity: true)
+                clocksByID.removeAll(keepingCapacity: true)
             case 0x0000_0001:  // Interface Description Block
                 if let parsed = parseInterfaceDescription(
                     &r, bodyLength: bodyLength, id: sectionInterfaceCount)
                 {
-                    let (idb, resolution) = parsed
+                    let (idb, clock) = parsed
                     interfaceDescriptions.append(idb)
-                    resolutionByID[idb.id] = resolution
+                    clocksByID[idb.id] = clock
                     sectionInterfaceCount += 1
                 }
             case 0x0000_0004:  // Name Resolution Block
                 nameRecords.append(contentsOf: parseNameResolution(&r, bodyLength: bodyLength))
             case 0x0000_0005:  // Interface Statistics Block
                 if let isb = parseInterfaceStatistics(
-                    &r, bodyLength: bodyLength, resolutionByID: resolutionByID)
+                    &r, bodyLength: bodyLength, clocksByID: clocksByID)
                 {
                     interfaceStatistics.append(isb)
                 }
@@ -735,24 +782,22 @@ struct CaptureFileCursor: Sendable {
         return (full.nameRecords, full.decryptionSecrets)
     }
 
-    /// Parses an options list (code/length/value, 4-byte-padded, terminated by
-    /// code 0) from the current position, strictly bounded to `available` bytes.
-    private static func parseOptions(_ reader: inout EndianReader, available: Int)
-        -> [BlockOption]
-    {
-        guard available >= 4 else { return [] }
-        var options: [BlockOption] = []
+    /// Walks an options list (code/length/value, 4-byte-padded, terminated by
+    /// code 0) from the current position, strictly bounded to `available`
+    /// bytes. The values are slices of the file.
+    private static func forEachOption(
+        _ reader: inout EndianReader, available: Int, _ body: (BlockOption) -> Void
+    ) {
         let end = reader.offset + available
         while reader.offset + 4 <= end {
             guard let code = reader.u16(), let length = reader.u16() else { break }
             if code == 0 { break }  // opt_endofopt
             let len = Int(length)
             guard reader.offset + len <= end, let value = reader.bytes(len) else { break }
-            options.append(BlockOption(code: code, value: Data(value)))
+            body(BlockOption(code: code, value: value))
             let padding = (4 - len % 4) % 4
             guard reader.offset + padding <= end, reader.skip(padding) else { break }
         }
-        return options
     }
 }
 
@@ -760,7 +805,7 @@ struct CaptureFileCursor: Sendable {
 ///
 /// Both classic pcap (either byte order, microsecond or nanosecond
 /// timestamps) and pcapng (Section Header / Interface Description / Enhanced
-/// & Simple Packet blocks, including multi-section byte-order changes) are
+/// & Simple Packet blocks and the obsolete Packet Block, including multi-section byte-order changes) are
 /// supported, with per-interface link types and timestamp resolutions. A
 /// truncated tail is tolerated: whole packets read so far are returned rather
 /// than throwing.

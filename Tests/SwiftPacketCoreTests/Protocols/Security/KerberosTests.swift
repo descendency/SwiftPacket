@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import SwiftPacketCore
+import SwiftPacketTestSupport
 
 @Suite("Kerberos v5 and LDAP v3")
 struct KerberosTests {
@@ -32,5 +33,18 @@ struct KerberosTests {
         let ldap = try #require(LDAPMessage.parse(startTLS))
         #expect(ldap.messageID == 1)
         #expect(ldap.isStartTLS)
+    }
+
+    @Test("versions too large for Int are rejected without trapping")
+    func hugeVersions() {
+        let der = X509Fixtures.der
+        let huge = der(0x02, [UInt8](repeating: 0xFF, count: 8))
+        // pvno is field 1 of the requests and field 0 of everything else.
+        for (tag, field) in [(0x6A, 0xA1), (0x6B, 0xA0), (0x6E, 0xA0), (0x7E, 0xA0)] as [(UInt8, UInt8)] {
+            let message = der(tag, der(0x30, der(field, huge)))
+            #expect(KerberosMessage.parse(Data(message)) == nil)
+        }
+        let bind = der(0x60, huge + der(0x04, []) + der(0x80, []))
+        #expect(LDAPMessage.parse(Data(der(0x30, der(0x02, [1]) + bind))) == nil)
     }
 }

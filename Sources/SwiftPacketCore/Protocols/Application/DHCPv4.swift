@@ -32,7 +32,10 @@ public struct DHCPv4: Layer {
     public let gatewayAddress: IPv4Address
     /// The client hardware address, trimmed to its declared length.
     public let clientHardwareAddress: Data
-    /// All options in order (padding and end markers excluded).
+    /// All options in order (padding and end markers excluded), including
+    /// those that option 52 (overload) places in the `file` and `sname` fields.
+    /// An option split into several parts (RFC 3396) appears once per part;
+    /// ``option(_:)`` joins them.
     public let options: [DHCPOption]
 
     fileprivate let bytes: Data
@@ -89,8 +92,21 @@ public struct DHCPv4: Layer {
         self.bytes = bytes
     }
 
-    /// The first option with the given code.
+    /// The value of the option with the given code. If the option appears more
+    /// than once, the values are joined in order (RFC 3396).
     public func option(_ code: UInt8) -> Data? {
+        guard var value = firstInstance(of: code) else { return nil }
+        var isFirst = true
+        for option in options where option.code == code {
+            if !isFirst { value.append(option.value) }
+            isFirst = false
+        }
+        return value
+    }
+
+    /// For options of a fixed length, which are never split: a repeated one is
+    /// a duplicate.
+    private func firstInstance(of code: UInt8) -> Data? {
         options.first { $0.code == code }?.value
     }
 
@@ -114,16 +130,16 @@ public struct DHCPv4: Layer {
     /// The client MAC, when the hardware address is Ethernet-sized.
     public var clientMAC: MACAddress? { MACAddress(clientHardwareAddress) }
     /// The requested IP address (option 50).
-    public var requestedAddress: IPv4Address? { option(50).flatMap(IPv4Address.init) }
+    public var requestedAddress: IPv4Address? { firstInstance(of: 50).flatMap(IPv4Address.init) }
     /// The server identifier (option 54).
-    public var serverIdentifier: IPv4Address? { option(54).flatMap(IPv4Address.init) }
+    public var serverIdentifier: IPv4Address? { firstInstance(of: 54).flatMap(IPv4Address.init) }
     /// The client hostname (option 12).
     public var hostname: String? {
         option(12).map { String(decoding: $0, as: UTF8.self) }
     }
     /// The lease time in seconds (option 51).
     public var leaseTime: UInt32? {
-        guard let value = option(51), value.count == 4 else { return nil }
+        guard let value = firstInstance(of: 51), value.count == 4 else { return nil }
         var reader = ByteReader(value)
         return try? reader.readUInt32()
     }
@@ -166,18 +182,23 @@ public struct DHCPv4Decoder: LayerDecoder {
         let serverAddress = try reader.readIPv4Address()
         let gatewayAddress = try reader.readIPv4Address()
         let chaddr = try reader.readBytes(16)
-        try reader.skip(64 + 128)  // sname, file (legacy BOOTP fields)
+        let serverName = try reader.readBytes(64)
+        let bootFile = try reader.readBytes(128)
 
         // Options begin after the magic cookie 99.130.83.99.
         var options: [DHCPOption] = []
         if reader.remaining >= 4, try reader.readUInt32() == 0x6382_5363 {
-            while let code = try? reader.readUInt8() {
-                if code == 0 { continue }  // pad
-                if code == 255 { break }  // end
-                guard let length = try? reader.readUInt8(),
-                    let value = try? reader.readBytes(Int(length))
-                else { break }
-                options.append(DHCPOption(code: code, value: value))
+            options = Self.parseOptions(&reader)
+            // Overload: 1 = file, 2 = sname, 3 = both, read in that order
+            // (RFC 2131 §4.1).
+            let overload = options.first { $0.code == 52 }?.value.first ?? 0
+            if overload == 1 || overload == 3 {
+                var fieldReader = ByteReader(bootFile)
+                options += Self.parseOptions(&fieldReader)
+            }
+            if overload == 2 || overload == 3 {
+                var fieldReader = ByteReader(serverName)
+                options += Self.parseOptions(&fieldReader)
             }
         }
 
@@ -197,6 +218,19 @@ public struct DHCPv4Decoder: LayerDecoder {
             bytes: data
         )
         return DecodeResult(layer: layer, next: .done)
+    }
+
+    private static func parseOptions(_ reader: inout ByteReader) -> [DHCPOption] {
+        var options: [DHCPOption] = []
+        while let code = try? reader.readUInt8() {
+            if code == 0 { continue }  // pad
+            if code == 255 { break }  // end
+            guard let length = try? reader.readUInt8(),
+                let value = try? reader.readBytes(Int(length))
+            else { break }
+            options.append(DHCPOption(code: code, value: value))
+        }
+        return options
     }
 }
 
@@ -227,10 +261,15 @@ extension DHCPv4: SerializableLayer {
         if !self.options.isEmpty {
             writer.writeUInt32(0x6382_5363)  // DHCP magic cookie
             for opt in self.options {
-                let val = opt.value.prefix(255)
-                writer.writeUInt8(opt.code)
-                writer.writeUInt8(UInt8(val.count))
-                writer.writeBytes(val)
+                // A value over 255 bytes is split into several options (RFC 3396).
+                var rest = opt.value
+                repeat {
+                    let part = rest.prefix(255)
+                    writer.writeUInt8(opt.code)
+                    writer.writeUInt8(UInt8(part.count))
+                    writer.writeBytes(part)
+                    rest = rest.dropFirst(255)
+                } while !rest.isEmpty
             }
             writer.writeUInt8(255)  // end option
         }

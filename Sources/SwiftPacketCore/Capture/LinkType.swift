@@ -56,13 +56,19 @@ extension LinkType {
     /// from the `DLT_*` value libpcap reports for them at run time. DLT values
     /// this low were assigned differently by different systems, so files use a
     /// neutral number instead. Everything else is the same in both.
-    private static let fileNumbers: [(dlt: Int32, file: Int32)] = [
-        (11, 100),  // ATM_RFC1483
-        (12, 101),  // RAW
-        (15, 102),  // SLIP_BSDOS
-        (16, 103),  // PPP_BSDOS
-        (19, 106),  // ATM_CLIP
-    ]
+    private static let fileNumbers: [(dlt: Int32, file: Int32)] = {
+        var numbers: [(dlt: Int32, file: Int32)] = [
+            (11, 100),  // ATM_RFC1483
+            (12, 101),  // RAW
+            (15, 102),  // SLIP_BSDOS
+            (16, 103),  // PPP_BSDOS
+            (19, 106),  // ATM_CLIP
+        ]
+        #if canImport(Darwin)
+            numbers.append((18, 246))  // PFSYNC
+        #endif
+        return numbers
+    }()
 
     /// The link type for a number read from a pcap header or a pcapng
     /// interface block, translated the way libpcap does.

@@ -205,9 +205,21 @@ public struct Dot11: Layer {
 
 /// Decodes an 802.11 MAC header. Control frames carry 1–2 addresses;
 /// management and data frames carry 3 addresses (+ 4th for WDS, + QoS control
-/// for QoS data). Unprotected non-null data frames route to the LLC decoder.
+/// for QoS data, + HT control when flagged). Unprotected non-null data frames
+/// route to the LLC decoder, except A-MSDUs and fragments after the first,
+/// which do not start with an LLC header.
 public struct Dot11Decoder: LayerDecoder {
-    public init() {}
+    /// Whether data frames are padded between header and payload, so that the
+    /// payload starts at a multiple of four bytes.
+    private let isPadded: Bool
+
+    public init() {
+        self.init(isPadded: false)
+    }
+
+    init(isPadded: Bool) {
+        self.isPadded = isPadded
+    }
 
     public func decode(_ data: Data) throws -> DecodeResult {
         var reader = ByteReader(data)
@@ -226,9 +238,11 @@ public struct Dot11Decoder: LayerDecoder {
         var address4: MACAddress?
         var qosControl: UInt16?
         if frameType == 1 {
-            // Control frames with TA (RTS=11, PS-Poll=10, BAR=8, BA=9, CF-End=14/15).
-            if subtype == 8 || subtype == 9 || subtype == 10 || subtype == 11 || subtype == 14 || subtype == 15 {
-                address2 = try? reader.readMACAddress()
+            // Control frames with TA (Trigger=2, Beamforming Report Poll=4, NDP
+            // Announcement=5, BAR=8, BA=9, PS-Poll=10, RTS=11, CF-End=14/15).
+            switch subtype {
+            case 2, 4, 5, 8, 9, 10, 11, 14, 15: address2 = try? reader.readMACAddress()
+            default: break
             }
         } else {
             address2 = try? reader.readMACAddress()
@@ -239,6 +253,13 @@ public struct Dot11Decoder: LayerDecoder {
             }
             if frameType == 2 && subtype & 0x08 != 0 {
                 qosControl = try? reader.readUInt16LE()
+            }
+            // The +HTC bit: in non-QoS data frames it means strict ordering.
+            if frameControl & 0x8000 != 0, frameType == 0 || qosControl != nil {
+                try? reader.skip(4)  // HT Control
+            }
+            if isPadded, frameType == 2 {
+                try? reader.skip((4 - reader.bytesRead % 4) % 4)
             }
         }
 
@@ -256,7 +277,10 @@ public struct Dot11Decoder: LayerDecoder {
         }
         // Only unprotected, non-null data frames carry plaintext 802.2 LLC/SNAP.
         let isNullData = (subtype == 4 || subtype == 12)
-        let next: LayerType = (layer.isData && !layer.isProtected && !isNullData) ? .llc : .payload
+        let isAMSDU = (qosControl ?? 0) & 0x0080 != 0
+        let isLaterFragment = (layer.fragmentNumber ?? 0) != 0
+        let startsWithLLC = !isNullData && !isAMSDU && !isLaterFragment
+        let next: LayerType = (layer.isData && !layer.isProtected && startsWithLLC) ? .llc : .payload
         return DecodeResult(layer: layer, next: .next(next, payload))
     }
 }

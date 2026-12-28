@@ -16,7 +16,7 @@ public struct PFLog: Layer {
     public let interfaceName: String
     /// The rule number that matched.
     public let ruleNumber: UInt32
-    /// 0 = inbound, 1 = outbound (pf's PF_IN/PF_OUT).
+    /// 1 = inbound, 2 = outbound (pf's PF_IN/PF_OUT).
     public let direction: UInt8
     public let payload: Data
 
@@ -51,14 +51,25 @@ public struct PFLogDecoder: LayerDecoder {
         let ruleNumber = try reader.readUInt32()
 
         // Everything past the rule number varies by pf vintage; trust the
-        // declared length for where the payload begins. The direction byte
-        // sits third from the end of the fixed header on modern layouts.
+        // declared length for where the payload begins.
         guard length >= reader.bytesRead, length <= data.count else {
             throw DecodingError.malformed("pflog header length \(length)")
         }
+        // pf does not count the padding that aligns the header to four bytes
+        // (it declares 61 for a 64-byte header).
+        let headerLength = min((length + 3) & ~3, data.count)
         let base = data.startIndex
-        let direction: UInt8 = length >= 4 ? data[base + length - 4] : 0
-        let payload = data[(base + length)..<data.endIndex]
+        // The direction byte follows the user and process ids, which the
+        // oldest layout (48 bytes) lacks.
+        let direction: UInt8
+        if length > 60 {
+            direction = data[base + 60]
+        } else if length > 44 {
+            direction = data[base + 44]
+        } else {
+            direction = 0
+        }
+        let payload = data[(base + headerLength)..<data.endIndex]
 
         let interfaceName = String(
             decoding: nameBytes.prefix(while: { $0 != 0 }), as: UTF8.self)
@@ -71,7 +82,7 @@ public struct PFLogDecoder: LayerDecoder {
             ruleNumber: ruleNumber,
             direction: direction,
             payload: payload,
-            header: data.prefix(length)
+            header: data.prefix(headerLength)
         )
 
         if payload.isEmpty {

@@ -252,4 +252,14 @@ struct VRRPTests: RawIPv4Building {
         #expect(!crafted.isChecksumValid)
         #expect(!crafted.isChecksumValid(source: Self.source6, destination: Self.group6))
     }
+
+    @Test("messages with more than 64 addresses decode whole")
+    func manyAddresses() throws {
+        let addresses = (0..<255).map { IPv4Address(10, 0, 0, UInt8($0)) }
+        let wire = try serializeLayers([VRRP(version: 3, virtualRouterID: 1, addresses: addresses)])
+        let decoded = try #require(try VRRPDecoder().decode(wire).layer as? VRRP)
+        #expect(decoded.addresses == addresses)
+        #expect(decoded.isChecksumValid)
+        #expect(try serializeLayers([decoded]) == wire)
+    }
 }

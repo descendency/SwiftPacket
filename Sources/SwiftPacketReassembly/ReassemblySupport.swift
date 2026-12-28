@@ -29,6 +29,163 @@ public enum PacketBufferOwnership: Sendable, Hashable {
     case borrowed
 }
 
+// MARK: - Input
+
+/// What the engines need of a packet that carries TCP. Holds the few fields
+/// they read, not the whole layer, which costs several times as much to copy.
+struct TCPInput {
+    let stream: TCPStreamKey
+    /// `stream`, as the tables' key.
+    let address: StreamAddress
+    let sequenceNumber: UInt32
+    let payload: Data
+    let syn: Bool
+    let ack: Bool
+    let fin: Bool
+    let rst: Bool
+    /// How many bytes at the end of the payload the capture cut off. Looked up
+    /// only for a FIN, whose place in the stream it moves: after any other
+    /// segment the next one shows what is missing.
+    let uncaptured: Int
+
+    /// `nil` when `packet` has no TCP layer.
+    init?(_ packet: Packet) {
+        // In a tunnel the ports belong to the addresses of the inner packet.
+        guard let tcp = packet.layer(TCP.self), let flow = packet.pairedFlow, let transport = flow.transport,
+            let address = StreamAddress(network: flow.network, transport: transport)
+        else { return nil }
+        self.init(tcp, flow.network, transport, address, uncaptured: tcp.fin ? Self.uncaptured(in: packet) : 0)
+    }
+
+    /// `nil` when `stack` has no TCP layer.
+    @inline(__always)
+    init?(_ stack: DecodedStack) {
+        guard let segment = stack.tcpSegment else { return nil }
+        address = StreamAddress(
+            segment.source, segment.destination,
+            ports: UInt32(segment.sourcePort) << 16 | UInt32(segment.destinationPort), isIPv6: segment.isIPv6)
+        stream = TCPStreamKey(
+            network: segment.isIPv6
+                ? Flow(
+                    source: Endpoint(IPv6Address(high: segment.source.high, low: segment.source.low)),
+                    destination: Endpoint(IPv6Address(high: segment.destination.high, low: segment.destination.low)))
+                : Flow(
+                    source: Endpoint(IPv4Address(rawValue: UInt32(truncatingIfNeeded: segment.source.low))),
+                    destination: Endpoint(IPv4Address(rawValue: UInt32(truncatingIfNeeded: segment.destination.low)))),
+            transport: Flow(
+                source: Endpoint(port: segment.sourcePort), destination: Endpoint(port: segment.destinationPort)))
+        sequenceNumber = segment.sequenceNumber
+        payload = segment.payload
+        syn = segment.flags.contains(.syn)
+        ack = segment.flags.contains(.ack)
+        fin = segment.flags.contains(.fin)
+        rst = segment.flags.contains(.rst)
+        uncaptured = segment.uncaptured
+    }
+
+    @inline(__always)
+    private init(
+        _ tcp: borrowing TCP, _ network: Flow, _ transport: Flow, _ address: StreamAddress, uncaptured: Int
+    ) {
+        self.stream = TCPStreamKey(network: network, transport: transport)
+        self.address = address
+        self.sequenceNumber = tcp.sequenceNumber
+        self.payload = tcp.payload
+        self.syn = tcp.syn
+        self.ack = tcp.ack
+        self.fin = tcp.fin
+        self.rst = tcp.rst
+        self.uncaptured = uncaptured
+    }
+
+    /// The same for the IP header right before the TCP layer.
+    private static func uncaptured(in packet: Packet) -> Int {
+        var missing = 0
+        for layer in packet.layers {
+            if let ip = cast(layer, to: IPv4.self) { missing = ip.uncapturedBytes }
+            if let ip = cast(layer, to: IPv6.self) { missing = ip.uncapturedBytes }
+            if layer is TCP { break }
+        }
+        return missing
+    }
+}
+
+/// The addresses and ports of one direction of a conversation as plain words:
+/// what tables that are searched for every packet use as their key. Comparing,
+/// hashing and copying one takes a few instructions, where a pair of ``Flow``s
+/// goes through four enums.
+struct StreamAddress: Hashable, Sendable {
+    /// An IPv4 address is the low half of `low`.
+    private let sourceHigh: UInt64
+    private let sourceLow: UInt64
+    private let destinationHigh: UInt64
+    private let destinationLow: UInt64
+    /// Source port first.
+    private let ports: UInt32
+    private let isIPv6: Bool
+
+    fileprivate init(
+        _ source: (high: UInt64, low: UInt64), _ destination: (high: UInt64, low: UInt64), ports: UInt32, isIPv6: Bool
+    ) {
+        sourceHigh = source.high
+        sourceLow = source.low
+        destinationHigh = destination.high
+        destinationLow = destination.low
+        self.ports = ports
+        self.isIPv6 = isIPv6
+    }
+
+    /// `nil` unless the flows are between IP addresses of one version, and
+    /// between ports.
+    init?(network: Flow, transport: Flow) {
+        guard let source = network.source.ipWords, let destination = network.destination.ipWords,
+            source.isIPv6 == destination.isIPv6,
+            let sourcePort = transport.source.port, let destinationPort = transport.destination.port
+        else { return nil }
+        self.init(
+            (source.high, source.low), (destination.high, destination.low),
+            ports: UInt32(sourcePort) << 16 | UInt32(destinationPort), isIPv6: source.isIPv6)
+    }
+
+    /// The other direction.
+    var reversed: StreamAddress {
+        StreamAddress(
+            (destinationHigh, destinationLow), (sourceHigh, sourceLow), ports: ports << 16 | ports >> 16,
+            isIPv6: isIPv6)
+    }
+
+    /// The same value for both directions.
+    var connection: StreamAddress {
+        let isOrdered =
+            (sourceHigh, sourceLow, ports >> 16) <= (destinationHigh, destinationLow, ports & 0xFFFF)
+        return isOrdered ? self : reversed
+    }
+
+    static func == (a: StreamAddress, b: StreamAddress) -> Bool {
+        let source = (a.sourceHigh ^ b.sourceHigh) | (a.sourceLow ^ b.sourceLow)
+        let destination = (a.destinationHigh ^ b.destinationHigh) | (a.destinationLow ^ b.destinationLow)
+        let difference: UInt64 = source | destination | UInt64(a.ports ^ b.ports)
+        return difference == 0 && a.isIPv6 == b.isIPv6
+    }
+
+    func hash(into hasher: inout Hasher) {
+        if isIPv6 {
+            hasher.combine(sourceHigh)
+            hasher.combine(sourceLow)
+            hasher.combine(destinationHigh)
+            hasher.combine(destinationLow)
+        } else {
+            hasher.combine(sourceLow << 32 | destinationLow)
+        }
+        hasher.combine(ports)
+    }
+}
+
+extension TCPStreamKey {
+    /// This key as plain words; `nil` for one that no packet can have.
+    var address: StreamAddress? { StreamAddress(network: network, transport: transport) }
+}
+
 // MARK: - Time
 
 /// The time source shared by every reassembly engine.
@@ -168,11 +325,14 @@ struct ReassemblyClock: Sendable {
 /// (an intrusive doubly linked list over a slab of nodes), so the oldest
 /// entry can be found and removed in O(1).
 ///
-/// Engines use it as "ordered by last activity": every touch is a ``take(_:)``
-/// followed by ``append(_:_:)``, which moves the entry to the newest end, and
-/// because an engine's clock never goes backwards the list order is also the
-/// order of the entries' last-activity times. Cap eviction is then O(1) and an
-/// idle sweep stops at the first entry that is still active.
+/// Engines use it as "ordered by last activity": every use of an entry is a
+/// ``touch(_:)``, which moves it to the newest end, and because an engine's
+/// clock never goes backwards the list order is also the order of the entries'
+/// last-activity times. Cap eviction is then O(1) and an idle sweep stops at
+/// the first entry that is still active.
+///
+/// An entry keeps its slot until it is removed, so one hash lookup
+/// (``slot(for:)``) is enough to read, change in place and touch it.
 struct LRUTable<Key: Hashable, Value> {
     fileprivate struct Node {
         var key: Key?
@@ -192,24 +352,30 @@ struct LRUTable<Key: Hashable, Value> {
     var count: Int { slots.count }
     var isEmpty: Bool { slots.isEmpty }
 
-    /// The value for `key`, without changing its position.
-    func peek(_ key: Key) -> Value? {
-        guard let slot = slots[key] else { return nil }
-        return nodes[slot].value
+    /// Where the entry for `key` is, valid until that entry is removed.
+    @inline(__always)
+    func slot(for key: Key) -> Int? { slots[key] }
+
+    /// The value in an occupied slot. Changes happen in place.
+    subscript(slot: Int) -> Value {
+        @inline(__always) _read { yield nodes[slot].value! }
+        @inline(__always) _modify { yield &nodes[slot].value! }
     }
 
-    /// Removes `key` and returns its value (uniquely referenced, so it can be
-    /// mutated in place and appended back).
-    mutating func take(_ key: Key) -> Value? {
-        guard let slot = slots.removeValue(forKey: key) else { return nil }
-        return release(slot)
+    /// The key in an occupied slot.
+    func key(at slot: Int) -> Key { nodes[slot].key! }
+
+    /// Makes the entry in `slot` the newest.
+    mutating func touch(_ slot: Int) {
+        if slot == newestSlot { return }
+        unlink(slot)
+        link(slot)
     }
 
-    /// Inserts `value` as the newest entry, replacing (and moving) any
-    /// existing entry for `key`.
-    mutating func append(_ key: Key, _ value: Value) {
-        if let existing = slots.removeValue(forKey: key) { _ = release(existing) }
-        let node = Node(key: key, value: value, older: newestSlot, newer: -1)
+    /// Inserts an entry for a key that has none, as the newest.
+    @discardableResult
+    mutating func insert(_ key: Key, _ value: Value) -> Int {
+        let node = Node(key: key, value: value, older: -1, newer: -1)
         let slot: Int
         if let free = freeSlots.popLast() {
             slot = free
@@ -218,36 +384,49 @@ struct LRUTable<Key: Hashable, Value> {
             slot = nodes.count
             nodes.append(node)
         }
-        if newestSlot >= 0 { nodes[newestSlot].newer = slot } else { oldestSlot = slot }
-        newestSlot = slot
+        link(slot)
         slots[key] = slot
+        return slot
     }
 
-    /// Applies `body` to the oldest entry, if any.
-    func withOldest<R>(_ body: (Key, Value) -> R) -> R? {
-        guard oldestSlot >= 0, let key = nodes[oldestSlot].key, let value = nodes[oldestSlot].value
-        else { return nil }
-        return body(key, value)
-    }
-
-    /// Removes and returns the oldest entry.
+    /// Removes the entry in `slot` and returns its value.
     @discardableResult
-    mutating func removeOldest() -> (key: Key, value: Value)? {
-        guard oldestSlot >= 0, let key = nodes[oldestSlot].key else { return nil }
-        let slot = slots.removeValue(forKey: key)!
-        return (key, release(slot)!)
+    mutating func remove(at slot: Int) -> Value {
+        slots.removeValue(forKey: nodes[slot].key!)
+        return release(slot)!
     }
 
-    /// Every key, oldest first.
-    func keysOldestFirst() -> [Key] {
-        var keys: [Key] = []
-        keys.reserveCapacity(slots.count)
+    /// Removes the entry for `key`, if there is one.
+    mutating func remove(_ key: Key) {
+        guard !slots.isEmpty, let slot = slots.removeValue(forKey: key) else { return }
+        _ = release(slot)
+    }
+
+    /// Inserts `value` as the newest entry, replacing (and moving) any
+    /// existing entry for `key`.
+    mutating func append(_ key: Key, _ value: Value) {
+        if let existing = slots.removeValue(forKey: key) { _ = release(existing) }
+        insert(key, value)
+    }
+
+    /// Where the oldest entry is.
+    var oldest: Int? { oldestSlot >= 0 ? oldestSlot : nil }
+
+    /// Removes the oldest entry, if there is one.
+    mutating func removeOldest() {
+        if oldestSlot >= 0 { remove(at: oldestSlot) }
+    }
+
+    /// Every occupied slot, oldest first.
+    func slotsOldestFirst() -> [Int] {
+        var found: [Int] = []
+        found.reserveCapacity(slots.count)
         var slot = oldestSlot
         while slot >= 0 {
-            keys.append(nodes[slot].key!)
+            found.append(slot)
             slot = nodes[slot].newer
         }
-        return keys
+        return found
     }
 
     /// Mutates every value in place, without changing the order.
@@ -268,16 +447,71 @@ struct LRUTable<Key: Hashable, Value> {
     }
 
     private mutating func release(_ slot: Int) -> Value? {
-        let older = nodes[slot].older
-        let newer = nodes[slot].newer
-        if older >= 0 { nodes[older].newer = newer } else { oldestSlot = newer }
-        if newer >= 0 { nodes[newer].older = older } else { newestSlot = older }
+        unlink(slot)
         let value = nodes[slot].value
         nodes[slot] = Node(key: nil, value: nil, older: -1, newer: -1)
         freeSlots.append(slot)
         return value
     }
+
+    /// Takes `slot` out of the list.
+    private mutating func unlink(_ slot: Int) {
+        let older = nodes[slot].older
+        let newer = nodes[slot].newer
+        if older >= 0 { nodes[older].newer = newer } else { oldestSlot = newer }
+        if newer >= 0 { nodes[newer].older = older } else { newestSlot = older }
+    }
+
+    /// Puts `slot` at the newest end of the list.
+    private mutating func link(_ slot: Int) {
+        nodes[slot].older = newestSlot
+        nodes[slot].newer = -1
+        if newestSlot >= 0 { nodes[newestSlot].newer = slot } else { oldestSlot = slot }
+        newestSlot = slot
+    }
 }
 
 extension LRUTable: Sendable where Key: Sendable, Value: Sendable {}
 extension LRUTable.Node: Sendable where Key: Sendable, Value: Sendable {}
+
+// MARK: - State beside a table
+
+/// What an engine built on ``TCPReassembler/Engine`` knows about each stream,
+/// kept at the slot the TCP engine keeps the stream in
+/// (`TCPSegmentDelivery.slot`), so finding it takes no hashing.
+///
+/// The TCP engine reports every slot it gives up, as a delivery with `isEnd`
+/// or as an eviction, before the slot can hold another stream.
+struct SlotTable<State> {
+    /// By slot, to be changed in place.
+    var states: [State?] = []
+    /// How many slots hold state.
+    private(set) var count = 0
+
+    /// Whether `slot` holds state.
+    @inline(__always)
+    func contains(_ slot: Int) -> Bool { slot < states.count && states[slot] != nil }
+
+    /// Puts `state` in `slot`, in place of what is there.
+    mutating func insert(_ state: State, at slot: Int) {
+        while slot >= states.count { states.append(nil) }
+        if states[slot] == nil { count += 1 }
+        states[slot] = state
+    }
+
+    /// Empties `slot`.
+    @discardableResult
+    mutating func remove(at slot: Int) -> State? {
+        guard contains(slot) else { return nil }
+        count -= 1
+        defer { states[slot] = nil }
+        return states[slot]
+    }
+
+    mutating func removeAll() {
+        states.removeAll()
+        count = 0
+    }
+}
+
+extension SlotTable: Sendable where State: Sendable {}

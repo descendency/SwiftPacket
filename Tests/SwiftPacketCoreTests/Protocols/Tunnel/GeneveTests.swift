@@ -37,4 +37,19 @@ struct GeneveTests: DocumentationAddresses {
         #expect(packet.layers(ofType: IPv4.self).count == 2)
         #expect(packet.lastLayer(UDP.self)?.destinationPort == 2000)
     }
+
+    @Test("options too long for their length fields throw instead of being mislabeled")
+    func oversizeOptions() throws {
+        func wire(optionBytes: [Int]) throws -> Data {
+            let options = optionBytes.map { GeneveOption(optionClass: 1, type: 1, value: Data(count: $0)) }
+            return try serializeLayers([Geneve(vni: 1, options: options)])
+        }
+        #expect(throws: SerializationError.valueTooLarge(.geneve, field: "option length")) {
+            try wire(optionBytes: [128])
+        }
+        #expect(throws: SerializationError.valueTooLarge(.geneve, field: "options length")) {
+            try wire(optionBytes: [124, 124])
+        }
+        #expect(try wire(optionBytes: [124, 120]).count == 8 + 252)
+    }
 }

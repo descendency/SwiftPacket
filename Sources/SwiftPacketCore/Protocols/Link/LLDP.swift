@@ -145,7 +145,7 @@ public struct LLDPDecoder: LayerDecoder {
 
             switch type {
             case 1:
-                if let sub = value.first, let id = Self.identifier(value) {
+                if let sub = value.first, let id = Self.identifier(value, macSubtype: 4) {
                     chassisIDSubtype = sub
                     chassisID = id
                     typedTLVs.append(.chassisID(subtype: sub, value: id))
@@ -153,7 +153,7 @@ public struct LLDPDecoder: LayerDecoder {
                     typedTLVs.append(.unknown(type: type, value: value))
                 }
             case 2:
-                if let sub = value.first, let id = Self.identifier(value) {
+                if let sub = value.first, let id = Self.identifier(value, macSubtype: 3) {
                     portIDSubtype = sub
                     portID = id
                     typedTLVs.append(.portID(subtype: sub, value: id))
@@ -267,12 +267,12 @@ public struct LLDPDecoder: LayerDecoder {
     }
 
     /// Chassis/port id TLVs: subtype byte, then a value whose rendering
-    /// depends on it. Subtype 4 (chassis) / 3 (port) are MAC addresses; the
-    /// rest are effectively text.
-    private static func identifier(_ value: Data) -> String? {
+    /// depends on it. `macSubtype` (4 for a chassis, 3 for a port) is a MAC
+    /// address; the rest are effectively text.
+    private static func identifier(_ value: Data, macSubtype: UInt8) -> String? {
         guard let subtype = value.first else { return nil }
         let body = value.dropFirst()
-        if (subtype == 4 || subtype == 3), let mac = MACAddress(body) {
+        if subtype == macSubtype, let mac = MACAddress(body) {
             return mac.description
         }
         return String(decoding: body, as: UTF8.self)

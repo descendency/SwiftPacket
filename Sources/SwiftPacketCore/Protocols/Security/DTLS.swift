@@ -26,7 +26,7 @@ public struct DTLSRecord: Sendable {
 
 /// Decoded DTLS 1.2 / 1.3 records and plaintext handshake messages (RFC 6347 /
 /// RFC 9147), reusing ``TLSClientHello`` and ``TLSServerHello`` with
-/// ``JA4Transport/dtls`` fingerprinting (`d12...` / `d13...`).
+/// ``JA4Transport/dtls`` fingerprinting (`dd2...` / `dd3...`).
 public struct DTLS: Layer {
     public static let layerType = LayerType.dtls
 
@@ -45,10 +45,10 @@ public struct DTLS: Layer {
     /// The SNI hostname from the ClientHello, if present.
     public var serverName: String? { clientHello?.serverName }
 
-    /// The DTLS JA4 client fingerprint (`d12d...` / `d13d...`), if a ClientHello was parsed.
+    /// The DTLS JA4 client fingerprint (`dd2d...` / `dd3d...`), if a ClientHello was parsed.
     public var ja4: String? { clientHello?.ja4(transport: .dtls) }
 
-    /// The DTLS JA4S server fingerprint (`d12...` / `d13...`), if a ServerHello was parsed.
+    /// The DTLS JA4S server fingerprint (`dd2...` / `dd3...`), if a ServerHello was parsed.
     public var ja4s: String? { serverHello?.ja4s(transport: .dtls) }
 }
 
@@ -78,35 +78,44 @@ public struct DTLSDecoder: LayerDecoder {
         try DTLSDecoder().decodeValue(data)
     }
 
+    /// The fragments of one handshake message. The length a header claims is
+    /// not trusted: no memory is reserved for it until that many bytes arrived.
     private struct HandshakeReassembly {
         let msgType: UInt8
         let totalLength: Int
-        var buffer: [UInt8]
-        var received: [Bool]
-        var coveredCount = 0
+        private var fragments: [(offset: Int, bytes: Data)] = []
+        private var receivedCount = 0
 
         init(msgType: UInt8, totalLength: Int) {
             self.msgType = msgType
             self.totalLength = totalLength
-            self.buffer = [UInt8](repeating: 0, count: totalLength)
-            self.received = [Bool](repeating: false, count: totalLength)
         }
 
         mutating func add(offset: Int, fragment: Data) {
-            let base = fragment.startIndex
-            let count = fragment.count
-            guard offset >= 0, offset + count <= totalLength else { return }
-            for i in 0..<count {
-                let pos = offset + i
-                if !received[pos] {
-                    received[pos] = true
-                    coveredCount += 1
-                }
-                buffer[pos] = fragment[base + i]
-            }
+            guard !fragment.isEmpty, offset + fragment.count <= totalLength else { return }
+            fragments.append((offset, fragment))
+            receivedCount += fragment.count
         }
 
-        var isComplete: Bool { coveredCount == totalLength }
+        /// The message body, or `nil` while any of it is missing.
+        func assembled() -> Data? {
+            guard receivedCount >= totalLength else { return nil }
+            if fragments.count == 1 { return Data(fragments[0].bytes) }
+
+            var covered = 0
+            for fragment in fragments.sorted(by: { $0.offset < $1.offset }) {
+                guard fragment.offset <= covered else { return nil }
+                covered = max(covered, fragment.offset + fragment.bytes.count)
+            }
+            guard covered == totalLength else { return nil }
+
+            var body = Data(count: totalLength)
+            for fragment in fragments {  // where they overlap, the last to arrive wins
+                let end = fragment.offset + fragment.bytes.count
+                body.replaceSubrange(fragment.offset..<end, with: fragment.bytes)
+            }
+            return body
+        }
     }
 
     public func decode(_ data: Data) throws -> DecodeResult {
@@ -119,10 +128,19 @@ public struct DTLSDecoder: LayerDecoder {
         var records: [DTLSRecord] = []
         var alerts: [TLSAlert] = []
         var truncated = false
+        var protectedRecordsFollow = false
+        var consumed = 0
         var handshakeFragments: [UInt16: HandshakeReassembly] = [:]
         var handshakeOrder: [UInt16] = []
 
         while reader.remaining >= 13 {
+            // DTLS 1.3 encrypts records under a different header, whose first
+            // byte is 001xxxxx (RFC 9147 §4). They can share a datagram with
+            // plaintext ones and hold nothing to parse.
+            if !records.isEmpty, try reader.peekUInt8() & 0xE0 == 0x20 {
+                protectedRecordsFollow = true
+                break
+            }
             let contentType = try reader.readUInt8()
             let version = try reader.readUInt16()
             let epoch = try reader.readUInt16()
@@ -158,6 +176,7 @@ public struct DTLSDecoder: LayerDecoder {
                     sequenceNumber: sequenceNumber,
                     declaredLength: declaredLength,
                     fragment: fragment))
+            consumed = reader.bytesRead
 
             if contentType == 21, fragment.count == 2 {
                 let b = fragment.startIndex
@@ -195,7 +214,7 @@ public struct DTLSDecoder: LayerDecoder {
         if records.isEmpty {
             throw DecodingError.insufficientBytes(needed: 13, available: reader.remaining)
         }
-        if !reader.isAtEnd { truncated = true }
+        if !reader.isAtEnd && !protectedRecordsFollow { truncated = true }
 
         var clientHello: TLSClientHello?
         var serverHello: TLSServerHello?
@@ -203,11 +222,10 @@ public struct DTLSDecoder: LayerDecoder {
 
         for seq in handshakeOrder {
             guard let msg = handshakeFragments[seq] else { continue }
-            guard msg.isComplete else {
+            guard let body = msg.assembled() else {
                 truncated = true
                 continue
             }
-            let body = Data(msg.buffer)
             switch msg.msgType {
             case 1:
                 clientHello = clientHello ?? TLSClientHello.parse(body, isDTLS: true)
@@ -226,7 +244,6 @@ public struct DTLSDecoder: LayerDecoder {
             }
         }
 
-        let consumed = data.count - reader.remaining
         let layer = DTLS(
             records: records,
             clientHello: clientHello,

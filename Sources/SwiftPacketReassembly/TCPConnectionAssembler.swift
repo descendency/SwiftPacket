@@ -138,6 +138,7 @@ extension TCPConnectionAssembler {
     /// evicts the least recently active connection in O(1).
     public struct Engine: Sendable {
         fileprivate struct ConnectionState: Sendable {
+            let key: ConnectionKey
             var clientStream: TCPStreamKey
             var handshakeConfirmed: Bool
             var clientClosed = false
@@ -145,6 +146,27 @@ extension TCPConnectionAssembler {
             var clientBytes = 0
             var serverBytes = 0
             var lastActivity: Int64
+
+            /// Counts `delivery` and returns the direction it went.
+            mutating func record(
+                _ delivery: TCPSegmentDelivery, resetsConnection: Bool, now: Int64
+            ) -> TCPDirection {
+                lastActivity = now
+                let direction: TCPDirection = delivery.stream == clientStream ? .clientToServer : .serverToClient
+                switch direction {
+                case .clientToServer:
+                    clientBytes += delivery.data.count
+                    if delivery.isEnd { clientClosed = true }
+                case .serverToClient:
+                    serverBytes += delivery.data.count
+                    if delivery.isEnd { serverClosed = true }
+                }
+                if resetsConnection && delivery.isEnd {
+                    clientClosed = true
+                    serverClosed = true
+                }
+                return direction
+            }
         }
 
         /// The configuration of the underlying TCP engine and the connection
@@ -152,7 +174,7 @@ extension TCPConnectionAssembler {
         public let configuration: TCPReassembler.Configuration
         private let timeoutNanoseconds: Int64
         private var tcp: TCPReassembler.Engine
-        private var connections = LRUTable<ConnectionKey, ConnectionState>()
+        private var connections = LRUTable<StreamAddress, ConnectionState>()
         private var clock: ReassemblyClock
         /// Reused per call so composing the TCP engine allocates no
         /// intermediate deliveries array.
@@ -173,7 +195,11 @@ extension TCPConnectionAssembler {
 
         /// Returns a snapshot of an active connection, or `nil` if unknown/closed.
         public func snapshot(for connection: ConnectionKey) -> TCPConnectionSnapshot? {
-            guard let state = connections.peek(connection) else { return nil }
+            guard connection.proto == .tcp, let transport = connection.transport,
+                let address = StreamAddress(network: connection.network, transport: transport),
+                let slot = connections.slot(for: address.connection)
+            else { return nil }
+            let state = connections[slot]
             return TCPConnectionSnapshot(
                 connection: connection,
                 clientStream: state.clientStream,
@@ -190,14 +216,9 @@ extension TCPConnectionAssembler {
         public mutating func process(
             _ packet: Packet, nowNanoseconds: Int64? = nil, into events: inout [TCPConnectionEvent]
         ) {
-            guard let tcpLayer = packet.layer(TCP.self),
-                let network = packet.networkFlow,
-                let transport = packet.transportFlow
-            else { return }
+            guard let segment = TCPInput(packet) else { return }
             let now = resolve(nowNanoseconds, packet.timestampNanoseconds)
-            ingest(
-                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
-                copyRetained: false, into: &events)
+            ingest(segment, now: now, copyRetained: false, into: &events)
         }
 
         /// Processes one packet and returns its events.
@@ -214,14 +235,9 @@ extension TCPConnectionAssembler {
             _ stack: DecodedStack, ownership: PacketBufferOwnership = .borrowed,
             nowNanoseconds: Int64? = nil, into events: inout [TCPConnectionEvent]
         ) {
-            guard let tcpLayer = stack.tcp,
-                let network = stack.networkFlow,
-                let transport = stack.transportFlow
-            else { return }
+            guard let segment = TCPInput(stack) else { return }
             let now = resolve(nowNanoseconds, stack.timestampNanoseconds)
-            ingest(
-                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
-                copyRetained: ownership == .borrowed, into: &events)
+            ingest(segment, now: now, copyRetained: ownership == .borrowed, into: &events)
         }
 
         /// Processes a stack filled by `StackDecoder` and returns its events.
@@ -242,14 +258,18 @@ extension TCPConnectionAssembler {
             let now = resolve(nowNanoseconds, nil)
             scratch.removeAll(keepingCapacity: true)
             tcp.flush(force: force, at: now, into: &scratch)
-            mapDeliveries(isRST: false, now: now, forceCloseConnection: false, into: &events)
             // Connections are ordered by last activity: the idle ones are a
-            // prefix.
-            while let idle = connections.withOldest({ _, state in
-                ReassemblyClock.isIdle(last: state.lastActivity, now: now, timeout: timeoutNanoseconds)
-            }), idle {
-                connections.removeOldest()
+            // prefix. Their streams are idle too, so what the flush just
+            // delivered is the last of them.
+            var idle: [StreamAddress: ConnectionState] = [:]
+            while let slot = connections.oldest,
+                ReassemblyClock.isIdle(
+                    last: connections[slot].lastActivity, now: now, timeout: timeoutNanoseconds)
+            {
+                let key = connections.key(at: slot)
+                idle[key] = connections.remove(at: slot)
             }
+            mapDeliveries(isRST: false, now: now, forceCloseConnection: false, closed: idle, into: &events)
         }
 
         /// Skips past unrecoverable gaps and evicts idle state.
@@ -290,29 +310,30 @@ extension TCPConnectionAssembler {
         }
 
         private mutating func ingest(
-            _ tcpLayer: TCP, key streamKey: TCPStreamKey, now: Int64, copyRetained: Bool,
-            into events: inout [TCPConnectionEvent]
+            _ tcpLayer: TCPInput, now: Int64, copyRetained: Bool, into events: inout [TCPConnectionEvent]
         ) {
-            let connKey = streamKey.connection
-            let isStraggler = tcp.isStraggler(tcpLayer, key: streamKey, now: now)
+            let address = tcpLayer.address.connection
+            var tracked = tcp.slot(for: tcpLayer.address)
+            var connection = connections.slot(for: address)
+            let isStraggler = tracked == nil && tcp.takeStraggler(tcpLayer, now: now)
             if isStraggler {
                 // This direction has ended. The connection may live on through
                 // the other one, so the packet counts as activity, but it must
                 // not register a connection that is already gone.
-                guard var state = connections.take(connKey) else { return }
-                state.lastActivity = now
-                connections.append(connKey, state)
+                guard let connection else { return }
+                connections[connection].lastActivity = now
+                connections.touch(connection)
                 if !tcpLayer.rst { return }
-            } else if tcp.startsNewConnection(tcpLayer, key: streamKey)
-                || (tcpLayer.syn && !tcpLayer.ack && tcp.hasEnded(streamKey))
-            {
+            } else if tcpLayer.syn, reusesPorts(tcpLayer, tracked: tracked) {
                 // The ports are being reused: close the old connection, both
                 // directions, before the new one takes over its key.
                 scratch.removeAll(keepingCapacity: true)
-                tcp.finish(streamKey, now: now, reportingEnd: true, into: &scratch)
-                tcp.finish(streamKey.reversed, now: now, reportingEnd: true, into: &scratch)
+                tcp.finish(tcpLayer.address, now: now, reportingEnd: true, into: &scratch)
+                tcp.finish(tcpLayer.address.reversed, now: now, reportingEnd: true, into: &scratch)
                 mapDeliveries(isRST: false, now: now, forceCloseConnection: true, into: &events)
-                _ = connections.take(connKey)
+                connections.remove(address)
+                tracked = nil
+                connection = nil
             }
 
             scratch.removeAll(keepingCapacity: true)
@@ -320,57 +341,58 @@ extension TCPConnectionAssembler {
                 // A reset ends both directions. Hand over what the other one
                 // still had buffered; the reset's own event closes the
                 // connection.
-                tcp.finish(streamKey.reversed, now: now, reportingEnd: false, into: &scratch)
+                tcp.finish(tcpLayer.address.reversed, now: now, reportingEnd: false, into: &scratch)
             }
             if isStraggler {
                 scratch.append(
                     TCPSegmentDelivery(
-                        stream: streamKey, data: Data(), sequenceNumber: tcpLayer.sequenceNumber,
-                        gapLength: 0, isEnd: true))
+                        stream: tcpLayer.stream, data: Data(), sequenceNumber: tcpLayer.sequenceNumber,
+                        gapLength: 0, isEnd: true, slot: -1))
             } else {
-                updateConnectionRole(connKey: connKey, streamKey: streamKey, tcp: tcpLayer, now: now)
-                tcp.ingest(tcpLayer, key: streamKey, now: now, copyRetained: copyRetained, into: &scratch)
+                connection = updateConnection(connection, address: address, tcp: tcpLayer, now: now)
+                tcp.ingest(tcpLayer, slot: tracked, now: now, copyRetained: copyRetained, into: &scratch)
             }
             if !scratch.isEmpty {
-                mapDeliveries(isRST: tcpLayer.rst, now: now, forceCloseConnection: false, into: &events)
+                mapDeliveries(
+                    isRST: tcpLayer.rst, now: now, forceCloseConnection: false, connection: connection,
+                    into: &events)
             }
         }
 
-        private mutating func updateConnectionRole(
-            connKey: ConnectionKey, streamKey: TCPStreamKey, tcp: TCP, now: Int64
-        ) {
-            if var state = connections.take(connKey) {
-                state.lastActivity = now
-                if !state.handshakeConfirmed && state.clientBytes == 0 && state.serverBytes == 0 {
-                    if tcp.syn && !tcp.ack {
-                        state.clientStream = streamKey
-                        state.handshakeConfirmed = true
-                    } else if tcp.syn && tcp.ack {
-                        state.clientStream = streamKey.reversed
-                        state.handshakeConfirmed = true
-                    }
+        /// Whether `tcp`, a SYN, starts a new connection on the addresses and
+        /// ports of one that is still tracked or has just ended.
+        private func reusesPorts(_ tcpLayer: TCPInput, tracked: Int?) -> Bool {
+            if let tracked { return tcp.startsNewConnection(tcpLayer, on: tracked) }
+            return !tcpLayer.ack && tcp.hasEnded(tcpLayer.address)
+        }
+
+        /// Notes activity on a connection, registering it if it is new (`slot`
+        /// is `nil`), and returns where it is.
+        private mutating func updateConnection(
+            _ slot: Int?, address: StreamAddress, tcp: TCPInput, now: Int64
+        ) -> Int {
+            // Only a SYN says for certain which side is the client.
+            let client: TCPStreamKey? = tcp.syn ? (tcp.ack ? tcp.stream.reversed : tcp.stream) : nil
+            if let slot {
+                connections[slot].lastActivity = now
+                if let client, !connections[slot].handshakeConfirmed, connections[slot].clientBytes == 0,
+                    connections[slot].serverBytes == 0
+                {
+                    connections[slot].clientStream = client
+                    connections[slot].handshakeConfirmed = true
                 }
-                connections.append(connKey, state)
-            } else {
-                let clientStream: TCPStreamKey
-                let confirmed: Bool
-                if tcp.syn && !tcp.ack {
-                    clientStream = streamKey
-                    confirmed = true
-                } else if tcp.syn && tcp.ack {
-                    clientStream = streamKey.reversed
-                    confirmed = true
-                } else {
-                    clientStream = streamKey
-                    confirmed = false
-                }
-                connections.append(
-                    connKey,
-                    ConnectionState(clientStream: clientStream, handshakeConfirmed: confirmed, lastActivity: now))
-                while connections.count > configuration.maximumStreams {
-                    connections.removeOldest()
-                }
+                connections.touch(slot)
+                return slot
             }
+            let added = connections.insert(
+                address,
+                ConnectionState(
+                    key: tcp.stream.connection, clientStream: client ?? tcp.stream,
+                    handshakeConfirmed: client != nil, lastActivity: now))
+            while connections.count > max(configuration.maximumStreams, 1) {
+                connections.removeOldest()
+            }
+            return added
         }
 
         /// Maps `scratch` (the TCP engine's deliveries) to connection events.
@@ -379,57 +401,75 @@ extension TCPConnectionAssembler {
         /// `flush` and `close`, which cover many streams) keeps its roles for
         /// the rest of the batch, so its other half-stream's events still get
         /// the right direction and are not re-registered as a new connection.
+        /// `closed` holds connections that had already closed before it, and
+        /// `connection` is where the only one concerned is, when that is known.
         private mutating func mapDeliveries(
-            isRST: Bool, now: Int64, forceCloseConnection: Bool, into events: inout [TCPConnectionEvent]
+            isRST: Bool, now: Int64, forceCloseConnection: Bool, connection: Int? = nil,
+            closed: [StreamAddress: ConnectionState] = [:], into events: inout [TCPConnectionEvent]
         ) {
-            events.reserveCapacity(events.count + scratch.count)
-            var closedInBatch: [ConnectionKey: ConnectionState] = [:]
-
+            var closedInBatch = closed
             for delivery in scratch {
-                let connKey = delivery.stream.connection
-                let wasClosed = closedInBatch[connKey]
-                var state =
-                    wasClosed ?? connections.take(connKey)
-                    ?? ConnectionState(
-                        clientStream: delivery.stream, handshakeConfirmed: false, lastActivity: now)
-                state.lastActivity = now
-
-                let direction: TCPDirection =
-                    (delivery.stream == state.clientStream) ? .clientToServer : .serverToClient
-
-                switch direction {
-                case .clientToServer:
-                    state.clientBytes += delivery.data.count
-                    if delivery.isEnd { state.clientClosed = true }
-                case .serverToClient:
-                    state.serverBytes += delivery.data.count
-                    if delivery.isEnd { state.serverClosed = true }
+                if let connection, closedInBatch.isEmpty {
+                    let direction = connections[connection].record(delivery, resetsConnection: isRST, now: now)
+                    let isClosed = connections[connection].clientClosed && connections[connection].serverClosed
+                    events.append(
+                        TCPConnectionEvent(
+                            delivery, connection: connections[connection].key, direction: direction,
+                            isConnectionClosed: isClosed))
+                    if isClosed {
+                        closedInBatch[connections.key(at: connection)] = connections.remove(at: connection)
+                    }
+                    continue
                 }
 
-                if isRST && delivery.isEnd {
-                    state.clientClosed = true
-                    state.serverClosed = true
-                }
-
-                let connClosed =
-                    wasClosed != nil || forceCloseConnection || (state.clientClosed && state.serverClosed)
-                if connClosed {
-                    closedInBatch[connKey] = state
+                guard let address = delivery.stream.address?.connection else { continue }
+                let key: ConnectionKey
+                let direction: TCPDirection
+                let isClosed: Bool
+                if !closedInBatch.isEmpty, var state = closedInBatch[address] {
+                    key = state.key
+                    direction = state.record(delivery, resetsConnection: isRST, now: now)
+                    closedInBatch[address] = state
+                    isClosed = true
                 } else {
-                    connections.append(connKey, state)
+                    let slot =
+                        connections.slot(for: address)
+                        ?? connections.insert(
+                            address,
+                            ConnectionState(
+                                key: delivery.stream.connection, clientStream: delivery.stream,
+                                handshakeConfirmed: false, lastActivity: now))
+                    key = connections[slot].key
+                    direction = connections[slot].record(delivery, resetsConnection: isRST, now: now)
+                    isClosed =
+                        forceCloseConnection
+                        || (connections[slot].clientClosed && connections[slot].serverClosed)
+                    if isClosed {
+                        closedInBatch[address] = connections.remove(at: slot)
+                    } else {
+                        connections.touch(slot)
+                    }
                 }
-
                 events.append(
                     TCPConnectionEvent(
-                        connection: connKey,
-                        stream: delivery.stream,
-                        direction: direction,
-                        data: delivery.data,
-                        sequenceNumber: delivery.sequenceNumber,
-                        gapLength: delivery.gapLength,
-                        isEnd: delivery.isEnd,
-                        isConnectionClosed: connClosed))
+                        delivery, connection: key, direction: direction, isConnectionClosed: isClosed))
             }
         }
+    }
+}
+
+extension TCPConnectionEvent {
+    fileprivate init(
+        _ delivery: TCPSegmentDelivery, connection: ConnectionKey, direction: TCPDirection, isConnectionClosed: Bool
+    ) {
+        self.init(
+            connection: connection,
+            stream: delivery.stream,
+            direction: direction,
+            data: delivery.data,
+            sequenceNumber: delivery.sequenceNumber,
+            gapLength: delivery.gapLength,
+            isEnd: delivery.isEnd,
+            isConnectionClosed: isConnectionClosed)
     }
 }

@@ -30,6 +30,10 @@ public struct IPv4: Layer {
     public var layerContents: Data { decodedBytes.headSlice(headerLength) }
     public var layerPayload: Data { payload }
 
+    /// Whether this packet holds only part of its datagram.
+    @inline(__always)
+    var isFragment: Bool { moreFragments || fragmentOffset > 0 }
+
     /// Creates an IPv4 header for packet crafting / serialization.
     public init(
         version: UInt8 = 4,
@@ -208,18 +212,14 @@ func ipNextLayerType(for proto: IPProtocol) -> LayerType {
 extension IPv4: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
         let payloadLength = buffer.count
-        var paddedOptions = self.options
-        let padCount = (4 - paddedOptions.count % 4) % 4
-        if padCount > 0 { paddedOptions.append(Data(repeating: 0, count: padCount)) }
-        let actualHeaderLength = 20 + paddedOptions.count
+        let actualHeaderLength = 20 + (self.options.count + 3) & ~3
         let ihl = (options.fixLengths ? actualHeaderLength : headerLength) / 4
+        guard (0...15).contains(ihl) else {
+            throw SerializationError.valueTooLarge(.ipv4, field: "header length")
+        }
         let total = options.fixLengths ? actualHeaderLength + payloadLength : totalLength
 
-        var writer = ByteWriter(capacity: actualHeaderLength)
-        writer.writeUInt8((version << 4) | UInt8(ihl & 0x0F))
-        writer.writeUInt8((dscp << 2) | (ecn & 0x03))
-        writer.writeUInt16(UInt16(total & 0xFFFF))
-        writer.writeUInt16(identification)
+        let totalField = try UInt16(fitting: total, field: "total length", of: .ipv4)
 
         var flagsAndFragment = fragmentOffset & 0x1FFF
         if dontFragment { flagsAndFragment |= 0x4000 }
@@ -228,19 +228,29 @@ extension IPv4: SerializableLayer {
         if decodedBytes.count >= 7 {
             flagsAndFragment |= UInt16(decodedBytes[decodedBytes.startIndex + 6] & 0x80) << 8
         }
-        writer.writeUInt16(flagsAndFragment)
 
-        writer.writeUInt8(ttl)
-        writer.writeUInt8(proto.rawValue)
-        writer.writeUInt16(0)  // checksum placeholder
-        writer.writeUInt32(sourceAddress.rawValue)
-        writer.writeUInt32(destinationAddress.rawValue)
-        writer.writeBytes(paddedOptions)
-
-        var header = writer.data
-        let checksumValue = options.computeChecksums ? internetChecksum(header) : headerChecksum
-        header[header.startIndex + 10] = UInt8(checksumValue >> 8)
-        header[header.startIndex + 11] = UInt8(checksumValue & 0xFF)
-        buffer.prepend(header)
+        buffer.prepend(count: actualHeaderLength) { packet in
+            packet[0] = (version << 4) | UInt8(ihl)
+            packet[1] = (dscp << 2) | (ecn & 0x03)
+            packet.store(totalField, at: 2)
+            packet.store(identification, at: 4)
+            packet.store(flagsAndFragment, at: 6)
+            packet[8] = ttl
+            packet[9] = proto.rawValue
+            packet.store(options.computeChecksums ? 0 : headerChecksum, at: 10)
+            packet.store(sourceAddress.rawValue, at: 12)
+            packet.store(destinationAddress.rawValue, at: 16)
+            packet.storeOptions(self.options, at: 20, paddedTo: actualHeaderLength)
+            if options.computeChecksums {
+                var sum = InternetChecksumAccumulator()
+                sum.update(UnsafeRawBufferPointer(rebasing: packet[..<actualHeaderLength]))
+                packet.store(sum.finalize(), at: 10)
+            }
+        }
     }
+}
+
+extension IPv4 {
+    /// How many bytes of the payload the header announces but the capture lacks.
+    package var uncapturedBytes: Int { max(0, Int(totalLength) - layerContents.count - payload.count) }
 }

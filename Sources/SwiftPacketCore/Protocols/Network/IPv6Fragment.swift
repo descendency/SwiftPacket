@@ -2,7 +2,8 @@ import Foundation
 
 /// An IPv6 fragment extension header (RFC 8200 §4.5, next-header 44).
 ///
-/// A fragment header marks a packet as one piece of a larger datagram. Only
+/// A fragment header marks a packet as one piece of a larger datagram, or as
+/// a whole one (``isWholeDatagram``), which decodes on into its transport. Only
 /// the first fragment (``fragmentOffset`` 0) begins a clean transport header,
 /// so — like a non-initial IPv4 fragment — the payload here is delivered as
 /// opaque bytes; reassemble with `IPDefragmenter` (SwiftPacketReassembly) to recover the transport.
@@ -49,6 +50,10 @@ public struct IPv6Fragment: Layer {
 
     /// Whether this is the first fragment of its datagram.
     public var isFirstFragment: Bool { fragmentOffset == 0 }
+
+    /// Whether this fragment is the entire datagram, so there is nothing to
+    /// reassemble (an "atomic fragment", RFC 8200 §4.5).
+    var isWholeDatagram: Bool { fragmentOffset == 0 && !moreFragments }
 }
 
 /// Decodes the fixed 8-byte IPv6 fragment header.
@@ -72,10 +77,13 @@ public struct IPv6FragmentDecoder: LayerDecoder {
             header: data.prefix(8)
         )
 
+        if payload.isEmpty { return DecodeResult(layer: layer, next: .done) }
+        if layer.isWholeDatagram {
+            return DecodeResult(layer: layer, next: .ipProtocol(nextHeader, payload))
+        }
         // The first fragment's payload starts a real transport header, but it
         // is incomplete until reassembly, so it is not chained here.
-        return DecodeResult(
-            layer: layer, next: payload.isEmpty ? .done : .next(.payload, payload))
+        return DecodeResult(layer: layer, next: .next(.payload, payload))
     }
 }
 

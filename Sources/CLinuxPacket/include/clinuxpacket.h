@@ -15,11 +15,21 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-/// A packet arrival time, from SO_TIMESTAMPNS when available.
+/// One received packet.
 typedef struct {
+    /// Valid only until the next read.
+    const uint8_t *data;
+    uint32_t capture_length;
+    /// The length on the wire, without a VLAN tag that was taken out.
+    uint32_t original_length;
     int64_t seconds;
     int64_t nanoseconds;
-} swiftpacket_timestamp;
+    /// Whether the kernel took an 802.1Q tag out of the packet, and the tag
+    /// (host byte order).
+    int has_vlan;
+    uint16_t vlan_tpid;
+    uint16_t vlan_tci;
+} swiftpacket_frame;
 
 /// Opens an AF_PACKET/SOCK_RAW socket bound to `interface_name`, optionally
 /// joining promiscuous mode, with nanosecond receive timestamps enabled.
@@ -43,17 +53,23 @@ int swiftpacket_afpacket_set_fanout(int fd, uint16_t group_id, uint16_t mode);
 /// -errno.
 int swiftpacket_afpacket_attach_filter(int fd, const void *insns, uint16_t count);
 
-/// Reads one packet, waiting up to `timeout_milliseconds` only if none is
-/// already queued (a busy socket is never polled).
-/// Returns the packet's ORIGINAL wire length (which may exceed `capacity`;
-/// only `capacity` bytes are stored — MSG_TRUNC semantics), 0 on timeout,
-/// or -errno on failure. Fills `timestamp` from SO_TIMESTAMPNS, falling
-/// back to the current clock.
-ssize_t swiftpacket_afpacket_recv(int fd,
-                                  uint8_t *buffer,
-                                  size_t capacity,
-                                  int timeout_milliseconds,
-                                  swiftpacket_timestamp *timestamp);
+/// Attaches a filter that accepts every packet, cut to `snapshot_length`
+/// bytes. Returns 0 or -errno.
+int swiftpacket_afpacket_attach_snapshot(int fd, uint32_t snapshot_length);
+
+/// Reads one packet into `buffer`, waiting up to `timeout_milliseconds` only
+/// if none is already queued (a busy socket is never polled). The wait ends
+/// early when `wake_fd` (or -1) becomes readable. With `skip_outgoing`, passes
+/// over packets this machine sent.
+/// Returns 1 with `frame` filled, 0 on timeout or wake, or -errno on failure.
+/// The arrival time is SO_TIMESTAMPNS's, falling back to the current clock.
+int swiftpacket_afpacket_recv(int fd,
+                              int wake_fd,
+                              uint8_t *buffer,
+                              size_t capacity,
+                              int timeout_milliseconds,
+                              int skip_outgoing,
+                              swiftpacket_frame *frame);
 
 /// Sends `length` bytes as a raw frame on the socket. Returns the number of
 /// bytes written, or -errno.
@@ -91,24 +107,22 @@ swiftpacket_ring *swiftpacket_ring_setup(int fd,
 
 /// Returns the next packet from the ring, waiting up to `timeout_milliseconds`.
 ///
-/// On success returns 1 and points `data_out` into the mmap (valid only until
-/// the next call — copy before then), with `capture_length_out` /
-/// `original_length_out` / `timestamp` filled. If the NIC stripped an 802.1Q
-/// VLAN tag in hardware, `*has_vlan_out` is set to 1 with `*vlan_tpid_out` and
-/// `*vlan_tci_out` populated (host byte order). Returns 0 on timeout, or
-/// -errno on error. Block ownership is handed back to the kernel lazily on the
-/// following call, so the returned pointer stays valid across exactly one
-/// consumer step.
+/// On success returns 1 with `frame` filled; its data points into the mmap
+/// (valid only until the next call — copy before then). Returns 0 on timeout,
+/// or when `wake_fd` (or -1) becomes readable, or -errno on error, such as
+/// -ENETDOWN once when the interface goes down. With `skip_outgoing`, passes
+/// over packets this machine sent. Block ownership is handed back to the
+/// kernel lazily on the following call, so the returned pointer stays valid
+/// across exactly one consumer step.
 int swiftpacket_ring_next(swiftpacket_ring *ring,
                           int fd,
-                          const uint8_t **data_out,
-                          uint32_t *capture_length_out,
-                          uint32_t *original_length_out,
-                          swiftpacket_timestamp *timestamp,
-                          uint16_t *vlan_tpid_out,
-                          uint16_t *vlan_tci_out,
-                          int *has_vlan_out,
-                          int timeout_milliseconds);
+                          int wake_fd,
+                          int timeout_milliseconds,
+                          int skip_outgoing,
+                          swiftpacket_frame *frame);
+
+/// How many blocks have been read and handed back to the kernel so far.
+uint64_t swiftpacket_ring_blocks_released(const swiftpacket_ring *ring);
 
 /// Unmaps and frees the ring. Does not close `fd`.
 void swiftpacket_ring_close(swiftpacket_ring *ring);

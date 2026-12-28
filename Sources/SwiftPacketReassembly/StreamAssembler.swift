@@ -176,15 +176,9 @@ extension StreamAssembler {
         public mutating func process(
             _ packet: Packet, nowNanoseconds: Int64? = nil, into events: inout [StreamEvent]
         ) {
-            guard let tcpLayer = packet.layer(TCP.self),
-                let network = packet.networkFlow,
-                let transport = packet.transportFlow
-            else { return }
+            guard let segment = TCPInput(packet) else { return }
             let now = resolve(nowNanoseconds, packet.timestampNanoseconds)
-            tcp.ingest(
-                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
-                copyRetained: false, into: &scratch)
-            consumeScratch(now: now, into: &events)
+            ingest(segment, now: now, copyRetained: false, into: &events)
         }
 
         /// Processes one packet and returns what it completed.
@@ -202,15 +196,9 @@ extension StreamAssembler {
             _ stack: DecodedStack, ownership: PacketBufferOwnership = .borrowed,
             nowNanoseconds: Int64? = nil, into events: inout [StreamEvent]
         ) {
-            guard let tcpLayer = stack.tcp,
-                let network = stack.networkFlow,
-                let transport = stack.transportFlow
-            else { return }
+            guard let segment = TCPInput(stack) else { return }
             let now = resolve(nowNanoseconds, stack.timestampNanoseconds)
-            tcp.ingest(
-                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
-                copyRetained: ownership == .borrowed, into: &scratch)
-            consumeScratch(now: now, into: &events)
+            ingest(segment, now: now, copyRetained: ownership == .borrowed, into: &events)
         }
 
         /// Processes a stack filled by `StackDecoder` and returns what it
@@ -232,9 +220,7 @@ extension StreamAssembler {
             let now = resolve(nowNanoseconds, nil)
             tcp.flush(force: force, at: now, into: &scratch)
             consumeScratch(now: now, into: &events)
-            http?.dropIdle(now: now)
-            tls?.dropIdle(now: now)
-            ssh?.dropIdle(now: now)
+            http?.dropIdle(now: now, tcp: tcp)
         }
 
         /// Flushes reassembly and drops idle streams.
@@ -247,9 +233,9 @@ extension StreamAssembler {
         /// Drains everything at end of capture, appending what that completes.
         public mutating func close(nowNanoseconds: Int64? = nil, into events: inout [StreamEvent]) {
             let now = resolve(nowNanoseconds, nil)
-            tcp.closeAll(into: &scratch)
+            let streams = tcp.closeAll(into: &scratch)
             dispatchScratch(now: now)
-            http?.finish(into: &httpEvents)
+            http?.finish(streams, into: &httpEvents)
             tls?.finish()
             ssh?.finish()
             collect(into: &events)
@@ -270,10 +256,19 @@ extension StreamAssembler {
             if adjustment != .none {
                 tcp.restamp(adjustment, now: now)
                 http?.restamp(adjustment, now: now)
-                tls?.restamp(adjustment, now: now)
-                ssh?.restamp(adjustment, now: now)
             }
             return now
+        }
+
+        private mutating func ingest(
+            _ segment: TCPInput, now: Int64, copyRetained: Bool, into events: inout [StreamEvent]
+        ) {
+            if tcp.endConnection(reusedBy: segment, now: now, into: &scratch) {
+                dispatchScratch(now: now)
+                http?.forgetRequests(of: segment.stream)
+            }
+            tcp.ingest(segment, now: now, copyRetained: copyRetained, into: &scratch)
+            consumeScratch(now: now, into: &events)
         }
 
         private mutating func consumeScratch(now: Int64, into events: inout [StreamEvent]) {
@@ -287,8 +282,8 @@ extension StreamAssembler {
             let evicted = tcp.takeEvicted()
             if scratch.isEmpty && evicted.isEmpty { return }
             http?.consume(scratch, evicted: evicted, now: now, into: &httpEvents)
-            tls?.consume(scratch, evicted: evicted, now: now, into: &tlsEvents)
-            ssh?.consume(scratch, evicted: evicted, now: now, into: &sshEvents)
+            tls?.consume(scratch, evicted: evicted, into: &tlsEvents)
+            ssh?.consume(scratch, evicted: evicted, into: &sshEvents)
             scratch.removeAll(keepingCapacity: true)
         }
 

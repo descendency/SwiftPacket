@@ -26,7 +26,7 @@ public struct SyslogDecoder: LayerDecoder {
         if raw.hasPrefix("<"), let close = raw.firstIndex(of: ">") {
             let numStr = raw[raw.index(after: raw.startIndex)..<close]
             if numStr.count <= 3, numStr.allSatisfy({ $0.isASCII && $0.isNumber }),
-                let val = UInt8(numStr)
+                let val = UInt8(numStr), val <= 191  // facility 23, severity 7
             {
                 priority = val
                 message = String(raw[raw.index(after: close)...])

@@ -282,19 +282,13 @@ extension TCP {
 
 extension TCP: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        var paddedOptions = self.options
-        let padCount = (4 - paddedOptions.count % 4) % 4
-        if padCount > 0 { paddedOptions.append(Data(repeating: 0, count: padCount)) }
-        let actualHeaderLength = 20 + paddedOptions.count
+        let actualHeaderLength = 20 + (self.options.count + 3) & ~3
         let dataOffset = (options.fixLengths ? actualHeaderLength : headerLength) / 4
 
-        var writer = ByteWriter(capacity: actualHeaderLength)
-        writer.writeUInt16(sourcePort)
-        writer.writeUInt16(destinationPort)
-        writer.writeUInt32(sequenceNumber)
-        writer.writeUInt32(acknowledgmentNumber)
-
-        var offsetAndFlags = UInt16(dataOffset & 0x0F) << 12
+        guard (0...15).contains(dataOffset) else {
+            throw SerializationError.valueTooLarge(.tcp, field: "data offset")
+        }
+        var offsetAndFlags = UInt16(dataOffset) << 12
         if ns { offsetAndFlags |= 0x0100 }
         if cwr { offsetAndFlags |= 0x0080 }
         if ece { offsetAndFlags |= 0x0040 }
@@ -308,27 +302,26 @@ extension TCP: SerializableLayer {
         if decodedBytes.count >= 13 {
             offsetAndFlags |= UInt16(decodedBytes[decodedBytes.startIndex + 12] & 0x0E) << 8
         }
-        writer.writeUInt16(offsetAndFlags)
-
-        writer.writeUInt16(window)
-        writer.writeUInt16(0)  // checksum placeholder
-        writer.writeUInt16(urgentPointer)
-        writer.writeBytes(paddedOptions)
-        var header = writer.data
-
-        let checksumValue: UInt16
-        if options.computeChecksums {
-            guard let pseudo = context.pseudoHeader else {
-                throw SerializationError.missingNetworkLayerForChecksum
-            }
-            checksumValue = transportChecksum(
-                pseudo: pseudo, protocolNumber: 6, transportLength: header.count + buffer.count,
-                header: header, payload: buffer)
-        } else {
-            checksumValue = checksum
+        let pseudo = context.pseudoHeader
+        if options.computeChecksums, pseudo == nil {
+            throw SerializationError.missingNetworkLayerForChecksum
         }
-        header[header.startIndex + 16] = UInt8(checksumValue >> 8)
-        header[header.startIndex + 17] = UInt8(checksumValue & 0xFF)
-        buffer.prepend(header)
+
+        buffer.prepend(count: actualHeaderLength) { packet in
+            packet.store(sourcePort, at: 0)
+            packet.store(destinationPort, at: 2)
+            packet.store(sequenceNumber, at: 4)
+            packet.store(acknowledgmentNumber, at: 8)
+            packet.store(offsetAndFlags, at: 12)
+            packet.store(window, at: 14)
+            packet.store(options.computeChecksums ? 0 : checksum, at: 16)
+            packet.store(urgentPointer, at: 18)
+            packet.storeOptions(self.options, at: 20, paddedTo: actualHeaderLength)
+            if options.computeChecksums, let pseudo {
+                let sum = transportChecksum(
+                    pseudo: pseudo, protocolNumber: 6, transportLength: packet.count, segment: packet)
+                packet.store(sum, at: 16)
+            }
+        }
     }
 }

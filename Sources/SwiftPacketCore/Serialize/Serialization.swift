@@ -29,17 +29,13 @@ public struct SerializeBuffer: Sendable {
     private var storage: [UInt8]
     private var start: Int
 
-    /// Headroom reserved by ``serializeLayers(_:options:)``: enough for
-    /// Ethernet + VLAN + IPv6 + TCP-with-options without regrowing.
-    static let defaultHeadroom = 128
+    /// Headroom kept in front of the innermost layer: enough for Ethernet +
+    /// VLAN + IPv6 + TCP-with-options without regrowing.
+    private static let defaultHeadroom = 128
 
     public init() {
-        self.init(headroom: 0)
-    }
-
-    init(headroom: Int) {
-        self.storage = [UInt8](repeating: 0, count: headroom)
-        self.start = headroom
+        self.storage = []
+        self.start = 0
     }
 
     /// The serialized bytes so far (a fresh `Data` whose indices start at 0).
@@ -64,17 +60,23 @@ public struct SerializeBuffer: Sendable {
 
     /// Prepends `prefix` to the front of the buffer.
     public mutating func prepend(_ prefix: Data) {
-        let length = prefix.count
-        guard length > 0 else { return }
+        guard !prefix.isEmpty else { return }
+        prepend(count: prefix.count) { contents in
+            prefix.withUnsafeBytes { contents.copyMemory(from: $0) }
+        }
+    }
+
+    /// Prepends `length` bytes, which `write` must all set. It gets the whole
+    /// contents, starting with the new bytes, so that a header can be written
+    /// in place and then summed together with what it wraps.
+    mutating func prepend(count length: Int, _ write: (UnsafeMutableRawBufferPointer) -> Void) {
         if start < length {
             growHeadroom(toAtLeast: length)
         }
         start -= length
         let offset = start
         storage.withUnsafeMutableBytes { raw in
-            prefix.copyBytes(
-                to: raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self),
-                count: length)
+            write(UnsafeMutableRawBufferPointer(rebasing: raw[offset...]))
         }
     }
 
@@ -88,12 +90,27 @@ public struct SerializeBuffer: Sendable {
         // come; growing by at least the current size keeps repeated prepends
         // amortized O(total bytes).
         let headroom = needed + Swift.max(Self.defaultHeadroom, count)
-        var grown = [UInt8]()
-        grown.reserveCapacity(headroom + count)
-        grown.append(contentsOf: repeatElement(0, count: headroom))
-        grown.append(contentsOf: storage[start...])
+        var grown = [UInt8](repeating: 0, count: headroom + count)
+        grown.withUnsafeMutableBytes { raw in
+            withUnsafeBytes { UnsafeMutableRawBufferPointer(rebasing: raw[headroom...]).copyMemory(from: $0) }
+        }
         storage = grown
         start = headroom
+    }
+}
+
+extension UnsafeMutableRawBufferPointer {
+    /// Writes `value` in network byte order at `offset`.
+    func store(_ value: some FixedWidthInteger, at offset: Int) {
+        storeBytes(of: value.bigEndian, toByteOffset: offset, as: type(of: value))
+    }
+
+    /// Writes header options at `offset`, and zeros after them up to `end`.
+    func storeOptions(_ options: Data, at offset: Int, paddedTo end: Int) {
+        guard end > offset else { return }
+        let field = UnsafeMutableRawBufferPointer(rebasing: self[offset..<end])
+        options.withUnsafeBytes { field.copyMemory(from: $0) }
+        for index in options.count..<field.count { field[index] = 0 }
     }
 }
 
@@ -119,11 +136,28 @@ public struct SerializationContext: Sendable {
     static func enclosingPseudoHeader(
         in layers: [any SerializableLayer], before index: Int
     ) -> PseudoHeaderSource? {
-        guard index > 0 else { return nil }
-        for cursor in stride(from: index - 1, through: 0, by: -1) {
-            if let source = pseudoHeader(for: layers[cursor]) { return source }
+        var enclosing: PseudoHeaderSource?
+        for layer in layers.prefix(index) { advance(&enclosing, past: layer) }
+        return enclosing
+    }
+
+    /// Updates `enclosing` to what the layers inside `layer` need for their
+    /// checksums.
+    static func advance(_ enclosing: inout PseudoHeaderSource?, past layer: any SerializableLayer) {
+        guard changesPseudoHeader(layer) else { return }
+        if let source = pseudoHeader(for: layer) {
+            enclosing = source
+        } else if case let .ipv6(source, _) = enclosing,
+            let final = (layer as? IPv6Routing)?.finalDestination
+        {
+            enclosing = .ipv6(source: source, destination: final)
         }
-        return nil
+    }
+
+    /// Whether ``advance(_:past:)`` does anything for `layer`.
+    static func changesPseudoHeader(_ layer: any SerializableLayer) -> Bool {
+        let type = type(of: layer)
+        return type == IPv4.self || type == IPv6.self || type == IPv6Routing.self
     }
 
     /// The pseudo-header source `layer` provides to the layers it encloses,
@@ -153,6 +187,18 @@ public enum SerializationError: Error, Sendable, Equatable {
     case missingNetworkLayerForChecksum
     /// A layer in the packet does not conform to ``SerializableLayer``.
     case layerNotSerializable(LayerType)
+    /// A layer has more data than one of its header fields can describe.
+    case valueTooLarge(LayerType, field: String)
+}
+
+extension FixedWidthInteger {
+    /// `value` for the header field `field`, or an error if it does not fit.
+    init(fitting value: Int, field: String, of layer: LayerType) throws {
+        guard let exact = Self(exactly: value) else {
+            throw SerializationError.valueTooLarge(layer, field: field)
+        }
+        self = exact
+    }
 }
 
 /// Serializes `layers` (outermost first) into a single byte buffer.
@@ -164,19 +210,15 @@ public func serializeLayers(
     _ layers: [any SerializableLayer],
     options: SerializeOptions = SerializeOptions()
 ) throws -> Data {
-    // One forward pass: each layer's context is the innermost IP layer that
-    // encloses it (instead of rescanning outward for every layer).
-    var contexts: [PseudoHeaderSource?] = []
-    contexts.reserveCapacity(layers.count)
-    var enclosing: PseudoHeaderSource?
-    for layer in layers {
-        contexts.append(enclosing)
-        if let source = SerializationContext.pseudoHeader(for: layer) { enclosing = source }
-    }
-
-    var buffer = SerializeBuffer(headroom: SerializeBuffer.defaultHeadroom)
-    for index in stride(from: layers.count - 1, through: 0, by: -1) {
-        let context = SerializationContext(pseudoHeader: contexts[index])
+    var buffer = SerializeBuffer()
+    var enclosing = SerializationContext.enclosingPseudoHeader(in: layers, before: layers.count)
+    for index in layers.indices.reversed() {
+        // Only an IP layer (or a routing header) changes what encloses the
+        // layers inside it.
+        if SerializationContext.changesPseudoHeader(layers[index]) {
+            enclosing = SerializationContext.enclosingPseudoHeader(in: layers, before: index)
+        }
+        let context = SerializationContext(pseudoHeader: enclosing)
         try layers[index].serialize(into: &buffer, context: context, options: options)
     }
     return buffer.bytes

@@ -146,4 +146,20 @@ struct ICMPQuoteTests {
         #expect(icmp6.quotedData == nil)
         #expect(icmp6.quotedFlow == nil)
     }
+
+    @Test("a quoted later fragment has no ports")
+    func quotedFragment() throws {
+        func quote(fragmentOffset: UInt16) throws -> ICMPv4QuotedFlow? {
+            let quoted = try serializeLayers([
+                IPv4(dontFragment: false, fragmentOffset: fragmentOffset, proto: .udp,
+                     sourceAddress: IPv4Address(10, 0, 0, 1), destinationAddress: IPv4Address(10, 0, 0, 2)),
+                Payload(Data([0x03, 0xE8, 0x07, 0xD0, 0, 8, 0, 0])),
+            ])
+            return ICMPv4(type: 11, code: 1, payload: quoted).quotedFlow
+        }
+        let later = try #require(try quote(fragmentOffset: 100))
+        #expect(later.sourcePort == nil)
+        #expect(later.destinationPort == nil)
+        #expect(try quote(fragmentOffset: 0)?.sourcePort == 1000)
+    }
 }

@@ -63,7 +63,8 @@ public struct ERSPAN: Layer {
 }
 
 /// Decodes ERSPAN Type II (8-byte) and Type III (12-byte + optional 8-byte
-/// platform subheader) headers and chains to the mirrored Ethernet frame.
+/// platform subheader) headers and chains to the mirrored Ethernet frame, or
+/// to the bare IP packet that Type III can also carry.
 public struct ERSPANDecoder: LayerDecoder {
     public init() {}
 
@@ -79,6 +80,7 @@ public struct ERSPANDecoder: LayerDecoder {
         var index: UInt32 = 0
         var timestamp: UInt32?
         var direction: Bool?
+        var next = LayerType.ethernet
 
         if version == 2 {
             // ERSPAN Type III: 12-byte base header (+ 8-byte optional subheader if O-bit set).
@@ -86,6 +88,12 @@ public struct ERSPANDecoder: LayerDecoder {
             _ = try reader.readUInt16()  // SGT
             let flags = try reader.readUInt16()
             direction = (flags & 0x0008) != 0
+            // Frame type: a mirrored packet can come without its link header.
+            switch (flags >> 10) & 0x1F {
+            case 0: next = .ethernet
+            case 2: next = .rawIP
+            default: next = .payload
+            }
             let hasSubheader = (flags & 0x0001) != 0
             if hasSubheader {
                 _ = try reader.readUInt32()  // platf_id + info1
@@ -109,7 +117,7 @@ public struct ERSPANDecoder: LayerDecoder {
             header: data.prefix(headerLength)
         )
         return DecodeResult(
-            layer: layer, next: payload.isEmpty ? .done : .next(.ethernet, payload))
+            layer: layer, next: payload.isEmpty ? .done : .next(next, payload))
     }
 }
 

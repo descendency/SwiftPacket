@@ -4,6 +4,213 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.6] — 2026-12-27
+
+`DecodedStack` keeps its layers behind one reference. A pipeline that decodes, checks, tracks and reassembles packets takes 16–27% less time. No API changes.
+
+### Performance
+
+- Capturing a `DecodedStack` in a closure, storing it or passing it on takes one reference count. It used to copy more than a kilobyte, with a reference count for every buffer in it, each time a field was read from a captured stack.
+- Copies share their storage until one is changed. Decoding into a stack that has been copied takes new storage.
+- TCP tracking reads the fields it needs in one call: 15% less time per segment for `TCPReassembler`, 30% for `TCPConnectionAssembler`.
+- Slower: making a new `DecodedStack` for each packet costs about 30 ns more, so keep reusing one. `isNetworkChecksumValid` and `isTransportChecksumValid` cost 10 to 17 ns more on a stack that no closure has captured.
+
+## [0.5.5] — 2026-12-27
+
+Fixes over 30 bugs in application protocols, 802.11 and Linux capture. HPACK, HTTP heads and SSH key exchanges are parsed 1.5 to 6 times faster.
+
+### Fixed
+
+Application protocols:
+
+- HTTP/2: the HPACK table counted the size of names and values that are not UTF-8 wrongly, and so lost track of the sender's table.
+- DNS: names inside a record are written out when a message is serialized; they were copied with pointers into the old message. Names of 256 bytes are rejected.
+- DHCPv4: options continued in the `file` and `sname` fields are read, options split into several parts are joined, and options over 255 bytes are split when serialized.
+- IPFIX headers were read with the layout of NetFlow v9.
+- SMB2 async messages had their async ID read as process and tree ID.
+- MySQL handshake responses with over 250 bytes of authentication data were misread.
+- PostgreSQL `Execute` messages were taken for error responses.
+- SIP: bodies that are not text, folded headers and `Content-Length` are handled.
+- FTP passive replies without parentheses are read, and numbers out of range rejected.
+- IMAP continuation lines keep their text, and syslog priorities over 191 are rejected.
+- `MIMESniffer` took Java classes for Mach-O programs, and HEIC, HEIF and AVIF images for video.
+
+Wireless and routing:
+
+- 802.11 frames with an HT Control field, A-MSDUs, later fragments, padded headers and frame check sequences were decoded in the wrong place.
+- 802.11 Trigger, Block Ack request and NDP Announcement frames have their transmitter address.
+- OSPF keeps the authentication digest after a packet, and VRRP reads more than 64 addresses.
+
+Capture:
+
+- `statistics()`, `send(_:)`, `setFilter(_:)` and similar calls on a live capture waited until the next packet arrived, if another task was reading.
+- Linux `AFPacketCapture`: filters with `vlan` never matched; packets received before a filter was installed were delivered anyway; `snapshotLength` was ignored without a filter; packets on `lo` arrived twice; `sit`, `ipip` and raw IP devices were labelled Ethernet; and a read kept a processor busy after the interface went down, where it now throws.
+- Linux `AFPacketCapture` without a ring lost VLAN tags, and the original length of packets that were cut. Closing a capture from inside a borrowed read crashed.
+
+### Added
+
+- `CaptureFileWriter.write(_:)` takes a `BorrowedPacketView`, which saves two allocations and a copy per packet.
+- `messageLength` and `observationDomainID` for IPFIX, `asyncID` for SMB2, and `Radiotap.headerLength`.
+
+### Performance
+
+- HPACK decodes Huffman strings through a table and takes about 65% less time.
+- SSH key exchange messages take 83% less, HTTP message heads 30% less.
+- `AFPacketCapture` ends a read at once when it is closed or cancelled.
+
+## [0.5.4] — 2026-12-27
+
+Fixes 25 bugs in tunnels, checksums, serialization and the link and network protocols. Fingerprints, flow tables and serialization take about half the time.
+
+### Fixed
+
+- `Packet.connectionKey` and `communityID` mixed the addresses of a tunnel with the ports inside it. Both now describe the header around the transport, and so do the streams that `TCPReassembler` and the stream assemblers make from a `Packet`. `networkFlow` is always the outermost header.
+- `isTransportChecksumValid` was `false` for packets with an IPv6 routing header and for IPv4 fragments. It now uses the final destination, and is `nil` for fragments. `DecodedStack` checks ICMPv4 inside IPv6.
+- Serializing more data than a header field can describe wrote a wrong length. It now throws the new `SerializationError.valueTooLarge`. `AH` does too.
+- 802.3 frames: padding was decoded as LLC data, and the length was not updated when serializing.
+- `PFLog` read the direction from the wrong place in newer headers, and did not skip the padding after the header.
+- IPv6 packets with a fragment header that are not fragmented are decoded on. Bytes after "no next header" are kept as payload.
+- GTPv1 looked for extension headers when the flag for them was not set.
+- L2TPv3 was decoded as if it were L2TPv2. It is now an error.
+- ERSPAN type III decoded packets without an Ethernet header as Ethernet.
+- Serializing a decoded `GRE` header kept its old checksum, and `RUDP` ignored whether its checksum covers the data.
+- SCTP SACK chunks with over 1,024 entries and MLDv2 messages with over 512 were cut short.
+- LLDP text identifiers of six characters were shown as MAC addresses.
+- `ICMPv4.quotedFlow` took the payload of later fragments for ports.
+
+### Changed
+
+- IPv4-mapped IPv6 addresses are written as `::ffff:192.0.2.1`.
+
+### Performance
+
+- JA3, JA4, JA4X, JA4H and HASSH take 54–78% less time, Community ID about half, and `X509Certificate.sha256Fingerprint` 20% less.
+- `ConnectionKey` is a flat value: updating a flow table takes half the time for IPv4 and a third less for IPv6.
+- Serializing Ethernet, IP, TCP and UDP writes the headers in place, in 63% less time. `Packet.serializedData()` takes about 40% less.
+- `Packet.connectionKey` takes a third less time and checking the checksums of a `Packet` 60% less. Looking for a layer by its type no longer goes through a dynamic cast.
+- `SCTP.isChecksumValid` takes 70% less time.
+- `stage-bench` has new stages for the accessors of `Packet`.
+
+## [0.5.3] — 2026-12-27
+
+Fixes 20 bugs in TLS, DTLS, QUIC and certificates and in their fingerprints, and parses certificates nine times faster.
+
+### Fixed
+
+- Absurd version numbers in certificates, Kerberos and LDAP messages crashed. So did serializing an `AH` with an integrity check value longer than 1,020 bytes.
+- `DTLSDecoder` reserved as much memory as a handshake message claimed to need. It now keeps only what has arrived.
+- JA4 and JA4S use the first and last byte of the ALPN value, also when it is not UTF-8.
+- JA4 left GREASE values among the signature algorithms, and said that there was no server name when the extension was there but empty.
+- JA4T and JA4TS left out the End of Option List and the padding after it.
+- `TLSClientHello.versionName` named the lowest version that a DTLS client offers, not the highest.
+- `TLS.isTruncated` was `true` for complete handshakes followed by encrypted messages, and `DTLS.isTruncated` for datagrams that also hold DTLS 1.3 encrypted records.
+- `TLS.consumedBytes` and `layerContents` counted the start of a record that was cut off in its header.
+- X.509 name attributes of uncommon string types were dropped. Values that are not text are now given as `#` and hexadecimal DER, and JA4X includes them.
+- X.509 object identifiers with parts up to 128 bits long, such as `2.25.…`, are read.
+- `X509Certificate.publicKeyBits` rounded the size of RSA keys up to whole bytes.
+- X.509 dates before October 1582 were off by several days.
+- QUIC Version Negotiation packets with connection IDs longer than 20 bytes were rejected.
+
+### Changed
+
+- JA4 and JA4S of DTLS write the version as `d1`, `d2` or `d3`, as the specification says. Stored fingerprints of DTLS traffic change: what was `d13…` is now `dd3…`.
+
+### Performance
+
+- Parsing a certificate takes 1.5 µs instead of 13.4 µs and 16 memory allocations instead of 163. A TLS 1.2 server handshake in a stream takes 76% less time, JA4X 70% less.
+- A QUIC Initial takes 42% less time, a DNS response 36% less and a DNS query 11% less.
+- `stage-bench` now times TLS 1.2 certificates in a stream. Its server flight selected TLS 1.3, so they were never read.
+
+## [0.5.2] — 2026-12-27
+
+Fixes more than 30 bugs in TCP, HTTP, TLS, SSH and IP fragment reassembly, and makes following streams faster.
+
+### Fixed
+
+TCP:
+
+- `overlapPolicy: .firstWins`: a later segment could overwrite bytes that had arrived earlier.
+- A capture that starts on a keep-alive probe held back the stream, then reported a gap of one byte that did not exist.
+- Bytes missing right before a FIN were not reported. The end of the stream now has their number as its `gapLength`, also when the segment with the FIN was itself cut off by the snapshot length.
+- A half-closed connection started again as a new one after the stream timeout, although the other side was still sending.
+- A segment that repeats the end of a reset stream before going on delivered the old bytes twice.
+- Data past a FIN could leave streams behind that were never removed, beyond `maximumStreams`.
+- `TCPConnectionAssembler.flush` kept a connection seen in one direction only, such as an unanswered SYN, for a second timeout, and never said that it had closed.
+
+HTTP:
+
+- The answer to `CONNECT` counted as having a body, made of the bytes in the tunnel.
+- A `HEAD` request was remembered across connections, so that the first response on a new connection using the same ports lost its body.
+- `Transfer-Encoding` over two lines was misread. A response whose last coding is not `chunked` now runs until the connection closes, and one that has a `Content-Length` as well no longer goes by it.
+- `Content-Length: 5, 5` was read as no body, and `contentLength` returned negative numbers.
+- `bodyFraming` gave responses with status 1xx, 204 and 304 a body if they had a `Content-Length`.
+- Names of headers with letters of other scripts could match: `Tranſfer-Encoding` counted as `Transfer-Encoding`.
+- An empty line before a request or response lost the rest of the stream.
+- A chunk-size line longer than 256 bytes was accepted or not depending on how it was split into segments. The limit is now 4,096 bytes.
+- A body that runs until the connection closes was not reported if bytes were missing. It now is, with `bodyTruncated` set.
+- A start line with non-ASCII characters that was not complete yet was taken for something other than HTTP.
+- A chunk trailer limit of `.max` crashed.
+- `HTTPStreamAssembler.close` returned streams in random order.
+
+TLS and SSH:
+
+- After a HelloRetryRequest the real ServerHello was never reported.
+- SSH packets that may come at any time, such as `SSH_MSG_IGNORE`, hid a KEXINIT after them.
+- SSH banners after lines of UTF-8 text, or after a long line, were missed.
+- HTTP, TLS and SSH streams were given up when they paused for longer than the timeout, although ACKs or keep-alives showed that the connection was alive.
+
+IP fragments:
+
+- An IPv6 fragment that is a whole packet was mixed with the fragments of another one.
+- IPv6 fragments that name different next headers never completed.
+- IPv6 extension headers before the fragment header were missing from the result.
+- Fragments inside an IPv6 tunnel were rebuilt with the addresses of the tunnel.
+- `mayBeFragment` said no for tunnels, so `CapturedPacket` input missed fragments that `Packet` input found.
+- IPv6 fragments with an impossible length were accepted, and a last fragment cut off by the snapshot length produced a datagram that was too short.
+- A datagram reassembled from a `DecodedStack` had the current time, not that of the fragment that completed it.
+
+### Changed
+
+- `DefragmentationResult.passThrough` no longer claims to cover packets with Don't Fragment set. As before, they are reassembled.
+
+### Performance
+
+- `StreamAssembler`, `HTTPStreamAssembler`, `TLSStreamAssembler` and `SSHStreamAssembler` find the state of a stream without a second lookup, and no longer copy the start of streams that are not theirs. A segment of an HTTP response takes 27% less time, TLS bulk data 41% less, and a protocol that is none of the three 66% less.
+- `TCPConnectionAssembler` with 4,096 flows takes 30% less time per segment.
+- `IPDefragmenter` takes 28% less time per fragment, and 57% less for a packet that is not one.
+
+## [0.5.1] — 2026-12-27
+
+Makes TCP reassembly three to five times faster and fixes 12 bugs in capture file reading and writing.
+
+### Fixed
+
+- `CaptureFileReader`: after a cut-off or damaged record, `packets()`, `packetBatches` and repeated `forEachBorrowedPacket` calls went on reading from the middle of it and returned packets that were never captured. The file now ends there.
+- `CaptureFileReader`: reading pcapng metadata (such as `interfaceDescriptions`) inside a borrowed read could deadlock with another thread asking for it at the same moment.
+- pcapng: `if_tsoffset` was ignored, so an interface that uses it had all its times off by that offset.
+- `packetBatches(maxCount:)` crashed for very large values such as `.max`.
+- `CaptureFileReader.linkType` said Ethernet when any other block came before the first interface block.
+- pcapng: packets in the obsolete Packet Block, which old files have, were skipped without notice.
+- `PcapFileReader`: times after January 2038 in classic pcap files came out before 1970.
+- `PcapFileReader.close()` waited forever while a read was waiting on a pipe. It now returns within half a second.
+- `CaptureFileWriter`: more than 64 KB of names for one address, or an interface name that long, corrupted the block. Names now go into as many records as they need. A comment that is too long is cut between characters, not inside one.
+- `LinkType`: on Apple platforms PFSYNC files got a different link type from each reader, and `CaptureFileWriter` wrote the wrong number for them.
+- `CaptureStatistics.dropRate` counted dropped packets twice, so half of all packets dropped was reported as a third.
+- The documentation said an iterator ends at once after `close()`. It first delivers what it had read ahead, at most 63 packets.
+
+### Added
+
+- `stage-bench` times every stage of the pipeline on its own, then the whole pipeline built up one stage at a time over a realistic mix of traffic.
+
+### Performance
+
+Measured on one Mac (M4 Pro), release build, 0.5.0 → 0.5.1:
+
+- TCP reassembly looks each stream up once per segment instead of three times and changes it in place: 239 → 83 ns per segment in order, 384 → 74 ns with 4,096 flows. `TCPConnectionAssembler` with 4,096 flows: 965 → 236 ns.
+- `Flow` and `ConnectionKey` hash their addresses and ports as whole words, so updating a flow table takes about 30% less time.
+- `IPDefragmenter` no longer allocates to look a fragment up: 496 → 422 ns per fragment.
+- Reading, decoding and recovering HTTP, TLS and SSH from mixed traffic: 2,240 → 1,820 ns per packet.
+
 ## [0.5.0] — 2026-12-27
 
 Makes `Packet.decode` faster, especially on several threads, and adds `StreamAssembler`, which recovers HTTP, TLS and SSH from one pass over the TCP streams. Existing APIs are unchanged.

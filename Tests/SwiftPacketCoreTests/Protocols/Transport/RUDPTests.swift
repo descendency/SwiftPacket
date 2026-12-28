@@ -23,4 +23,13 @@ struct RUDPTests {
         #expect(decoded.checksum != 0)
         #expect(String(data: decoded.payload, encoding: .utf8) == "hello")
     }
+
+    @Test("CHK selects whether the checksum covers the data")
+    func checksumCoverage() throws {
+        let data = Payload(Data("abcd".utf8))
+        let headerOnly = try serializeLayers([RUDP(ack: true, sequenceNumber: 1, ackNumber: 2), data])
+        #expect(internetChecksum(Data(headerOnly.prefix(6))) == 0)
+        let full = try serializeLayers([RUDP(ack: true, chk: true, sequenceNumber: 1, ackNumber: 2), data])
+        #expect(internetChecksum(full) == 0)
+    }
 }

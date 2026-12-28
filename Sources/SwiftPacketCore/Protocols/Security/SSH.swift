@@ -29,7 +29,9 @@ public struct SSHIdentification: Sendable, Equatable {
 
     /// Parses an SSH banner from `data`, skipping up to 32 RFC 4253 §4.2
     /// pre-banner lines before the `SSH-…` identification line (within the
-    /// first 4,096 bytes). Accepts LF or CRLF line endings.
+    /// first 4,096 bytes). Accepts LF or CRLF line endings. Pre-banner lines
+    /// may be UTF-8 and of any length; the identification line itself is
+    /// limited to 255 bytes.
     public static func parse(_ data: Data) -> SSHIdentification? {
         let limit = min(data.count, 4096)
         let base = data.startIndex
@@ -37,10 +39,9 @@ public struct SSHIdentification: Sendable, Equatable {
         var linesScanned = 0
 
         while offset < limit, linesScanned < 32 {
-            // Find next LF within the remaining window (each banner line ≤ 255 bytes).
-            let lineMax = min(limit, offset + 255)
+            // Find next LF within the remaining window.
             var lfOffset: Int?
-            for idx in offset..<lineMax {
+            for idx in offset..<limit {
                 if data[base + idx] == 0x0A {
                     lfOffset = idx
                     break
@@ -53,6 +54,7 @@ public struct SSHIdentification: Sendable, Equatable {
             linesScanned += 1
 
             if line.hasPrefix("SSH-") {
+                guard nextOffset - offset <= 255 else { return nil }
                 // SSH-<protoversion>-<softwareversion>[ <comments>]
                 let afterPrefix = line.dropFirst(4)
                 guard let dash = afterPrefix.firstIndex(of: "-") else { return nil }
@@ -73,10 +75,11 @@ public struct SSHIdentification: Sendable, Equatable {
                     comments: comments, bytesConsumed: nextOffset)
             }
 
-            // RFC 4253 §4.2: pre-banner lines must be printable text (not binary).
+            // Pre-banner lines are text, usually UTF-8 (RFC 4253 §4.2), so
+            // control characters mean this is some binary protocol.
             for idx in offset..<end {
                 let byte = data[base + idx]
-                if byte == 0 || (byte < 0x20 && byte != 0x09) || byte >= 0x7F {
+                if (byte < 0x20 && byte != 0x09) || byte == 0x7F {
                     return nil
                 }
             }
@@ -128,24 +131,39 @@ public struct SSHKEXInit: Sendable {
     }
 
     private static func parsePayload(_ payload: Data, bytesConsumed: Int) -> SSHKEXInit? {
-        var reader = ByteReader(payload)
-        guard let messageCode = try? reader.readUInt8(), messageCode == 20,  // SSH_MSG_KEXINIT
-            let cookie = try? reader.readBytes(16)
+        payload.withUnsafeBytes { bytes in
+            var reader = RawByteReader(bytes: bytes)
+            return parsePayload(&reader, bytesConsumed: bytesConsumed)
+        }
+    }
+
+    /// Reads a list of names separated by commas (RFC 4251 §5).
+    private static func nameList(_ reader: inout RawByteReader) -> [String]? {
+        guard let length = reader.nextUInt32(), let bytes = reader.nextReader(Int(length))?.rest else { return nil }
+        guard !bytes.isEmpty else { return [] }
+        var names: [String] = []
+        names.reserveCapacity(bytes.reduce(1) { $0 + ($1 == 0x2C ? 1 : 0) })
+        var start = 0
+        while start < bytes.count {
+            let end = bytes.firstOffset(of: 0x2C, in: start..<bytes.count) ?? bytes.count
+            if end > start {
+                names.append(String(decoding: UnsafeRawBufferPointer(rebasing: bytes[start..<end]), as: UTF8.self))
+            }
+            start = end + 1
+        }
+        return names
+    }
+
+    private static func parsePayload(_ reader: inout RawByteReader, bytesConsumed: Int) -> SSHKEXInit? {
+        guard reader.nextUInt8() == 20,  // SSH_MSG_KEXINIT
+            let cookie = reader.nextReader(16)?.rest
         else { return nil }
 
-        func nameList() -> [String]? {
-            guard let length = try? reader.readUInt32(),
-                let bytes = try? reader.readBytes(Int(length))
-            else { return nil }
-            let text = String(decoding: bytes, as: UTF8.self)
-            return text.isEmpty ? [] : text.split(separator: ",").map(String.init)
-        }
-
-        guard let kex = nameList(), let hostKey = nameList(),
-            let encC2S = nameList(), let encS2C = nameList(),
-            let macC2S = nameList(), let macS2C = nameList(),
-            let compC2S = nameList(), let compS2C = nameList(),
-            let langC2S = nameList(), let langS2C = nameList()
+        guard let kex = nameList(&reader), let hostKey = nameList(&reader),
+            let encC2S = nameList(&reader), let encS2C = nameList(&reader),
+            let macC2S = nameList(&reader), let macS2C = nameList(&reader),
+            let compC2S = nameList(&reader), let compS2C = nameList(&reader),
+            let langC2S = nameList(&reader), let langS2C = nameList(&reader)
         else { return nil }
 
         return SSHKEXInit(

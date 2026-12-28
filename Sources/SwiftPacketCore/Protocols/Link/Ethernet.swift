@@ -80,7 +80,7 @@ extension Ethernet {
             }
             // A type field below 1536 is an 802.3 length, not an EtherType.
             if etherType.rawValue < 1536 {
-                return (layer, .next(.llc, payload))
+                return (layer, .next(.llc, etherType.lengthFramed(payload)))
             }
             return (layer, routing.etherType(etherType, payload))
         }
@@ -89,14 +89,36 @@ extension Ethernet {
 
 // MARK: - Serialization
 
+extension EtherType {
+    /// Whether the field holds an IEEE 802.3 frame length instead of a type.
+    private var isLength: Bool { rawValue <= 1500 }
+
+    /// The part of `payload` an 802.3 length covers: short frames are padded
+    /// to the Ethernet minimum, and the length does not count the padding.
+    func lengthFramed(_ payload: Data) -> Data {
+        isLength ? payload.headSlice(Int(rawValue)) : payload
+    }
+
+    /// The value to write in front of `payloadCount` bytes: a type as it is,
+    /// an 802.3 length fixed up when `options` ask for it.
+    func wireValue(payloadCount: Int, layer: LayerType, options: SerializeOptions) throws -> UInt16 {
+        guard isLength, options.fixLengths, payloadCount > 0 else { return rawValue }
+        guard payloadCount <= 1500 else {
+            throw SerializationError.valueTooLarge(layer, field: "802.3 length")
+        }
+        return UInt16(payloadCount)
+    }
+}
+
 extension Ethernet: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
-        var writer = ByteWriter()
-        writer.writeMACAddress(destination)
-        writer.writeMACAddress(source)
-        writer.writeUInt16(etherType.rawValue)
+        let type = try etherType.wireValue(payloadCount: buffer.count, layer: .ethernet, options: options)
         appendTrailer(to: &buffer)
-        buffer.prepend(writer.data)
+        buffer.prepend(count: 14) { frame in
+            // Six bytes each; the source overwrites the last two of the first word.
+            frame.store(destination.rawValue << 16, at: 0)
+            frame.store(source.rawValue << 16 | UInt64(type), at: 6)
+        }
     }
 
     /// Re-attaches a decoded frame's trailing bytes (minimum-length padding,

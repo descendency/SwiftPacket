@@ -121,6 +121,7 @@ struct RadiotapTests: DocumentationAddresses {
         beacon += [0, UInt8(ssidBytes.count)] + ssidBytes
         // IE 1: Supported Rates
         beacon += [1, 2, 0x82, 0x84]
+        beacon += [0xDE, 0xAD, 0xBE, 0xEF]  // FCS, as the radiotap flags say
 
         let packet = Packet.decode(Data(rt + beacon), startingAt: .radiotap, using: .standard)
         let tap = try #require(packet.layer(Radiotap.self))
@@ -186,5 +187,47 @@ struct RadiotapTests: DocumentationAddresses {
         let pkt = Packet.decode(Data(dot11), startingAt: .dot11, using: .standard)
         #expect(pkt.summary == "802.11 | Payload")
         #expect(pkt.layer(Dot11.self)?.bssid?.description == "11:11:11:11:11:11")
+    }
+
+    @Test("the 802.11 layer does not see the frame check sequence")
+    func frameCheckSequence() throws {
+        // A probe request with one element, and an FCS that reads as an SSID "AB".
+        let probe = hexBytes("4000 0000 ffffffffffff 222222222222 ffffffffffff 0000 010182")
+        let wire = hexBytes("0000 0900 02000000 10") + probe + hexBytes("00024142")
+        let packet = Packet.decode(wire, startingAt: .radiotap, using: .standard)
+        let dot11 = try #require(packet.layer(Dot11.self))
+        #expect(dot11.managementElements.map(\.id) == [1])
+        #expect(packet.layer(Radiotap.self)?.payload.count == probe.count + 4)
+        #expect(try packet.serializedData() == wire)
+
+        var stack = DecodedStack()
+        StackDecoder(registry: .standard).decode(wire, startingAt: .radiotap, into: &stack)
+        #expect(stack.decodeFailure == nil)
+    }
+
+    @Test("padding between the 802.11 header and its payload is skipped")
+    func dataPadding() throws {
+        let addresses = "0000 111111111111 222222222222 333333333333 0000"
+        let ip = hexBytes("aaaa03 000000 0800") + Data(ProtocolFixtures.ipv4Header)
+        let asCaptured = SerializeOptions(fixLengths: false, computeChecksums: false)
+        // A 26-byte QoS header needs two bytes, a 24-byte one none.
+        for header in ["8801" + addresses + "0000 0000", "0801" + addresses] {
+            let wire = hexBytes("0000 0900 02000000 20" + header) + ip
+            let packet = Packet.decode(wire, startingAt: .radiotap, using: .standard)
+            #expect(packet.summary.hasPrefix("Radiotap | 802.11 | LLC | IPv4"))
+            #expect(packet.layer(Dot11.self)?.layerType == .dot11)
+            #expect(try packet.serializedData(options: asCaptured) == wire)
+        }
+    }
+
+    @Test("a crafted header reports its serialized length")
+    func craftedHeaderLength() throws {
+        let headers = [
+            Radiotap(), Radiotap(flags: 0), Radiotap(rate: 2, channelFrequency: 2412),
+            Radiotap(flags: 0, rate: 2, channelFrequency: 2412, antennaSignal: -40),
+        ]
+        for header in headers {
+            #expect(try serializeLayers([header]).count == header.headerLength)
+        }
     }
 }

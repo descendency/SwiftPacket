@@ -106,7 +106,8 @@ extension RUDP: SerializableLayer {
         var out = writer.data
         let cksum: UInt16
         if options.computeChecksums {
-            cksum = internetChecksum(header: out, payload: buffer)
+            // CHK says whether the checksum covers the data too.
+            cksum = chk ? internetChecksum(header: out, payload: buffer) : internetChecksum(out)
         } else {
             cksum = checksum
         }

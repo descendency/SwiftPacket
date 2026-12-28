@@ -31,4 +31,37 @@ struct IPv6ExtensionTests {
         #expect(p6in4.summary == "IPv4 | IPv6")
         #expect(p6in4.layer(IPv6.self)?.payload.isEmpty == true)
     }
+
+    @Test("an atomic fragment decodes on into its transport; a real first fragment does not")
+    func atomicFragment() throws {
+        func decode(moreFragments: Bool) throws -> Packet {
+            let wire = try serializeLayers([
+                IPv6(nextHeader: .fragment, sourceAddress: .loopback, destinationAddress: .loopback),
+                IPv6Fragment(nextHeader: .udp, fragmentOffset: 0, moreFragments: moreFragments, identification: 9),
+                UDP(sourcePort: 1000, destinationPort: 2000), Payload(Data("abcd".utf8)),
+            ])
+            return Packet.decode(wire, startingAt: .ipv6, using: .standard)
+        }
+        let atomic = try decode(moreFragments: false)
+        #expect(atomic.summary == "IPv6 | IPv6Fragment | UDP | Payload")
+        #expect(atomic.isTransportChecksumValid == true)
+        #expect(try decode(moreFragments: true).summary == "IPv6 | IPv6Fragment | Payload")
+    }
+
+    @Test("options too long for an extension header throw instead of trapping")
+    func oversizeOptions() throws {
+        let field = "header extension length"
+        #expect(throws: SerializationError.valueTooLarge(.ipv6HopByHop, field: field)) {
+            try serializeLayers([IPv6HopByHop(nextHeader: .udp, options: Data(count: 2_047))])
+        }
+        #expect(throws: SerializationError.valueTooLarge(.ipv6DestinationOptions, field: field)) {
+            try serializeLayers([IPv6DestinationOptions(nextHeader: .udp, options: Data(count: 2_047))])
+        }
+        #expect(throws: SerializationError.valueTooLarge(.ipv6Routing, field: field)) {
+            try serializeLayers([
+                IPv6Routing(nextHeader: .udp, routingType: 0, segmentsLeft: 0, routingData: Data(count: 2_045))
+            ])
+        }
+        #expect(try serializeLayers([IPv6HopByHop(nextHeader: .udp, options: Data(count: 2_046))]).count == 2_048)
+    }
 }

@@ -46,4 +46,42 @@ struct Dot11Tests: DocumentationAddresses {
         #expect(decoded.qosControl == 0x0005)
         #expect(decoded.bssid == nil)
     }
+
+    /// LLC/SNAP carrying an IPv4 header.
+    private static let llcIPv4 = hexBytes("aaaa03 000000 0800") + Data(ProtocolFixtures.ipv4Header)
+
+    /// A to-DS data frame; `middle` follows address 3.
+    private static func dataFrame(_ frameControl: String, _ middle: String, _ payload: Data) -> Packet {
+        let header = hexBytes(frameControl + "0000 111111111111 222222222222 333333333333" + middle)
+        return Packet.decode(header + payload, startingAt: .dot11, using: .standard)
+    }
+
+    @Test("the HT Control field belongs to the header of QoS data and management frames")
+    func htControl() throws {
+        let data = Self.dataFrame("8881", "0000 0000 deadbeef", Self.llcIPv4)
+        #expect(data.summary.hasPrefix("802.11 | LLC | IPv4"))
+        #expect(data.layer(Dot11.self)?.layerContents.count == 30)
+        // In a data frame without QoS the bit means strict ordering.
+        #expect(Self.dataFrame("0881", "0000", Self.llcIPv4).summary.hasPrefix("802.11 | LLC | IPv4"))
+
+        let probe = hexBytes("4080 0000 ffffffffffff 222222222222 ffffffffffff 0000 deadbeef 00026869")
+        let management = try #require(try Dot11Decoder().decode(probe).layer as? Dot11)
+        #expect(management.ssid == "hi")
+    }
+
+    @Test("aggregates and later fragments do not go to the LLC decoder")
+    func payloadsWithoutLLC() {
+        let subframe = hexBytes("333333333333 222222222222 001c") + Self.llcIPv4
+        #expect(Self.dataFrame("8801", "0000 8000", subframe).summary == "802.11 | Payload")
+        #expect(Self.dataFrame("0801", "1100", Data([1, 2, 3, 4])).summary == "802.11 | Payload")
+        #expect(Self.dataFrame("0805", "1000", Self.llcIPv4).summary.hasPrefix("802.11 | LLC | IPv4"))
+    }
+
+    @Test("Trigger, beamforming poll and NDP announcement frames have a transmitter", arguments: ["24", "44", "54"])
+    func controlFrameTransmitter(frameControl: String) throws {
+        let frame = hexBytes(frameControl + "00 0000 111111111111 222222222222 00")
+        let dot11 = try #require(try Dot11Decoder().decode(frame).layer as? Dot11)
+        #expect(dot11.address2 == MACAddress(0x22, 0x22, 0x22, 0x22, 0x22, 0x22))
+        #expect(dot11.payload.count == 1)
+    }
 }

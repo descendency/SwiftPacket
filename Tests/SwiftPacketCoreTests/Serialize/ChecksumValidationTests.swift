@@ -149,4 +149,73 @@ struct ChecksumValidationTests: PrivateAddresses {
             #expect(Packet.decode(icmpV6, startingAt: .ipv6, using: .standard).isTransportChecksumValid == true)
         }
     }
+
+    private static func stack(_ wire: Data, startingAt first: LayerType) -> DecodedStack {
+        var stack = DecodedStack()
+        StackDecoder().decode(wire, startingAt: first, into: &stack)
+        return stack
+    }
+
+    @Test("with segments left, IPv6 transport checksums cover the final destination")
+    func routingHeader() throws {
+        let source = try #require(IPv6Address(string: "2001:db8::1"))
+        let nextStop = try #require(IPv6Address(string: "2001:db8::2"))
+        let final = try #require(IPv6Address(string: "2001:db8::3"))
+        // The checksum as the sender computes it, for the final destination.
+        let udp = try serializeLayers([
+            IPv6(nextHeader: .udp, sourceAddress: source, destinationAddress: final),
+            UDP(sourcePort: 1000, destinationPort: 2000), Payload(Data("abcd".utf8)),
+        ]).dropFirst(40)
+        let addressList = Data(count: 4) + Data(final.bytes)
+        let segmentList = Data([1, 0, 0, 0]) + Data(final.bytes) + Data(nextStop.bytes)
+        for (type, routingData) in [(UInt8(0), addressList), (2, addressList), (4, segmentList)] {
+            let routing = IPv6Routing(nextHeader: .udp, routingType: type, segmentsLeft: 1, routingData: routingData)
+            let ipv6 = IPv6(nextHeader: .routing, sourceAddress: source, destinationAddress: nextStop)
+            let wire = try serializeLayers([ipv6, routing, Payload(Data(udp))])
+            let packet = Packet.decode(wire, startingAt: .ipv6, using: .standard)
+            #expect(packet.summary == "IPv6 | IPv6Routing | UDP | Payload")
+            #expect(packet.isTransportChecksumValid == true, "type \(type)")
+            #expect(Self.stack(wire, startingAt: .ipv6).isTransportChecksumValid == true, "type \(type)")
+            #expect(try packet.serializedData() == wire, "type \(type)")
+
+            // Only the innermost IPv6 header's own routing header counts.
+            let plain = try serializeLayers([
+                ipv6, IPv6Routing(nextHeader: .ipv6, routingType: type, segmentsLeft: 1, routingData: routingData),
+                IPv6(nextHeader: .udp, sourceAddress: source, destinationAddress: nextStop),
+                UDP(sourcePort: 1000, destinationPort: 2000),
+            ])
+            let tunneled = Packet.decode(plain, startingAt: .ipv6, using: .standard)
+            #expect(tunneled.isTransportChecksumValid == true, "type \(type)")
+            #expect(Self.stack(plain, startingAt: .ipv6).isTransportChecksumValid == true, "type \(type)")
+        }
+    }
+
+    @Test("an IPv4 fragment has no transport checksum to validate")
+    func fragment() throws {
+        let source = IPv4Address(10, 0, 0, 1)
+        let destination = IPv4Address(10, 0, 0, 2)
+        let datagram = try serializeLayers([
+            IPv4(proto: .udp, sourceAddress: source, destinationAddress: destination),
+            UDP(sourcePort: 1000, destinationPort: 2000), Payload(Data(repeating: 0x41, count: 64)),
+        ]).dropFirst(20)
+        let first = try serializeLayers([
+            IPv4(dontFragment: false, moreFragments: true, proto: .udp, sourceAddress: source,
+                 destinationAddress: destination),
+            Payload(Data(datagram.prefix(32))),
+        ])
+        let packet = Packet.decode(first, startingAt: .ipv4, using: .standard)
+        #expect(packet.contains(.udp))
+        #expect(packet.isTransportChecksumValid == nil)
+        #expect(Self.stack(first, startingAt: .ipv4).isTransportChecksumValid == nil)
+    }
+
+    @Test("StackDecoder validates ICMPv4 carried by IPv6, like Packet")
+    func icmpv4OverIPv6() throws {
+        let wire = try serializeLayers([
+            IPv6(nextHeader: .icmp, sourceAddress: .loopback, destinationAddress: .loopback),
+            ICMPv4(echoRequest: true, identifier: 1, sequenceNumber: 1),
+        ])
+        #expect(Packet.decode(wire, startingAt: .ipv6, using: .standard).isTransportChecksumValid == true)
+        #expect(Self.stack(wire, startingAt: .ipv6).isTransportChecksumValid == true)
+    }
 }

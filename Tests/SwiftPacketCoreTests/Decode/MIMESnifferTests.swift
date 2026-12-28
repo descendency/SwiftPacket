@@ -22,4 +22,17 @@ struct MIMESnifferTests {
         #expect(MIMESniffer.sniff(Data([0x00, 0x01, 0x02, 0xFF, 0xFE])) == nil)
         #expect(MIMESniffer.sniff(Data()) == nil)
     }
+
+    @Test("shared signatures are told apart by what follows them", arguments: [
+        ([0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52], "application/java-vm"),
+        ([0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2], "application/x-mach-binary"),
+        ([0, 0, 0, 24] + Array("ftypheic".utf8), "image/heic"),
+        ([0, 0, 0, 24] + Array("ftypmif1".utf8), "image/heif"),
+        ([0, 0, 0, 24] + Array("ftypavif".utf8), "image/avif"),
+        ([0, 0, 0, 24] + Array("ftypisom".utf8), "video/mp4"),
+        ([0, 0, 0, 24] + Array("ftyp".utf8), "video/mp4"),
+    ] as [([UInt8], String)])
+    func sharedSignatures(bytes: [UInt8], type: String) {
+        #expect(MIMESniffer.sniff(bytes) == type)
+    }
 }

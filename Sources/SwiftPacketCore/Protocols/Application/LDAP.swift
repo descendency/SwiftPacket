@@ -60,12 +60,12 @@ public struct LDAPMessage: Sendable, Equatable {
         switch opElem.tagNumber {
         case 0:  // BindRequest ::= [APPLICATION 0] SEQUENCE { version INTEGER, name LDAPDN, authentication CHOICE }
             guard let fields = try? opElem.children(), fields.count >= 3,
-                let ver = fields[0].integerValue
+                let ver = fields[0].integerValue.flatMap({ Int(exactly: $0) })
             else { return nil }
             let dn = String(decoding: fields[1].content, as: UTF8.self)
             // context [0] = simple password auth; [3] = SASL
             let isSimple = fields[2].isContextSpecific(0)
-            op = .bindRequest(version: Int(ver), name: dn, isSimpleAuth: isSimple)
+            op = .bindRequest(version: ver, name: dn, isSimpleAuth: isSimple)
 
         case 1:  // BindResponse
             guard let fields = try? opElem.children(), fields.count >= 3,

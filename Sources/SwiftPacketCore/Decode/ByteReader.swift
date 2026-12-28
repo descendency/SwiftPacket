@@ -131,6 +131,17 @@ public struct ByteReader: Sendable {
         cursor += n
     }
 
+    /// Advances the cursor past any zero bytes that come next.
+    mutating func skipZeros() {
+        let offset = cursor - start
+        cursor += data.withUnsafeBytes { bytes in
+            var end = offset
+            while end + 8 <= bytes.count, bytes.loadUnaligned(fromByteOffset: end, as: UInt64.self) == 0 { end += 8 }
+            while end < bytes.count, bytes[end] == 0 { end += 1 }
+            return end - offset
+        }
+    }
+
     // MARK: - Non-consuming peeks
 
     /// Reads the next byte without advancing the cursor.
@@ -157,7 +168,8 @@ struct RawByteReader {
     private let bytes: UnsafeRawBufferPointer
     private var cursor: Int = 0
 
-    fileprivate init(bytes: UnsafeRawBufferPointer) {
+    /// Valid only as long as `bytes` is.
+    init(bytes: UnsafeRawBufferPointer) {
         self.bytes = bytes
     }
 
@@ -237,6 +249,23 @@ struct RawByteReader {
         return RawByteReader(bytes: UnsafeRawBufferPointer(rebasing: bytes[cursor..<(cursor + n)]))
     }
 
+    /// A big-endian integer of three bytes, or `nil` (consuming nothing) if it
+    /// is cut off.
+    @inline(__always)
+    mutating func nextUInt24() -> Int? {
+        guard remaining >= 3 else { return nil }
+        defer { cursor += 3 }
+        return Int(byte(0)) << 16 | Int(byte(1)) << 8 | Int(byte(2))
+    }
+
+    /// The next big-endian integer, or `nil` (consuming nothing) if it is cut off.
+    @inline(__always)
+    mutating func nextUInt32() -> UInt32? {
+        guard remaining >= 4 else { return nil }
+        defer { cursor += 4 }
+        return UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: cursor, as: UInt32.self))
+    }
+
     /// The bytes not yet consumed. Valid only as long as the reader is.
     @inline(__always)
     var rest: UnsafeRawBufferPointer { UnsafeRawBufferPointer(rebasing: bytes[cursor...]) }
@@ -314,5 +343,33 @@ extension Data {
             var reader = RawByteReader(bytes: raw)
             return try body(&reader)
         }
+    }
+}
+
+extension UnsafeRawBufferPointer {
+    /// The offset of the first `byte` in `range`.
+    @inline(__always)
+    func firstOffset(of byte: UInt8, in range: Range<Int>) -> Int? {
+        precondition(range.lowerBound >= 0 && range.upperBound <= count)
+        guard !range.isEmpty, let baseAddress,
+            let found = memchr(baseAddress + range.lowerBound, Int32(byte), range.count)
+        else { return nil }
+        return UnsafeRawPointer(found) - baseAddress
+    }
+
+    /// Whether every byte in `range` is below 0x80.
+    func isASCII(in range: Range<Int>) -> Bool {
+        precondition(range.lowerBound >= 0 && range.upperBound <= count)
+        var bits: UInt64 = 0
+        var offset = range.lowerBound
+        while range.upperBound - offset >= 8 {
+            bits |= loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+            offset += 8
+        }
+        while offset < range.upperBound {
+            bits |= UInt64(self[offset])
+            offset += 1
+        }
+        return bits & 0x8080_8080_8080_8080 == 0
     }
 }

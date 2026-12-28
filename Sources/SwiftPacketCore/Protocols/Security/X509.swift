@@ -10,7 +10,11 @@ import Foundation
 public struct X509NameAttribute: Sendable, Hashable {
     /// The attribute type as a dotted-decimal OID, e.g. `"2.5.4.3"`.
     public let oid: String
+    /// The attribute value as text. A value that is not of a string type is
+    /// given as `#` and the lowercase hex of its DER encoding (RFC 4514 §2.4).
     public let value: String
+    /// The content octets of ``oid`` as they appeared in the certificate.
+    let encodedOID: Data
 
     /// The conventional short name for ``oid`` (`"CN"`, `"O"`, …), if known.
     public var shortName: String? {
@@ -142,6 +146,8 @@ public struct X509Certificate: Sendable {
     /// All X.509 v3 extension OIDs in encoded wire order (including extensions
     /// not otherwise parsed), used by JA4X fingerprinting.
     public let extensionOIDs: [String]
+    /// The content octets of each of ``extensionOIDs``.
+    let encodedExtensionOIDs: [Data]
     /// Whether the certificate is self-issued (issuer equals subject).
     public var isSelfIssued: Bool { issuer == subject }
 
@@ -160,7 +166,7 @@ public struct X509Certificate: Sendable {
 
     /// The SHA-256 digest of the DER encoding, as lowercase hex.
     public var sha256Fingerprint: String {
-        Self.hex(Data(SHA256.hash(data: der)))
+        LowercaseHex.string(digest: SHA256.hash(data: der))
     }
 
     /// The SHA-256 digest in colon-separated hex (`aa:bb:cc:…`), matching
@@ -172,7 +178,7 @@ public struct X509Certificate: Sendable {
     /// The SHA-1 digest of the DER encoding, as lowercase hex. Provided for
     /// interoperability with tools that key on SHA-1 fingerprints.
     public var sha1Fingerprint: String {
-        Self.hex(Data(Insecure.SHA1.hash(data: der)))
+        LowercaseHex.string(digest: Insecure.SHA1.hash(data: der))
     }
 
     /// The SHA-1 digest in colon-separated hex (`aa:bb:cc:…`), matching
@@ -217,27 +223,41 @@ extension X509Certificate {
     /// Throws ``DecodingError`` when the bytes are not a well-formed
     /// certificate; unknown extensions are skipped, not rejected.
     public init(der: Data) throws {
+        self = try der.withUnsafeBytes { try X509Certificate(borrowing: $0, of: der) }
+    }
+
+    /// Parses `bytes`, which are those of `der`.
+    private init(borrowing bytes: UnsafeRawBufferPointer, of der: Data) throws {
+        /// Part of `bytes` as a slice sharing the storage of `der`.
+        func slice(_ part: UnsafeRawBufferPointer) -> Data {
+            guard let start = part.baseAddress, let origin = bytes.baseAddress, !part.isEmpty else { return Data() }
+            let offset = der.startIndex + (start - origin)
+            return der[offset..<(offset + part.count)]
+        }
+
         // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signature }
-        let certificate = try ASN1Element.parse(der)
+        let certificate = try BorrowedASN1Element(parsing: bytes)
         guard certificate.isUniversal(ASN1Element.tagSequence) else {
             throw DecodingError.malformed("certificate is not a SEQUENCE")
         }
         let parts = try certificate.children()
-        guard parts.count >= 3 else {
+        guard parts.count >= 3, let tbs = parts.first else {
             throw DecodingError.malformed("certificate has \(parts.count) parts, expected 3")
         }
-        let tbs = parts[0]
         guard tbs.isUniversal(ASN1Element.tagSequence) else {
             throw DecodingError.malformed("tbsCertificate is not a SEQUENCE")
         }
 
-        var fields = try tbs.children().makeIterator()
+        var fields = try tbs.children()
         var field = fields.next()
 
         // version [0] EXPLICIT INTEGER DEFAULT v1
         var version = 1
         if let candidate = field, candidate.isContextSpecific(0) {
             if let integer = try candidate.children().first, let value = integer.integerValue {
+                guard value < UInt64(Int.max) else {
+                    throw DecodingError.malformed("certificate version \(value) out of range")
+                }
                 version = Int(value) + 1
             }
             field = fields.next()
@@ -248,8 +268,8 @@ extension X509Certificate {
         guard let serial = field, serial.isUniversal(ASN1Element.tagInteger) else {
             throw DecodingError.malformed("certificate serial number missing")
         }
-        self.serialNumber = serial.content.drop(while: { $0 == 0 }).isEmpty
-            ? Data([0]) : Data(serial.content.drop(while: { $0 == 0 }))
+        let serialBytes = serial.content.drop(while: { $0 == 0 })
+        self.serialNumber = serialBytes.isEmpty ? Data([0]) : Data(serialBytes)
 
         // signature AlgorithmIdentifier
         guard let signatureAlgorithm = fields.next(),
@@ -269,9 +289,9 @@ extension X509Certificate {
         guard let validity = fields.next() else {
             throw DecodingError.malformed("certificate validity missing")
         }
-        let bounds = try validity.children()
-        guard bounds.count == 2, let notBefore = bounds[0].timeValue,
-            let notAfter = bounds[1].timeValue
+        var bounds = try validity.children()
+        guard bounds.count == 2, let notBefore = bounds.next()?.timeValue,
+            let notAfter = bounds.next()?.timeValue
         else {
             throw DecodingError.malformed("certificate validity is not two times")
         }
@@ -288,19 +308,15 @@ extension X509Certificate {
         guard let spki = fields.next() else {
             throw DecodingError.malformed("certificate public key missing")
         }
-        let spkiParts = try spki.children()
-        guard spkiParts.count >= 2,
-            let keyAlgorithmParts = try? spkiParts[0].children(),
-            let keyOID = keyAlgorithmParts.first?.oidValue
+        var spkiParts = try spki.children()
+        guard let keyAlgorithm = spkiParts.next(), let key = spkiParts.next(),
+            var keyAlgorithmParts = try? keyAlgorithm.children(),
+            let keyOID = keyAlgorithmParts.next()?.oidValue
         else {
             throw DecodingError.malformed("certificate public key algorithm missing")
         }
         self.publicKeyAlgorithmOID = keyOID
-        self.publicKeyBits = Self.keyBits(
-            algorithm: keyOID,
-            parameters: keyAlgorithmParts.count > 1 ? keyAlgorithmParts[1] : nil,
-            key: spkiParts[1]
-        )
+        self.publicKeyBits = Self.keyBits(algorithm: keyOID, parameters: keyAlgorithmParts.next(), key: key)
 
         // Optional trailing fields: unique IDs [1]/[2], extensions [3].
         var alternativeNames: [X509AlternativeName] = []
@@ -311,29 +327,34 @@ extension X509Certificate {
         var subjectKeyID: Data?
         var authorityKeyID: Data?
         var extensionOIDs: [String] = []
+        var encodedExtensionOIDs: [Data] = []
 
         while let trailing = fields.next() {
             guard trailing.isContextSpecific(3),
                 let extensions = try? trailing.children().first, // SEQUENCE OF Extension
                 let list = try? extensions.children()
             else { continue }
+            extensionOIDs.reserveCapacity(list.count)
+            encodedExtensionOIDs.reserveCapacity(list.count)
             for ext in list {
                 guard let extParts = try? ext.children(),
-                    let oid = extParts.first?.oidValue,
+                    let identifier = extParts.first,
                     // extnValue OCTET STRING is last; `critical` may sit between.
-                    let value = extParts.last,
-                    value.isUniversal(ASN1Element.tagOctetString)
+                    case let value = extParts.reduce(identifier, { $1 }),
+                    value.isUniversal(ASN1Element.tagOctetString),
+                    let oid = identifier.oidValue
                 else { continue }
                 extensionOIDs.append(oid)
+                encodedExtensionOIDs.append(Data(identifier.content))
                 switch oid {
                 case "2.5.29.14":  // subjectKeyIdentifier ::= OCTET STRING
-                    if let elem = try? ASN1Element.parse(value.content),
+                    if let elem = try? BorrowedASN1Element(parsing: value.content),
                         elem.isUniversal(ASN1Element.tagOctetString)
                     {
-                        subjectKeyID = elem.content
+                        subjectKeyID = slice(elem.content)
                     }
                 case "2.5.29.15":  // keyUsage ::= BIT STRING
-                    if let elem = try? ASN1Element.parse(value.content),
+                    if let elem = try? BorrowedASN1Element(parsing: value.content),
                         let bits = elem.bitStringValue
                     {
                         keyUsage = Self.parseKeyUsage(bits)
@@ -341,28 +362,21 @@ extension X509Certificate {
                 case "2.5.29.17":  // subjectAltName
                     alternativeNames = Self.parseAlternativeNames(value.content)
                 case "2.5.29.19":  // basicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
-                    if let inner = try? ASN1Element.parse(value.content).children() {
-                        if let first = inner.first, let boolVal = first.booleanValue {
-                            isCA = boolVal
-                            if inner.count > 1, let len = inner[1].integerValue, len <= UInt64(Int.max) {
-                                pathLen = Int(len)
-                            }
-                        } else {
-                            isCA = false
-                            if let first = inner.first, let len = first.integerValue, len <= UInt64(Int.max) {
-                                pathLen = Int(len)
-                            }
-                        }
+                    if var inner = try? BorrowedASN1Element(parsing: value.content).children() {
+                        var field = inner.next()
+                        isCA = field?.booleanValue ?? false
+                        if field?.booleanValue != nil { field = inner.next() }
+                        if let length = field?.integerValue, length <= UInt64(Int.max) { pathLen = Int(length) }
                     }
                 case "2.5.29.35":  // authorityKeyIdentifier ::= SEQUENCE { [0] keyIdentifier OPTIONAL, ... }
-                    if let inner = try? ASN1Element.parse(value.content).children() {
+                    if let inner = try? BorrowedASN1Element(parsing: value.content).children() {
                         for child in inner where child.isContextSpecific(0) {
-                            authorityKeyID = child.content
+                            authorityKeyID = slice(child.content)
                             break
                         }
                     }
                 case "2.5.29.37":  // extKeyUsage ::= SEQUENCE OF KeyPurposeId (OID)
-                    if let inner = try? ASN1Element.parse(value.content).children() {
+                    if let inner = try? BorrowedASN1Element(parsing: value.content).children() {
                         extendedKeyUsage = inner.compactMap(\.oidValue)
                     }
                 default:
@@ -378,12 +392,13 @@ extension X509Certificate {
         self.subjectKeyIdentifier = subjectKeyID
         self.authorityKeyIdentifier = authorityKeyID
         self.extensionOIDs = extensionOIDs
+        self.encodedExtensionOIDs = encodedExtensionOIDs
 
-        self.der = certificate.raw
+        self.der = slice(certificate.raw)
     }
 
     /// Decodes X.509 KeyUsage BIT STRING bytes (MSB of byte 0 is bit 0 = digitalSignature).
-    private static func parseKeyUsage(_ bytes: Data) -> X509KeyUsage {
+    private static func parseKeyUsage(_ bytes: UnsafeRawBufferPointer) -> X509KeyUsage {
         var raw: UInt16 = 0
         if let b0 = bytes.first {
             for bit in 0..<8 {
@@ -391,26 +406,31 @@ extension X509Certificate {
             }
         }
         if bytes.count >= 2 {
-            let b1 = bytes[bytes.index(after: bytes.startIndex)]
+            let b1 = bytes[1]
             if (b1 & 0x80) != 0 { raw |= (1 << 8) }
         }
         return X509KeyUsage(rawValue: raw)
     }
 
     /// Name ::= SEQUENCE OF SET OF SEQUENCE { type OID, value ANY }
-    private static func parseName(_ element: ASN1Element) throws -> X509DistinguishedName {
+    private static func parseName(_ element: BorrowedASN1Element) throws -> X509DistinguishedName {
         guard element.isUniversal(ASN1Element.tagSequence) else {
             throw DecodingError.malformed("X.509 name is not a SEQUENCE")
         }
         var attributes: [X509NameAttribute] = []
-        for rdn in try element.children() {
+        let names = try element.children()
+        attributes.reserveCapacity(names.count)
+        for rdn in names {
             guard rdn.isUniversal(ASN1Element.tagSet) else { continue }
             for pair in try rdn.children() {
-                guard let parts = try? pair.children(), parts.count >= 2,
-                    let oid = parts[0].oidValue,
-                    let value = parts[1].stringValue
+                guard var parts = try? pair.children(),
+                    let type = parts.next(), let value = parts.next(),
+                    let oid = type.oidValue
                 else { continue }
-                attributes.append(X509NameAttribute(oid: oid, value: value))
+                attributes.append(
+                    X509NameAttribute(
+                        oid: oid, value: value.stringValue ?? "#" + LowercaseHex.string(value.raw),
+                        encodedOID: Data(type.content)))
             }
         }
         return X509DistinguishedName(attributes: attributes)
@@ -418,9 +438,10 @@ extension X509Certificate {
 
     /// GeneralNames ::= SEQUENCE OF GeneralName, with context-specific tags
     /// for each kind.
-    private static func parseAlternativeNames(_ content: Data) -> [X509AlternativeName] {
-        guard let names = try? ASN1Element.parse(content).children() else { return [] }
+    private static func parseAlternativeNames(_ content: UnsafeRawBufferPointer) -> [X509AlternativeName] {
+        guard let names = try? BorrowedASN1Element(parsing: content).children() else { return [] }
         var result: [X509AlternativeName] = []
+        result.reserveCapacity(names.count)
         for name in names {
             guard name.elementClass == .contextSpecific else { continue }
             switch name.tagNumber {
@@ -431,9 +452,9 @@ extension X509Certificate {
             case 6:
                 result.append(.uri(String(decoding: name.content, as: UTF8.self)))
             case 7:
-                if let address = IPv4Address(name.content) {
+                if let address = IPv4Address(Data(name.content)) {
                     result.append(.ipv4(address))
-                } else if let address = IPv6Address(name.content) {
+                } else if let address = IPv6Address(Data(name.content)) {
                     result.append(.ipv6(address))
                 }
             default:
@@ -444,18 +465,19 @@ extension X509Certificate {
     }
 
     private static func keyBits(
-        algorithm: String, parameters: ASN1Element?, key: ASN1Element
+        algorithm: String, parameters: BorrowedASN1Element?, key: BorrowedASN1Element
     ) -> Int? {
         switch algorithm {
         case "1.2.840.113549.1.1.1", "1.2.840.113549.1.1.10":
             // RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
             guard let keyBytes = key.bitStringValue,
-                let rsa = try? ASN1Element.parse(keyBytes),
+                let rsa = try? BorrowedASN1Element(parsing: keyBytes),
                 let children = try? rsa.children(),
                 let modulus = children.first,
                 modulus.isUniversal(ASN1Element.tagInteger)
             else { return nil }
-            return modulus.content.drop(while: { $0 == 0 }).count * 8
+            let magnitude = modulus.content.drop(while: { $0 == 0 })
+            return magnitude.count * 8 - (magnitude.first?.leadingZeroBitCount ?? 0)
         case "1.2.840.10045.2.1":
             // The named curve rides in the algorithm parameters.
             switch parameters?.oidValue {

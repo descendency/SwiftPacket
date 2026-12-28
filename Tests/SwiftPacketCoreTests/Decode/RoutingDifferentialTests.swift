@@ -11,7 +11,8 @@ struct RoutingDifferentialTests {
     /// Set `SWIFTPACKET_RECORD_ROUTING_GOLDEN=/path/to/file` to write the
     /// corpus's current decode lines to that file instead of comparing. The
     /// checked-in golden was recorded this way against commit 988d54c, before
-    /// any routing code changed.
+    /// any routing code changed. Nine lines were updated since: 802.11
+    /// fragments after the first no longer route to LLC.
     @Test("standard registry decodes the routing corpus exactly as the golden")
     func standardMatchesGolden() throws {
         let items = RoutingCorpus.items()

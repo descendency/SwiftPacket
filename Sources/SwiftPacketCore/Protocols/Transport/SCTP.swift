@@ -116,12 +116,12 @@ public struct SCTPChunk: Sendable, Hashable {
             let dupCount = try? r.readUInt16()
         else { return nil }
         var gaps: [(start: UInt16, end: UInt16)] = []
-        for _ in 0..<min(Int(gapCount), 1024) {
+        for _ in 0..<gapCount {
             guard let s = try? r.readUInt16(), let e = try? r.readUInt16() else { break }
             gaps.append((s, e))
         }
         var dups: [UInt32] = []
-        for _ in 0..<min(Int(dupCount), 1024) {
+        for _ in 0..<dupCount {
             guard let d = try? r.readUInt32() else { break }
             dups.append(d)
         }
@@ -152,14 +152,26 @@ public struct SCTPChunk: Sendable, Hashable {
 
 /// Computes the CRC-32C (Castagnoli, polynomial `0x82F63B78`) checksum used by SCTP (RFC 9260).
 public func crc32c(_ data: Data) -> UInt32 {
-    var crc: UInt32 = 0xFFFF_FFFF
-    for byte in data {
-        crc ^= UInt32(byte)
-        for _ in 0..<8 {
-            crc = (crc & 1) != 0 ? (crc >> 1) ^ 0x82F6_3B78 : (crc >> 1)
-        }
+    data.withUnsafeBytes { ~updateCRC32C(.max, with: $0) }
+}
+
+/// The CRC-32C of each byte value.
+private let crc32cTable: [UInt32] = (0..<256).map { byte in
+    var crc = UInt32(byte)
+    for _ in 0..<8 {
+        crc = (crc & 1) != 0 ? (crc >> 1) ^ 0x82F6_3B78 : crc >> 1
     }
-    return ~crc
+    return crc
+}
+
+private func updateCRC32C(_ initial: UInt32, with bytes: UnsafeRawBufferPointer) -> UInt32 {
+    crc32cTable.withUnsafeBufferPointer { table in
+        var crc = initial
+        for byte in bytes {
+            crc = (crc >> 8) ^ table[Int(UInt8(truncatingIfNeeded: crc) ^ byte)]
+        }
+        return crc
+    }
 }
 
 /// An SCTP common header plus its chunk list (RFC 9260).
@@ -180,11 +192,14 @@ public struct SCTP: Layer {
     /// CRC-32C computed over the packet with bytes `8..<12` zeroed).
     public var isChecksumValid: Bool {
         guard bytes.count >= 12 else { return false }
-        var copy = [UInt8](bytes)
-        copy[8] = 0; copy[9] = 0; copy[10] = 0; copy[11] = 0
-        let computed = crc32c(Data(copy))
+        let zeros: [UInt8] = [0, 0, 0, 0]
+        let crc = bytes.withUnsafeBytes { raw in
+            var crc = updateCRC32C(.max, with: UnsafeRawBufferPointer(rebasing: raw[..<8]))
+            crc = zeros.withUnsafeBytes { updateCRC32C(crc, with: $0) }
+            return updateCRC32C(crc, with: UnsafeRawBufferPointer(rebasing: raw[12...]))
+        }
         // SCTP stores CRC-32C in little-endian wire order (when read big-endian as `checksum`, swap).
-        return computed == checksum.byteSwapped
+        return ~crc == checksum.byteSwapped
     }
 
     public init(

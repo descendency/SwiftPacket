@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import SwiftPacketCore
+import SwiftPacketTestSupport
 
 @Suite("SMB2 and NTLM")
 struct SMBTests {
@@ -67,5 +68,17 @@ struct SMBTests {
         } else {
             Issue.record("Expected sessionSetup body")
         }
+    }
+
+    @Test("an asynchronous message has an AsyncId and no tree id", arguments: [true, false])
+    func asyncHeader(isAsync: Bool) throws {
+        var message = hexBytes("fe534d42 4000 0100 03010000 0f00 0100")
+        message += Data([isAsync ? 3 : 1, 0, 0, 0]) + hexBytes("00000000 0700000000000000")
+        message += hexBytes("05000000 78563412 1100000000000000") + Data(count: 16)
+        message += hexBytes("0900 0000 00000000")
+        let smb = try #require(SMB2Message.parse(message))
+        #expect(smb.treeID == (isAsync ? 0 : 0x1234_5678))
+        #expect(smb.asyncID == (isAsync ? 0x1234_5678_0000_0005 : nil))
+        #expect(smb.sessionID == 0x11)
     }
 }

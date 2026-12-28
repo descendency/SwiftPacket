@@ -92,10 +92,11 @@ public final class CaptureFileReader: ClosablePacketSource, Sendable {
     /// `nil` for classic pcap or if the scan fails.
     private var pcapNGMetadata: PcapNGMetadata? {
         guard format == .pcapng else { return nil }
-        return metadata.value {
-            guard let data = engine.data else { return nil }
-            return try? CaptureFile.readPcapNGFullMetadata(data)
-        }
+        // Fetch the buffer first. A borrowed read's body holds the engine's
+        // lock when it asks for metadata, so taking that lock inside the
+        // cache's would deadlock with it.
+        let data = engine.data
+        return metadata.value { data.flatMap { try? CaptureFile.readPcapNGFullMetadata($0) } }
     }
 
     /// Opens the capture file at `url` using memory mapping.

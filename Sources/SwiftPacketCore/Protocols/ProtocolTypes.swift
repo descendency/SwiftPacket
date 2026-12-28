@@ -123,29 +123,40 @@ extension Packet {
     /// decoder for the protocol, so consumers never have to bucket unrecognized
     /// transports as "other".
     public var ipProtocol: IPProtocol? {
-        for (index, layer) in layers.enumerated() {
-            if let v4 = layer as? IPv4 { return v4.proto }
-            if let v6 = layer as? IPv6 {
-                var proto = v6.nextHeader
-                for next in layers[(index + 1)...] {
-                    if let ext = next as? IPv6HopByHop {
-                        proto = ext.nextHeader
-                    } else if let ext = next as? IPv6Routing {
-                        proto = ext.nextHeader
-                    } else if let ext = next as? IPv6DestinationOptions {
-                        proto = ext.nextHeader
-                    } else if let ext = next as? IPv6Fragment {
-                        proto = ext.nextHeader
-                    } else if let ext = next as? AH {
-                        proto = ext.nextHeader
-                    } else {
-                        break
-                    }
-                }
-                return proto
+        outermostIPIndex.flatMap { ipProtocol(ofIPLayerAt: $0) }
+    }
+
+    func isIP(_ layer: any Layer) -> Bool {
+        let type = type(of: layer)
+        return type == IPv4.self || type == IPv6.self
+    }
+
+    /// The index of the outermost IPv4 or IPv6 layer.
+    var outermostIPIndex: Int? {
+        layers.firstIndex { isIP($0) }
+    }
+
+    /// ``ipProtocol`` for the IP layer at `index`.
+    func ipProtocol(ofIPLayerAt index: Int) -> IPProtocol? {
+        if let v4 = cast(layers[index], to: IPv4.self) { return v4.proto }
+        guard let v6 = cast(layers[index], to: IPv6.self) else { return nil }
+        var proto = v6.nextHeader
+        for next in layers[(index + 1)...] {
+            if let ext = cast(next, to: IPv6HopByHop.self) {
+                proto = ext.nextHeader
+            } else if let ext = cast(next, to: IPv6Routing.self) {
+                proto = ext.nextHeader
+            } else if let ext = cast(next, to: IPv6DestinationOptions.self) {
+                proto = ext.nextHeader
+            } else if let ext = cast(next, to: IPv6Fragment.self) {
+                proto = ext.nextHeader
+            } else if let ext = cast(next, to: AH.self) {
+                proto = ext.nextHeader
+            } else {
+                break
             }
         }
-        return nil
+        return proto
     }
 }
 
@@ -228,6 +239,10 @@ extension LayerType {
     public static let rudp = LayerType(builtIn: 57, name: "RUDP", category: .transport)
     public static let dtls = LayerType(builtIn: 58, name: "DTLS", category: .application)
     public static let linuxSLL2 = LayerType(builtIn: 59, name: "LinuxSLL2", category: .link)
+
+    /// An 802.11 frame whose radiotap header says that its payload is padded to
+    /// a multiple of four bytes. Decodes to a ``Dot11`` layer.
+    static let dot11Padded = LayerType(builtIn: 60, name: "802.11 (padded)", category: .link)
 }
 
 extension LayerType {
@@ -241,5 +256,6 @@ extension LayerType {
         .dhcpv4, .dhcpv6, .ntp, .ipv6Fragment, .cdp, .eap, .ospf, .radiotap, .dot11,
         .ipv6HopByHop, .ipv6Routing, .ipv6DestinationOptions, .quic, .wireGuard, .radius, .sip,
         .gtpv1, .bfd, .syslog, .netflow, .sflow, .geneve, .l2tp, .rudp, .dtls, .linuxSLL2,
+        .dot11Padded,
     ]
 }

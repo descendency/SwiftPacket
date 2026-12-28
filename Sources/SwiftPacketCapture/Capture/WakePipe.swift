@@ -40,6 +40,16 @@ final class WakePipe: @unchecked Sendable {
         _ = write(writeDescriptor, &byte, 1)
     }
 
+    /// Makes the read end unreadable again, after a wake that did not end the
+    /// reading. Only for the thread that polls.
+    func drain() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed else { return }
+        var bytes: (UInt64, UInt64) = (0, 0)
+        while read(readDescriptor, &bytes, 16) == 16 {}
+    }
+
     /// Closes both ends. Idempotent.
     func close() {
         lock.lock()

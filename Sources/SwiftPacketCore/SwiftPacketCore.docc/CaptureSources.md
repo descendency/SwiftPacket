@@ -76,7 +76,8 @@ The same rules hold for every built-in source:
   ahead, and stops the source for good. An idle libpcap capture wakes at
   once; an idle `AF_PACKET` capture within its poll interval.
 - **After `close()`** reads end immediately, and operations that need the
-  handle (filters, statistics, injection) throw.
+  handle (filters, statistics, injection) throw. An iterator already in use
+  first delivers what it had read ahead, at most 63 packets.
 - **Read errors** throw once every packet read before the error has been
   delivered. A savefile cut off mid-packet yields all its whole packets, then
   throws. (``CaptureFileReader`` treats a cut-off tail as the end of the file.)

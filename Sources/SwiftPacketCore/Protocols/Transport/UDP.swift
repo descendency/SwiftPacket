@@ -135,27 +135,22 @@ extension UDP: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
         let udpLength = options.fixLengths ? 8 + buffer.count : length
 
-        var writer = ByteWriter()
-        writer.writeUInt16(sourcePort)
-        writer.writeUInt16(destinationPort)
-        writer.writeUInt16(UInt16(udpLength & 0xFFFF))
-        writer.writeUInt16(0)  // checksum placeholder
-        var header = writer.data
-
-        let checksumValue: UInt16
-        if options.computeChecksums {
-            guard let pseudo = context.pseudoHeader else {
-                throw SerializationError.missingNetworkLayerForChecksum
-            }
-            let computed = transportChecksum(
-                pseudo: pseudo, protocolNumber: 17, transportLength: udpLength,
-                header: header, payload: buffer)
-            checksumValue = computed == 0 ? 0xFFFF : computed  // 0 means "no checksum" in UDP
-        } else {
-            checksumValue = checksum
+        let lengthField = try UInt16(fitting: udpLength, field: "length", of: .udp)
+        let pseudo = context.pseudoHeader
+        if options.computeChecksums, pseudo == nil {
+            throw SerializationError.missingNetworkLayerForChecksum
         }
-        header[header.startIndex + 6] = UInt8(checksumValue >> 8)
-        header[header.startIndex + 7] = UInt8(checksumValue & 0xFF)
-        buffer.prepend(header)
+
+        buffer.prepend(count: 8) { packet in
+            packet.store(sourcePort, at: 0)
+            packet.store(destinationPort, at: 2)
+            packet.store(lengthField, at: 4)
+            packet.store(options.computeChecksums ? 0 : checksum, at: 6)
+            if options.computeChecksums, let pseudo {
+                let sum = transportChecksum(
+                    pseudo: pseudo, protocolNumber: 17, transportLength: udpLength, segment: packet)
+                packet.store(sum == 0 ? 0xFFFF : sum, at: 6)  // 0 means "no checksum" in UDP
+            }
+        }
     }
 }

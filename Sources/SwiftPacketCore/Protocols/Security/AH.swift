@@ -92,7 +92,8 @@ extension AH: SerializableLayer {
         var paddedICV = icv
         let pad = (4 - paddedICV.count % 4) % 4
         if pad > 0 { paddedICV.append(Data(repeating: 0, count: pad)) }
-        let payloadLenWords = UInt8(max(1, (12 + paddedICV.count) / 4 - 2))
+        let payloadLenWords = try UInt8(
+            fitting: (12 + paddedICV.count) / 4 - 2, field: "payload length", of: .ah)
         var writer = ByteWriter(capacity: 12 + paddedICV.count)
         writer.writeUInt8(nextHeader.rawValue)
         writer.writeUInt8(payloadLenWords)

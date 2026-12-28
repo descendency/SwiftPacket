@@ -4,7 +4,7 @@ A packet capture, decoding, and serialization library for macOS and Linux,
 written in idiomatic Swift 6. Spiritually a Swift analogue of Google's
 [GoPacket](https://github.com/google/gopacket).
 
-> **Version 0.5.0** — a complete, tested capture → decode → serialize → filter
+> **Version 0.5.6** — a complete, tested capture → decode → serialize → filter
 > pipeline with GoPacket-class protocol breadth, QUIC/DTLS/HTTP2/TLS decryption,
 > JA4-family fingerprints, zero-copy capture & fast-path decoding, on macOS 13+
 > and Linux (Swift 6 toolchain + libpcap).
@@ -15,7 +15,7 @@ Add SwiftPacket to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/yourname/SwiftPacket.git", from: "0.5.0")
+    .package(url: "https://github.com/yourname/SwiftPacket.git", from: "0.5.6")
 ]
 ```
 
@@ -486,6 +486,8 @@ try writer.flush()  // optional: reports I/O errors, which close() does not
 writer.close()
 ```
 
+A packet lent by a borrowed read can be written as it is: `try writer.write(view)`.
+
 The writer keeps up to 64 KiB of recent packets in memory. Call `flush()` when
 another process should see them, or before the process may be killed.
 
@@ -572,13 +574,14 @@ swift build
 swift test                                   # every test target
 swift test --filter SwiftPacketCoreTests     # one target (or a suite, e.g. VRRPTests)
 swift run -c release packet-bench            # decode / read / reassembly benchmarks
+swift run -c release stage-bench             # every pipeline stage on its own, then together
 Scripts/check-core-c-free.sh                 # on Linux without libpcap-dev: Core builds C-free
 ```
 
 CI (`.github/workflows/ci.yml`) builds and tests every push on macOS
 (Xcode 16.2, Swift 6.0) and on Linux with Swift 6.1 and 6.2 (the 6.2 leg is
 the one that compiles the `#if compiler(>=6.2)` paths), runs the tests under
-AddressSanitizer, builds in release, smoke-runs `packet-bench`, and builds
+AddressSanitizer, builds in release, smoke-runs `packet-bench` and `stage-bench`, and builds
 `SwiftPacketCore` in a container that has no libpcap installed.
 
 Reading `.pcap` files needs no special permissions on either platform. Live
@@ -610,7 +613,7 @@ Sources/
   SwiftPacket/            the umbrella module (re-exports the three above)
   SwiftPacketOUI/         MAC vendor lookup
   Cpcap/, CLinuxPacket/   C shims for libpcap and AF_PACKET
-  list-interfaces/, dump-pcap/, live-dump/, packet-bench/   example tools and the benchmark
+  list-interfaces/, dump-pcap/, live-dump/, packet-bench/, stage-bench/   example tools and benchmarks
 Tests/
   SwiftPacketCoreTests/   mirrors the core: Decode/, Protocols/<Domain>/<Protocol>Tests.swift,
                           Serialize/ (including RoundTripTests, which covers every SerializableLayer),

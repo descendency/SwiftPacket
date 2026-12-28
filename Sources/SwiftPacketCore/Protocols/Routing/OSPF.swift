@@ -25,6 +25,8 @@ public struct OSPF: Layer {
     /// The decoded OSPFv3 Hello body, when `version == 3` and `messageType == 1`.
     public let helloV3: OSPFv3Hello?
 
+    /// Includes what may follow ``packetLength``: the digest of cryptographic
+    /// authentication (RFC 2328 §D.3) and a link-local signaling block.
     fileprivate let bytes: Data
     public var layerContents: Data { bytes }
     public var layerPayload: Data { Data() }
@@ -97,7 +99,7 @@ public struct OSPFDecoder: LayerDecoder {
             let layer = OSPF(
                 version: version, messageType: messageType, packetLength: packetLength,
                 routerID: routerID, areaID: areaID, checksum: checksum, authType: authType,
-                instanceID: nil, hello: hello, helloV3: nil, bytes: data.prefix(packetEnd))
+                instanceID: nil, hello: hello, helloV3: nil, bytes: data)
             return DecodeResult(layer: layer, next: .done)
         } else {
             // OSPFv3 common header is 16 bytes: instanceID (1) + zero (1).
@@ -113,7 +115,7 @@ public struct OSPFDecoder: LayerDecoder {
             let layer = OSPF(
                 version: version, messageType: messageType, packetLength: packetLength,
                 routerID: routerID, areaID: areaID, checksum: checksum, authType: 0,
-                instanceID: instanceID, hello: nil, helloV3: helloV3, bytes: data.prefix(packetEnd))
+                instanceID: instanceID, hello: nil, helloV3: helloV3, bytes: data)
             return DecodeResult(layer: layer, next: .done)
         }
     }

@@ -147,7 +147,7 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
         guard !stopped, cursor != nil else { return nil }
         if !returned.isEmpty { return returned.take(maxCount) }
         var batch: [CapturedPacket] = []
-        batch.reserveCapacity(maxCount)
+        batch.reserveCapacity(min(maxCount, 256))
         while batch.count < maxCount, let packet = cursor!.next() {
             batch.append(packet)
         }

@@ -704,7 +704,10 @@ private func allCases() -> [any RoundTripCase] {
               sequenceNumber: r.u8(), ackNumber: r.u8()), r.data(0...20))
     }
     rudp.fields = [\.syn, \.ack, \.eak, \.rst, \.nul, \.chk, \.tcs, \.headerLength, \.sequenceNumber, \.ackNumber]
-    rudp.fixed = { _, wire in checksumOK(internetChecksum(wire) == 0) }
+    // Without CHK, the checksum covers only the six header bytes.
+    rudp.fixed = { decoded, wire in
+        checksumOK(internetChecksum(decoded.chk ? wire : Data(wire.prefix(6))) == 0)
+    }
     rudp.notes = ["RUDP: header bytes past the fixed six are not fields; a decoded header now keeps them when re-serialized."]
     cases.append(rudp)
 
@@ -911,7 +914,9 @@ private func allCases() -> [any RoundTripCase] {
     var ospf = Case(OSPF.self, decoder: OSPFDecoder())
     ospf.vectors = [
         Vector(name: "v2 hello",
-               bytes: bytes("02 01 002c c0a80101 00000000 0000 0000 0000000000000000 ffffff00 000a 02 01 00000028 c0a80101 00000000"))
+               bytes: bytes("02 01 002c c0a80101 00000000 0000 0000 0000000000000000 ffffff00 000a 02 01 00000028 c0a80101 00000000")),
+        Vector(name: "v2 with digest",
+               bytes: bytes("02 05 0018 c0a80101 00000000 0000 0002 0000 01 10 00000001 000102030405060708090a0b0c0d0e0f")),
     ]
     ospf.notes = ["OSPF: decode-only (no public initializer); serialization replays the captured packet."]
     cases.append(ospf)
@@ -925,6 +930,7 @@ private func allCases() -> [any RoundTripCase] {
     var radiotap = Case(Radiotap.self, decoder: RadiotapDecoder())
     radiotap.vectors = [
         Vector(name: "flags, rate, channel, signal", bytes: bytes("00 00 0f00 2e000000 10 02 6c09 a000 d6 00 80")),
+        Vector(name: "frame with FCS", bytes: bytes("00 00 0900 02000000 10 d4000000aabbccddeeff 01020304")),
     ]
     radiotap.rebuild = {
         Radiotap(version: $0.version, flags: $0.flags, rate: $0.rate, channelFrequency: $0.channelFrequency,
@@ -936,7 +942,7 @@ private func allCases() -> [any RoundTripCase] {
                          channelFrequency: channel ? r.u16() : nil, channelFlags: channel ? r.u16() : nil,
                          antennaSignal: r.maybe { Int8(bitPattern: $0.u8()) }), r.data(0...20))
     }
-    radiotap.fields = [\.version, \.present, \.flags, \.rate, \.channelFrequency, \.channelFlags, \.antennaSignal]
+    radiotap.fields = [\.version, \.headerLength, \.present, \.flags, \.rate, \.channelFrequency, \.channelFlags, \.antennaSignal]
     radiotap.fixed = { decoded, _ in decoded.headerLength == decoded.layerContents.count ? [] : ["headerLength"] }
     radiotap.notes = ["Radiotap: only the fields the public initializer takes can be crafted; decoded headers replay their bytes."]
     cases.append(radiotap)

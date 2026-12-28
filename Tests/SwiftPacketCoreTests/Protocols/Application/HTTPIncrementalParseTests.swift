@@ -32,14 +32,16 @@ struct HTTPIncrementalParseTests {
         }
     }
 
-    @Test("lines that are not ASCII keep their Unicode meaning")
+    @Test("lines that are not ASCII are kept, but never frame the message")
     func unicode() throws {
         guard case .message(let message) = HTTPFramer.parse(Data(Self.heads[5].utf8)) else {
             Issue.record("not parsed")
             return
         }
         #expect(message.headers.first == HTTPHeader(name: "X-\u{E9}", value: "v"))
-        // U+017F is a lowercase S to Foundation's case-insensitive comparison.
-        #expect(message.bodyFraming == .chunked)
+        // U+017F is a lowercase S to Foundation's case-insensitive comparison,
+        // but the names of fields are ASCII (RFC 9110 §5.1).
+        #expect(message.header("Transfer-Encoding") == nil)
+        #expect(message.bodyFraming != .chunked)
     }
 }

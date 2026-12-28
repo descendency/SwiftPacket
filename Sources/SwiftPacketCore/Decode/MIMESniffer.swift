@@ -72,6 +72,14 @@ public enum MIMESniffer {
         // Executables & databases
         if bytes.starts(with: [0x7F, 0x45, 0x4C, 0x46]) { return "application/x-executable" }  // ELF
         if bytes.starts(with: [0x4D, 0x5A]) { return "application/x-dosexec" }  // MZ (PE)
+        // Java class files share the magic of universal Mach-O binaries. Next
+        // comes the class file version (45 or more) or the number of
+        // architectures.
+        if bytes.starts(with: [0xCA, 0xFE, 0xBA, 0xBE]), bytes.count >= 8,
+            bytes[4] != 0 || bytes[5] != 0 || bytes[6] != 0 || bytes[7] >= 45
+        {
+            return "application/java-vm"
+        }
         if bytes.starts(with: [0xCF, 0xFA, 0xED, 0xFE])
             || bytes.starts(with: [0xFE, 0xED, 0xFA, 0xCF])
             || bytes.starts(with: [0xCE, 0xFA, 0xED, 0xFE])
@@ -92,7 +100,13 @@ public enum MIMESniffer {
 
         // Audio / video
         if bytes.count >= 8, bytes[4..<8].elementsEqual([0x66, 0x74, 0x79, 0x70]) {
-            return "video/mp4"
+            // The major brand tells HEIF and AVIF images from video.
+            switch String(decoding: bytes[8..<min(12, bytes.count)], as: UTF8.self) {
+            case "heic", "heix", "heim", "heis": return "image/heic"
+            case "mif1": return "image/heif"
+            case "avif": return "image/avif"
+            default: return "video/mp4"
+            }
         }
         if bytes.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) { return "video/webm" }
         if bytes.starts(with: [0x49, 0x44, 0x33]) { return "audio/mpeg" }  // ID3

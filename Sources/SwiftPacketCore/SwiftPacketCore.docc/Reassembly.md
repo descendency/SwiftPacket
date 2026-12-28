@@ -99,7 +99,9 @@ reassembler falls back to rules 3 and 4.
 A FIN ends one direction; a RST ends the stream, and in
 `TCPConnectionAssembler` both directions of the connection. Ended streams are
 remembered for the stream timeout, so the final ACK and late retransmits are
-ignored. Data past the end is still delivered, as a stream picked up
+ignored. When bytes before a FIN were never captured, the end is reported with
+their number as its `gapLength`, once the stream is idle or flushed with
+`force`. Data past the end is still delivered, as a stream picked up
 mid-connection, because a RST may have been injected.
 
 A SYN with a new initial sequence number means the addresses and ports are
@@ -107,7 +109,10 @@ being reused. A stream still tracked under them is drained and ended first.
 
 `HTTPStreamAssembler` matches responses to the requests it saw on the other
 direction, because a response to `HEAD` has no body even when it declares a
-`Content-Length`.
+`Content-Length`, and neither has one that accepts a `CONNECT`.
+
+An HTTP body that runs until the connection closes is reported when the stream
+ends. If the capture is missing its last bytes, `bodyTruncated` is `true`.
 
 ### Limits and eviction
 

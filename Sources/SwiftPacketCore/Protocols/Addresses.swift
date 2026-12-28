@@ -379,8 +379,11 @@ public struct IPv6Address: Hashable, Comparable, Sendable, CustomStringConvertib
     }
 
     /// The address formatted per RFC 5952, compressing the longest run of zero
-    /// groups to `::`.
+    /// groups to `::` and writing IPv4-mapped addresses as `::ffff:192.0.2.1`.
     public var description: String {
+        if isIPv4Mapped {
+            return "::ffff:\(IPv4Address(rawValue: UInt32(truncatingIfNeeded: low)))"
+        }
         let groups: [UInt16] = [
             UInt16((high >> 48) & 0xFFFF), UInt16((high >> 32) & 0xFFFF),
             UInt16((high >> 16) & 0xFFFF), UInt16(high & 0xFFFF),

@@ -71,7 +71,7 @@ public struct Dot1Q: Layer {
                 return (layer, .done)
             }
             if etherType.rawValue < 1536 {
-                return (layer, .next(.llc, payload))
+                return (layer, .next(.llc, etherType.lengthFramed(payload)))
             }
             return (layer, routing.etherType(etherType, payload))
         }
@@ -95,7 +95,7 @@ extension Dot1Q: SerializableLayer {
         var writer = ByteWriter(capacity: 4)
         let tci = (UInt16(priority) << 13) | (dropEligible ? 0x1000 : 0) | (vlanID & 0x0FFF)
         writer.writeUInt16(tci)
-        writer.writeUInt16(etherType.rawValue)
+        writer.writeUInt16(try etherType.wireValue(payloadCount: buffer.count, layer: .vlan, options: options))
         buffer.prepend(writer.data)
     }
 }

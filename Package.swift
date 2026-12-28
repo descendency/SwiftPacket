@@ -111,6 +111,10 @@ let package = Package(
             name: "packet-bench",
             dependencies: ["SwiftPacket"]
         ),
+        .executableTarget(
+            name: "stage-bench",
+            dependencies: ["SwiftPacket"]
+        ),
         // Tests use Swift Testing (@Test / #expect), the idiomatic Swift 6 framework.
         // The test targets mirror the library modules. SwiftPacketCoreTests
         // deliberately depends on nothing that links libpcap, so building it

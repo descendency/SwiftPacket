@@ -25,4 +25,15 @@ struct LLDPTests: LinkFrameBuilding {
         #expect(lldp?.systemName == "switch1")
         #expect(lldp?.tlvs.count == 4)
     }
+
+    @Test("a six-character port component as chassis ID is text, not a MAC address")
+    func portComponentChassisID() {
+        let chassis = Data([0x02, 0x07, 0x03] + Array("Gi1/01".utf8))
+        let port = Data([0x04, 0x07, 0x04] + Array("Gi1/02".utf8))
+        let rest = Data([0x06, 0x02, 0, 120, 0, 0])
+        let packet = Packet.decode(chassis + port + rest, startingAt: .lldp, using: .standard)
+        let lldp = packet.layer(LLDP.self)
+        #expect(lldp?.chassisID == "Gi1/01")
+        #expect(lldp?.portID == "Gi1/02")
+    }
 }

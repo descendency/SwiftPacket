@@ -102,6 +102,12 @@
         }
 
         /// Installs a kernel filter (tcpdump syntax, e.g. `"tcp port 443"`).
+        ///
+        /// Linux takes the 802.1Q tag out of a packet before a socket's filter
+        /// sees it. Expressions with `vlan` are therefore evaluated in this
+        /// process, once the tag is back, and every packet is copied into the
+        /// ring for that. As with libpcap, any other expression sees tagged
+        /// packets as if they had no tag.
         /// - Throws: ``PcapError`` if the expression fails to compile or attach.
         public func setFilter(_ expression: String) throws {
             try engine.setFilter(expression)
@@ -133,24 +139,51 @@
     }
 
     /// The `AF_PACKET` counterpart of `PcapEngine`, with the same concurrency
-    /// invariant: the socket is read only on one private serial queue, one
-    /// packet per `next()`. Cancellation is a flag checked between poll
-    /// timeouts (`AF_PACKET` sockets do not support `shutdown(2)`, so unlike
-    /// libpcap there is no cross-thread interrupt; the poll interval bounds
-    /// cancellation latency instead).
+    /// invariant: the socket is read only on one private serial queue. A pipe
+    /// wakes a read that waits for packets, to end it or to let other calls on
+    /// the socket go first (``CaptureQueue``).
     final class AFPacketEngine: CaptureEngine, @unchecked Sendable {
         private let descriptor: Int32
         private let ring: OpaquePointer?
-        private let queue = DispatchQueue(label: "com.swiftpacket.afpacket")
+        private let queue = CaptureQueue(label: "com.swiftpacket.afpacket")
+        /// Marks the queue so ``close()`` can tell it is running on it (from
+        /// inside a borrowed-read body).
+        private let queueKey = DispatchSpecificKey<ObjectIdentifier>()
+        private let wakePipe = WakePipe()
         private let lock = NSLock()
         private var closed = false
         private var stopRequested = false
-        /// Read ahead by an iterator that was dropped; delivered before
-        /// anything newer. Confined to `queue`.
-        private var returned = ReturnedPackets()
-        private var buffer: [UInt8]
         private let pollMilliseconds: Int32
         private let snapshotLength: Int32
+        private let ringBlockCount: UInt64
+        /// A loopback interface shows each packet twice: as sent and as
+        /// received. Like libpcap, deliver the second only.
+        private let skipsOutgoing: Bool
+
+        // Read state confined to `queue`, like the socket.
+
+        /// Read ahead by an iterator that was dropped; delivered before
+        /// anything newer.
+        private var returned = ReturnedPackets()
+        /// Where packets are received when there is no ring.
+        private let socketBuffer: UnsafeMutableBufferPointer<UInt8>
+        /// Where a packet's VLAN tag is put back.
+        private var taggedBytes: [UInt8] = []
+        private var filter: UserSpaceFilter?
+        /// A read error that arrived after packets in the same batch. The next
+        /// read throws it.
+        private var pendingError: (any Error)?
+
+        /// A filter to apply here, because the kernel cannot, or because it
+        /// received the packets before it had the filter.
+        private struct UserSpaceFilter {
+            let program: BPFProgram
+            /// Whether the expression looks at the VLAN tag, which the kernel
+            /// has taken out by the time it filters.
+            let readsTag: Bool
+            /// The ring block from which on the kernel has filtered.
+            let endBlock: UInt64?
+        }
 
         let linkType: LinkType
 
@@ -164,7 +197,8 @@
         ) throws {
             try config.validate()
             try config.afPacket.validate()
-            var (fd, hardwareType) = try Self.openSocket(interface, promiscuous: config.promiscuous)
+            var (fd, hardwareType) = try Self.openSocket(
+                interface, promiscuous: config.promiscuous, snapshotLength: config.snapshotLength)
 
             // IMPORTANT: Set up TPACKET_V3 RX ring BEFORE joining PACKET_FANOUT.
             // Linux's `packet_set_ring()` returns -EBUSY if `po->fanout` is
@@ -183,7 +217,8 @@
                 // ring, it delivers packets only there, so the plain reads
                 // below would never see one. Start over with a clean socket.
                 swiftpacket_afpacket_close(fd)
-                (fd, hardwareType) = try Self.openSocket(interface, promiscuous: config.promiscuous)
+                (fd, hardwareType) = try Self.openSocket(
+                interface, promiscuous: config.promiscuous, snapshotLength: config.snapshotLength)
             }
 
             if let fanoutGroup {
@@ -201,18 +236,18 @@
 
             self.descriptor = fd
             self.snapshotLength = config.snapshotLength
+            self.ringBlockCount = UInt64(config.afPacket.blockCount)
             self.pollMilliseconds = max(10, config.timeoutMilliseconds)
             self.linkType = Self.linkType(forHardwareType: hardwareType)
+            self.skipsOutgoing = hardwareType == 772  // ARPHRD_LOOPBACK
             self.ring = createdRing
-            self.buffer =
-                createdRing == nil
-                ? [UInt8](repeating: 0, count: Int(config.snapshotLength))
-                : []
+            self.socketBuffer = .allocate(capacity: createdRing == nil ? Int(config.snapshotLength) : 0)
+            queue.dispatchQueue.setSpecific(key: queueKey, value: ObjectIdentifier(self))
         }
 
         /// Opens a socket bound to `interface`, and reads its hardware type.
         private static func openSocket(
-            _ interface: String, promiscuous: Bool
+            _ interface: String, promiscuous: Bool, snapshotLength: Int32
         ) throws -> (descriptor: Int32, hardwareType: Int32) {
             var hardwareType: Int32 = -1
             let fd = interface.withCString {
@@ -227,6 +262,9 @@
                     code: fd
                 )
             }
+            // Without a filter the kernel copies whole packets. If this fails,
+            // they are only cut later, when they are read.
+            _ = swiftpacket_afpacket_attach_snapshot(fd, UInt32(snapshotLength))
             return (fd, hardwareType)
         }
 
@@ -234,6 +272,7 @@
         private static func linkType(forHardwareType hardwareType: Int32) -> LinkType {
             switch hardwareType {
             case 65534: return .raw          // ARPHRD_NONE (TUN devices)
+            case 519, 768, 769, 776: return .raw  // ARPHRD_RAWIP, _TUNNEL, _TUNNEL6, _SIT
             case 801: return .ieee80211      // ARPHRD_IEEE80211
             case 803: return .ieee80211Radio // ARPHRD_IEEE80211_RADIOTAP
             default: return .ethernet        // ARPHRD_ETHER (1), ARPHRD_LOOPBACK (772), veth, bridges
@@ -243,24 +282,37 @@
         func unread(_ packets: [CapturedPacket]) {
             // Asynchronous (this runs in an iterator's `deinit`), and still
             // ahead of any later read, because the queue is serial.
-            queue.async { [self] in
+            queue.dispatchQueue.async { [self] in
                 if !isStopRequested { returned.putBack(packets) }
             }
         }
 
+        /// Idempotent. From a borrowed read's body, which runs on the queue,
+        /// the socket is closed right after the current batch.
         func close() {
             requestStop()
-            queue.sync {
-                returned.removeAll()
-                lock.lock()
-                let alreadyClosed = closed
-                closed = true
-                lock.unlock()
-                if !alreadyClosed {
-                    if let ring { swiftpacket_ring_close(ring) }
-                    swiftpacket_afpacket_close(descriptor)
-                }
+            if DispatchQueue.getSpecific(key: queueKey) == ObjectIdentifier(self) {
+                queue.dispatchQueue.async { [self] in closeOnQueue() }
+            } else {
+                queue.dispatchQueue.sync { closeOnQueue() }
             }
+        }
+
+        /// Runs on `queue`.
+        private func closeOnQueue() {
+            returned.removeAll()
+            releaseSocket()
+        }
+
+        private func releaseSocket() {
+            lock.lock()
+            let alreadyClosed = closed
+            closed = true
+            lock.unlock()
+            guard !alreadyClosed else { return }
+            if let ring { swiftpacket_ring_close(ring) }
+            swiftpacket_afpacket_close(descriptor)
+            wakePipe?.close()
         }
 
         /// A frame slot big enough for a full snapshot plus the TPACKET_V3
@@ -276,14 +328,8 @@
         }
 
         deinit {
-            lock.lock()
-            let alreadyClosed = closed
-            closed = true
-            lock.unlock()
-            if !alreadyClosed {
-                if let ring { swiftpacket_ring_close(ring) }
-                swiftpacket_afpacket_close(descriptor)
-            }
+            releaseSocket()
+            socketBuffer.deallocate()
         }
 
         /// Throws ``PcapError/Kind/handleClosed`` after ``close()``.
@@ -296,7 +342,7 @@
 
         /// Injects a raw frame. Serialized with reads on the private queue.
         func send(_ data: Data) throws -> Int {
-            try queue.sync {
+            try queue.sync(waking: wakeRead) {
                 try ensureOpen()
                 let sent = data.withUnsafeBytes { raw -> Int in
                     Int(
@@ -314,7 +360,7 @@
         }
 
         func statistics() throws -> CaptureStatistics {
-            try queue.sync {
+            try queue.sync(waking: wakeRead) {
                 try ensureOpen()
                 var raw = swiftpacket_stats(packets: 0, drops: 0)
                 let status = swiftpacket_afpacket_stats(descriptor, &raw)
@@ -329,37 +375,21 @@
             }
         }
 
-        /// Compiles `expression` with libpcap (on a dead handle of this
-        /// interface's link type, so no capture privileges are needed for
-        /// compilation) and attaches the resulting classic-BPF program
-        /// natively.
+        /// Compiles `expression` with libpcap (for this interface's link type,
+        /// which needs no capture privileges) and attaches the resulting
+        /// classic-BPF program natively.
         func setFilter(_ expression: String, optimize: Bool = true) throws {
-            try queue.sync {
+            try queue.sync(waking: wakeRead) {
                 try ensureOpen()
-                guard let dead = pcap_open_dead(linkType.rawValue, snapshotLength)
-                else {
-                    throw PcapError(kind: .other, message: "pcap_open_dead failed")
-                }
-                defer { pcap_close(dead) }
+                let program = try BPFProgram(
+                    expression, linkType: linkType, snapshotLength: snapshotLength, optimize: optimize)
+                let readsTag = linkType == .ethernet && Self.mentionsVLAN(expression)
 
-                var program = bpf_program()
-                let compiled = PcapCompileLock.withLock {
-                    expression.withCString {
-                        pcap_compile(dead, &program, $0, optimize ? 1 : 0, 0xFFFF_FFFF)
-                    }
-                }
-                guard compiled == 0 else {
-                    let text = pcap_geterr(dead).map { String(cString: $0) } ?? "compile error"
-                    throw PcapError(
-                        kind: .filterCompileFailed,
-                        message: "failed to compile filter \"\(expression)\": \(text)",
-                        code: compiled
-                    )
-                }
-                defer { pcap_freecode(&program) }
-
-                let status = swiftpacket_afpacket_attach_filter(
-                    descriptor, program.bf_insns, UInt16(program.bf_len))
+                let status =
+                    readsTag
+                    ? swiftpacket_afpacket_attach_snapshot(descriptor, UInt32(snapshotLength))
+                    : swiftpacket_afpacket_attach_filter(
+                        descriptor, program.instructions.bf_insns, UInt16(program.instructions.bf_len))
                 guard status == 0 else {
                     throw PcapError(
                         kind: .filterInstallFailed,
@@ -367,22 +397,49 @@
                         code: status
                     )
                 }
-                // Packets handed back by a dropped iterator were read before
-                // this filter; hold them to it like everything after.
-                returned.keep { bpfMatches(program, $0.data, originalLength: $0.info.originalLength) }
+
+                // What the kernel received before this is not filtered, or by
+                // the previous filter. In a ring that is at most every block
+                // there is, from the one being read. For a plain socket there
+                // is no telling.
+                var endBlock: UInt64?
+                if let ring, !readsTag {
+                    endBlock = swiftpacket_ring_blocks_released(ring) + ringBlockCount
+                }
+                filter = UserSpaceFilter(program: program, readsTag: readsTag, endBlock: endBlock)
+
+                // Nor are the packets handed back by a dropped iterator.
+                returned.keep { packet in
+                    program.matches(packet.data, originalLength: packet.info.originalLength)
+                        || !readsTag && Self.withoutTag(packet).map(program.matches) == true
+                }
             }
+        }
+
+        /// Whether a filter expression uses the `vlan` keyword.
+        private static func mentionsVLAN(_ expression: String) -> Bool {
+            expression.split { !($0.isLetter || $0.isNumber || "_-.".contains($0)) }.contains("vlan")
+        }
+
+        /// The packet as the kernel's filter sees it, if it has a VLAN tag.
+        private static func withoutTag(_ packet: CapturedPacket) -> CapturedPacket? {
+            let bytes = [UInt8](packet.data)
+            guard packet.linkType == .ethernet, bytes.count >= 16,
+                [0x8100, 0x88A8].contains(UInt16(bytes[12]) << 8 | UInt16(bytes[13]))
+            else { return nil }
+            return CapturedPacket(
+                data: Data(bytes[..<12] + bytes[16...]),
+                info: CaptureInfo(
+                    timestampNanoseconds: packet.info.timestampNanoseconds,
+                    captureLength: bytes.count - 4,
+                    originalLength: packet.info.originalLength - 4),
+                linkType: packet.linkType)
         }
 
         func next() async throws -> CapturedPacket? {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
-                    queue.async { [self] in
-                        do {
-                            continuation.resume(returning: try readOne())
-                        } catch {
-                            continuation.resume(throwing: error)
-                        }
-                    }
+                    queue.read(continuation) { [self] in try readOne() }
                 }
             } onCancel: {
                 requestStop()
@@ -393,13 +450,7 @@
             let limit = max(1, maxCount)
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
-                    queue.async { [self] in
-                        do {
-                            continuation.resume(returning: try readBatch(maxCount: limit))
-                        } catch {
-                            continuation.resume(throwing: error)
-                        }
-                    }
+                    queue.read(continuation) { [self] in try readBatch(maxCount: limit) }
                 }
             } onCancel: {
                 requestStop()
@@ -411,13 +462,7 @@
         ) async throws -> R? {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
-                    queue.async { [self] in
-                        do {
-                            continuation.resume(returning: try readOneBorrowed(body))
-                        } catch {
-                            continuation.resume(throwing: error)
-                        }
-                    }
+                    queue.read(continuation) { [self] in try readOneBorrowed(body) }
                 }
             } onCancel: {
                 requestStop()
@@ -425,6 +470,9 @@
         }
 
         // `forEachBorrowedPacket` is in an extension at the bottom of this file.
+
+        /// Ends the wait of a read, which then lets other work go first.
+        private func wakeRead() { wakePipe?.wake() }
 
         private var stopHandler: @Sendable () -> Void {
             { [self] in requestStop() }
@@ -441,97 +489,35 @@
                 guard try readOneBorrowed({ try body($0, &state) }) != nil else { return 0 }
                 var count = 1
                 while count < limit {
-                    guard
-                        try readOneBorrowed(
-                            timeout: 0, waitForPacket: false, { try body($0, &state) }) != nil
-                    else { break }
+                    guard try readOneBorrowed(waiting: false, { try body($0, &state) }) != nil else { break }
                     count += 1
                 }
                 return count
             }
         }
 
-        /// With `waitForPacket` false, makes a single attempt and returns `nil`
-        /// if nothing is available within `timeout` milliseconds. The view is
-        /// valid until the next ring read, which happens after `body` returns.
+        /// The view is valid until the next read, which happens after `body`
+        /// returns.
         private func readOneBorrowed<R>(
-            timeout: Int32? = nil, waitForPacket: Bool = true,
-            _ body: (borrowing BorrowedPacketView) throws -> R
+            waiting: Bool = true, _ body: (borrowing BorrowedPacketView) throws -> R
         ) throws -> R? {
             if isStopRequested { return nil }
             if let packet = returned.takeFirst() { return try packet.withBorrowedView(body) }
-            if let ring {
-                while true {
-                    if isStopRequested { return nil }
-                    var data: UnsafePointer<UInt8>?
-                    var captureLength: UInt32 = 0
-                    var wireLength: UInt32 = 0
-                    var timestamp = swiftpacket_timestamp(seconds: 0, nanoseconds: 0)
-                    var vlanTPID: UInt16 = 0x8100
-                    var vlanTCI: UInt16 = 0
-                    var hasVLAN: Int32 = 0
-                    let status = swiftpacket_ring_next(
-                        ring, descriptor, &data, &captureLength, &wireLength,
-                        &timestamp, &vlanTPID, &vlanTCI, &hasVLAN, timeout ?? pollMilliseconds)
-                    if status == 0 {
-                        if waitForPacket { continue } else { return nil }
-                    }
-                    guard status > 0, let data else {
-                        throw PcapError(
-                            kind: .io,
-                            message: "AF_PACKET ring read failed: \(Self.errorText(-status))",
-                            code: status)
-                    }
-                    let nanoseconds =
-                        timestamp.seconds &* 1_000_000_000 &+ timestamp.nanoseconds
-                    let rawCount = Int(captureLength)
-                    if hasVLAN != 0 && linkType == .ethernet && rawCount >= 12 {
-                        var reconstructed = Data()
-                        reconstructed.reserveCapacity(rawCount + 4)
-                        reconstructed.append(data, count: 12)
-                        reconstructed.append(contentsOf: [
-                            UInt8(vlanTPID >> 8), UInt8(vlanTPID & 0xFF),
-                            UInt8(vlanTCI >> 8), UInt8(vlanTCI & 0xFF),
-                        ])
-                        if rawCount > 12 {
-                            reconstructed.append(data.advanced(by: 12), count: rawCount - 12)
-                        }
-                        let info = CaptureInfo(
-                            timestampNanoseconds: nanoseconds,
-                            captureLength: reconstructed.count,
-                            originalLength: Int(wireLength) + 4)
-                        return try reconstructed.withUnsafeBytes { raw in
-                            let buf = raw.bindMemory(to: UInt8.self)
-                            let view = BorrowedPacketView(buffer: buf, info: info, linkType: linkType)
-                            return try body(view)
-                        }
-                    } else {
-                        let info = CaptureInfo(
-                            timestampNanoseconds: nanoseconds,
-                            captureLength: rawCount,
-                            originalLength: Int(wireLength))
-                        let buf = UnsafeBufferPointer(start: data, count: rawCount)
-                        let view = BorrowedPacketView(buffer: buf, info: info, linkType: linkType)
-                        return try body(view)
-                    }
-                }
-            } else {
-                guard let pkt = try readFromSocket(timeout: timeout, waitForPacket: waitForPacket)
-                else { return nil }
-                return try pkt.data.withUnsafeBytes { raw in
-                    let buf = raw.bindMemory(to: UInt8.self)
-                    let view = BorrowedPacketView(buffer: buf, info: pkt.info, linkType: pkt.linkType)
-                    return try body(view)
-                }
+            return try receive(waiting: waiting) { bytes, info in
+                try body(
+                    BorrowedPacketView(
+                        buffer: bytes.bindMemory(to: UInt8.self), info: info, linkType: linkType))
             }
         }
 
-        /// Runs on `queue`. Alternates short kernel polls with stop checks
-        /// until a packet arrives, via the ring or the fallback socket.
-        private func readOne() throws -> CapturedPacket? {
+        /// Runs on `queue`.
+        private func readOne(waiting: Bool = true) throws -> CapturedPacket? {
             if isStopRequested { return nil }
             if let packet = returned.takeFirst() { return packet }
-            return ring != nil ? try readFromRing() : try readFromSocket()
+            return try receive(waiting: waiting) { bytes, info in
+                // Copy out before the next read reclaims the block.
+                CapturedPacket(data: Data(bytes), info: info, linkType: linkType)
+            }
         }
 
         /// Runs on `queue`. Waits for one packet like ``readOne()``, then takes
@@ -543,121 +529,102 @@
             guard let first = try readOne() else { return nil }
             var batch = [first]
             batch.reserveCapacity(min(maxCount, 256))
-            while batch.count < maxCount {
-                // An error here ends the drain; it resurfaces on the next read
-                // instead of discarding the packets already copied out.
-                let more =
-                    ring != nil
-                    ? (try? readFromRing(timeout: 0, waitForPacket: false))
-                    : (try? readFromSocket(timeout: 0, waitForPacket: false))
-                guard let more else { break }
-                batch.append(more)
+            // A socket reports an error only once. Return the packets already
+            // copied out, and throw it from the next read.
+            do {
+                while batch.count < maxCount, let more = try readOne(waiting: false) { batch.append(more) }
+            } catch {
+                pendingError = error
             }
             return batch
         }
 
-        /// With `waitForPacket` false, makes a single attempt and returns `nil`
-        /// if nothing is available within `timeout` milliseconds.
-        private func readFromRing(
-            timeout: Int32? = nil, waitForPacket: Bool = true
-        ) throws -> CapturedPacket? {
+        /// Receives the next packet that passes the filter, and lends it to
+        /// `body`. `nil` once stopping is requested. With `waiting` false, `nil`
+        /// also when no packet is available right now; otherwise waits, and
+        /// lets other work on the queue go first meanwhile.
+        private func receive<R>(
+            waiting: Bool, _ body: (UnsafeRawBufferPointer, CaptureInfo) throws -> R
+        ) throws -> R? {
+            if let error = pendingError {
+                pendingError = nil
+                throw error
+            }
             while true {
                 if isStopRequested { return nil }
+                if waiting { try queue.giveWay() }
 
-                var data: UnsafePointer<UInt8>?
-                var captureLength: UInt32 = 0
-                var wireLength: UInt32 = 0
-                var timestamp = swiftpacket_timestamp(seconds: 0, nanoseconds: 0)
-                var vlanTPID: UInt16 = 0x8100
-                var vlanTCI: UInt16 = 0
-                var hasVLAN: Int32 = 0
-                let status = swiftpacket_ring_next(
-                    ring, descriptor, &data, &captureLength, &wireLength,
-                    &timestamp, &vlanTPID, &vlanTCI, &hasVLAN, timeout ?? pollMilliseconds)
-
-                if status == 0 {  // timeout: check stop, wait again
-                    if waitForPacket { continue } else { return nil }
+                var frame = swiftpacket_frame()
+                let timeout = waiting ? pollMilliseconds : 0
+                let wakeDescriptor = wakePipe?.readDescriptor ?? -1
+                let status =
+                    ring != nil
+                    ? swiftpacket_ring_next(
+                        ring, descriptor, wakeDescriptor, timeout, skipsOutgoing ? 1 : 0, &frame)
+                    : swiftpacket_afpacket_recv(
+                        descriptor, wakeDescriptor, socketBuffer.baseAddress, socketBuffer.count, timeout,
+                        skipsOutgoing ? 1 : 0, &frame)
+                if status == 0 {  // a timeout or a wake
+                    if !waiting { return nil }
+                    wakePipe?.drain()
+                    continue
                 }
-                guard status > 0, let data else {
+                guard status > 0, let data = frame.data else {
                     throw PcapError(
                         kind: .io,
-                        message: "AF_PACKET ring read failed: \(Self.errorText(-status))",
+                        message: "AF_PACKET read failed: \(Self.errorText(-status))",
                         code: status)
                 }
-                // Copy out of the mmap before the next ring_next call reclaims
-                // the block. If the NIC stripped an 802.1Q tag in hardware,
-                // re-insert the 4-byte VLAN tag after the 12-byte MAC addresses
-                // so downstream Ethernet + Dot1Q decoding sees the wire frame.
-                let rawCount = Int(captureLength)
-                var totalWireLength = Int(wireLength)
-                let bytes: Data
-                if hasVLAN != 0 && linkType == .ethernet && rawCount >= 12 {
-                    var reconstructed = Data()
-                    reconstructed.reserveCapacity(rawCount + 4)
-                    reconstructed.append(data, count: 12)
-                    reconstructed.append(contentsOf: [
-                        UInt8(vlanTPID >> 8), UInt8(vlanTPID & 0xFF),
-                        UInt8(vlanTCI >> 8), UInt8(vlanTCI & 0xFF),
-                    ])
-                    if rawCount > 12 {
-                        reconstructed.append(data.advanced(by: 12), count: rawCount - 12)
-                    }
-                    bytes = reconstructed
-                    totalWireLength += 4
-                } else {
-                    bytes = Data(bytes: data, count: rawCount)
+
+                let untagged = UnsafeRawBufferPointer(
+                    start: data, count: min(Int(frame.capture_length), Int(snapshotLength)))
+                guard frame.has_vlan != 0, linkType == .ethernet, untagged.count >= 12 else {
+                    if !passesFilter(untagged, tagged: untagged, frame) { continue }
+                    return try body(untagged, info(untagged.count, frame, wireLength: frame.original_length))
                 }
-                return makePacket(bytes, wireLength: totalWireLength, timestamp: timestamp)
+
+                // The kernel took an 802.1Q tag out. Put it back after the two
+                // MAC addresses so that decoding sees the frame on the wire.
+                taggedBytes.removeAll(keepingCapacity: true)
+                taggedBytes.append(contentsOf: untagged[..<12])
+                for field in [frame.vlan_tpid, frame.vlan_tci] {
+                    taggedBytes.append(UInt8(field >> 8))
+                    taggedBytes.append(UInt8(field & 0xFF))
+                }
+                taggedBytes.append(contentsOf: untagged[12...])
+                if taggedBytes.count > Int(snapshotLength) {
+                    taggedBytes.removeLast(taggedBytes.count - Int(snapshotLength))
+                }
+                // Out of the property while `body` runs.
+                let tagged = taggedBytes
+                taggedBytes = []
+                defer { taggedBytes = tagged }
+                let result: R? = try tagged.withUnsafeBytes { tagged in
+                    if !passesFilter(untagged, tagged: tagged, frame) { return nil }
+                    return try body(tagged, info(tagged.count, frame, wireLength: frame.original_length + 4))
+                }
+                if let result { return result }
             }
         }
 
-        /// With `waitForPacket` false, makes a single attempt and returns `nil`
-        /// if nothing is available within `timeout` milliseconds.
-        private func readFromSocket(
-            timeout: Int32? = nil, waitForPacket: Bool = true
-        ) throws -> CapturedPacket? {
-            while true {
-                if isStopRequested { return nil }
-
-                var timestamp = swiftpacket_timestamp(seconds: 0, nanoseconds: 0)
-                let wireLength = buffer.withUnsafeMutableBufferPointer { pointer in
-                    swiftpacket_afpacket_recv(
-                        descriptor, pointer.baseAddress, pointer.count,
-                        timeout ?? pollMilliseconds, &timestamp)
-                }
-
-                if wireLength == 0 {  // poll timeout: check stop, wait again
-                    if waitForPacket { continue } else { return nil }
-                }
-                guard wireLength > 0 else {
-                    throw PcapError(
-                        kind: .io,
-                        message: "AF_PACKET read failed: \(Self.errorText(Int32(-wireLength)))",
-                        code: Int32(wireLength)
-                    )
-                }
-
-                // MSG_TRUNC semantics: the return value is the original wire
-                // length; at most `buffer.count` bytes were stored.
-                let captured = min(Int(wireLength), buffer.count)
-                return makePacket(
-                    Data(buffer[0..<captured]), wireLength: Int(wireLength), timestamp: timestamp)
-            }
+        private func info(_ captureLength: Int, _ frame: swiftpacket_frame, wireLength: UInt32) -> CaptureInfo {
+            CaptureInfo(
+                timestampNanoseconds: frame.seconds &* 1_000_000_000 &+ frame.nanoseconds,
+                captureLength: captureLength,
+                originalLength: Int(wireLength))
         }
 
-        private func makePacket(
-            _ bytes: Data, wireLength: Int, timestamp: swiftpacket_timestamp
-        ) -> CapturedPacket {
-            let nanoseconds = timestamp.seconds &* 1_000_000_000 &+ timestamp.nanoseconds
-            return CapturedPacket(
-                data: bytes,
-                info: CaptureInfo(
-                    timestampNanoseconds: nanoseconds,
-                    captureLength: bytes.count,
-                    originalLength: wireLength
-                ),
-                linkType: linkType
-            )
+        private func passesFilter(
+            _ untagged: UnsafeRawBufferPointer, tagged: UnsafeRawBufferPointer, _ frame: swiftpacket_frame
+        ) -> Bool {
+            guard let filter else { return true }
+            if let ring, let endBlock = filter.endBlock, swiftpacket_ring_blocks_released(ring) >= endBlock {
+                self.filter = nil
+                return true
+            }
+            let bytes = filter.readsTag ? tagged : untagged
+            let wireLength = Int(frame.original_length) + (filter.readsTag && frame.has_vlan != 0 ? 4 : 0)
+            return bpfMatches(filter.program.instructions, bytes, originalLength: wireLength)
         }
 
         private var isStopRequested: Bool {
@@ -668,8 +635,9 @@
 
         private func requestStop() {
             lock.lock()
-            defer { lock.unlock() }
             stopRequested = true
+            lock.unlock()
+            wakePipe?.wake()
         }
 
         private static func errorText(_ errorNumber: Int32) -> String {
@@ -696,7 +664,7 @@
                 _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
             ) async throws -> Int {
                 try await BorrowedBatch.run(
-                    on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
+                    on: queue.dispatchQueue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
             }
         }
     #endif
@@ -709,7 +677,7 @@
                 _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
             ) async throws -> Int {
                 try await BorrowedBatch.run(
-                    on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
+                    on: queue.dispatchQueue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
             }
         }
     #endif

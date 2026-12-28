@@ -55,4 +55,51 @@ struct DNSTests {
             Issue.record("expected framed DNS message")
         }
     }
+
+    @Test("rebuilding a message writes out compressed names in record data")
+    func rebuildCompressedRecordData() throws {
+        // a.example CNAME bb.example, whose name points into the question, then
+        // bb.example records whose data points into the first record's data.
+        var message = hexBytes("0001 8180 0001 0005 0000 0000 0161 076578616d706c65 00 0001 0001")
+        message += hexBytes("c00c 0005 0001 0000003c 0005 026262 c00e")
+        message += hexBytes("c027 0005 0001 0000003c 0004 0163 c027")
+        message += hexBytes("c027 000f 0001 0000003c 0004 000a c027")
+        message += hexBytes("c027 0021 0001 0000003c 0008 0001 0002 0003 c027")
+        message += hexBytes("c027 0006 0001 0000003c 0018 c027 c027 00000001 00000002 00000003 00000004 00000005")
+        let dns = try DNSDecoder().decodeValue(message)
+        #expect(dns.answers[1].targetName == "c.bb.example")
+
+        let rebuilt = DNS(id: dns.id, isResponse: true, questions: dns.questions, answers: dns.answers)
+        let decoded = try DNSDecoder().decodeValue(try serializeLayers([rebuilt]))
+        #expect(decoded.answers.map(\.name) == dns.answers.map(\.name))
+        #expect(decoded.answers.map(\.rdataDescription) == dns.answers.map(\.rdataDescription))
+        #expect(decoded.answers[4].soa == dns.answers[4].soa)
+    }
+
+    @Test("rebuilding a message keeps uncompressed record data byte for byte")
+    func rebuildUncompressedRecordData() throws {
+        // SOA with the mailbox label "a.b", and two bytes after its fields.
+        let rdata = hexBytes("016e00 03612e62 00 00000001 00000002 00000003 00000004 00000005 beef")
+        let message = hexBytes("0001 8000 0000 0001 0000 0000 00 0006 0001 0000003c 001e") + rdata
+        let dns = try DNSDecoder().decodeValue(message)
+        #expect(dns.answers[0].soa?.serial == 1)
+        let rebuilt = DNS(id: 1, isResponse: true, recursionDesired: false, answers: dns.answers)
+        #expect(try serializeLayers([rebuilt]) == message)
+    }
+
+    @Test("names are limited to 255 octets, the root label included")
+    func nameLengthLimit() throws {
+        func name(lastLabel: Int) -> Data {
+            var name = Data()
+            for length in [63, 63, 63, lastLabel] {
+                name.append(UInt8(length))
+                name.append(Data(repeating: 0x61, count: length))
+            }
+            name.append(0)
+            return name
+        }
+        #expect(name(lastLabel: 61).count == 255)
+        #expect(try DNSDecoder.parseName(name(lastLabel: 61), at: 0).next == 255)
+        #expect(throws: DecodingError.self) { try DNSDecoder.parseName(name(lastLabel: 62), at: 0) }
+    }
 }

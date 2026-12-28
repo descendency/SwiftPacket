@@ -87,6 +87,10 @@ public struct L2TPDecoder: LayerDecoder {
         let hasOffset = (flags & 0x0200) != 0
         let isPriority = (flags & 0x0100) != 0
         let version = UInt8(flags & 0x000F)
+        // L2TPv3 shares the port but has a different header.
+        guard version == 2 else {
+            throw DecodingError.invalidValue(field: "L2TP version", value: UInt64(version))
+        }
 
         let length: UInt16? = hasLength ? try reader.readUInt16() : nil
         let tunnelID = try reader.readUInt16()

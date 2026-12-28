@@ -26,4 +26,16 @@ struct TCPTests {
         #expect(tcp.options.count == 4)
         #expect(Array(tcp.payload) == [0x41, 0x42])
     }
+
+    @Test("options over 40 bytes throw instead of giving a wrong data offset")
+    func oversizeOptions() throws {
+        let lengthsOnly = SerializeOptions(fixLengths: true, computeChecksums: false)
+        func wire(optionBytes: Int) throws -> Data {
+            let options = Data(repeating: 1, count: optionBytes)
+            return try serializeLayers(
+                [TCP(sourcePort: 1, destinationPort: 2, options: options)], options: lengthsOnly)
+        }
+        #expect(throws: SerializationError.valueTooLarge(.tcp, field: "data offset")) { try wire(optionBytes: 44) }
+        #expect(try wire(optionBytes: 40).count == 60)
+    }
 }

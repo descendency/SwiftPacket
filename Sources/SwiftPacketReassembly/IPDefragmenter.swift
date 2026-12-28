@@ -3,7 +3,7 @@ import SwiftPacketCore
 
 /// The outcome of feeding a packet to ``IPDefragmenter``.
 public enum DefragmentationResult: Sendable {
-    /// The packet was not a fragment (or set Don't-Fragment); use it as-is.
+    /// The packet was not a fragment; use it as-is.
     case passThrough(Packet)
     /// The packet was a fragment and has been buffered; the datagram is not
     /// yet complete, so there is nothing to process.
@@ -147,7 +147,9 @@ public actor IPDefragmenter {
     ///
     /// Conservatively returns `true` for stacked VLANs/MPLS/PPPoE/tunnels,
     /// IPv6 extension headers, and unrecognized link types so no fragment is
-    /// ever missed.
+    /// ever missed. Tunnels over UDP are recognized by the ports that
+    /// ``DecoderRegistry/standard`` decodes them on; if you register one on
+    /// another port, decode the packet and pass that to the defragmenter.
     public nonisolated static func mayBeFragment(_ captured: CapturedPacket) -> Bool {
         let data = captured.data
         let base = data.startIndex
@@ -218,22 +220,40 @@ public actor IPDefragmenter {
             guard count >= ipOffset + 20 else { return false }
             let frag =
                 UInt16(data[base + ipOffset + 6]) << 8 | UInt16(data[base + ipOffset + 7])
-            return (frag & 0x3FFF) != 0
+            if frag & 0x3FFF != 0 { return true }
+            let headerLength = Int(data[base + ipOffset] & 0x0F) * 4
+            return mayCarryIP(data[base + ipOffset + 9], in: data, at: ipOffset + headerLength)
         case 0x86DD:  // IPv6: next-header at byte 6
             guard count >= ipOffset + 40 else { return false }
-            let nextHeader = data[base + ipOffset + 6]
-            switch nextHeader {
-            case 6, 17, 58, 59, 132:  // TCP, UDP, ICMPv6, NoNextHeader, SCTP
-                return false
-            default:
-                return true  // possible extension header chain or tunnel
-            }
+            return mayCarryIP(data[base + ipOffset + 6], in: data, at: ipOffset + 40)
         case 0x8100, 0x88A8, 0x8847, 0x8848, 0x8864:
             // Stacked VLAN / QinQ / MPLS / PPPoE — let full decode inspect.
             return true
         default:
             return false  // non-IP (ARP, LLDP, EAPOL, …)
         }
+    }
+
+    /// Whether what follows an IP header can hold another IP header, so that a
+    /// fragment may be inside. `offset` is where it starts in `data`.
+    private static func mayCarryIP(_ proto: UInt8, in data: Data, at offset: Int) -> Bool {
+        switch proto {
+        case 1, 2, 6, 58, 59, 132:  // ICMP, IGMP, TCP, ICMPv6, NoNextHeader, SCTP
+            return false
+        case 17:
+            guard data.count >= offset + 4 else { return false }
+            let ports = data.startIndex + offset
+            let source = UInt16(data[ports]) << 8 | UInt16(data[ports + 1])
+            let destination = UInt16(data[ports + 2]) << 8 | UInt16(data[ports + 3])
+            return isTunnelPort(source) || isTunnelPort(destination)
+        default:
+            return true  // an extension header or a tunnel
+        }
+    }
+
+    /// L2TP, GTP-U, VXLAN and Geneve.
+    private static func isTunnelPort(_ port: UInt16) -> Bool {
+        port == 1701 || port == 2152 || port == 4789 || port == 6081
     }
 
     /// Processes one packet, reassembling IP fragments.
@@ -306,12 +326,31 @@ extension IPDefragmenter {
     /// the packet's bytes, except for a `DecodedStack` with
     /// ``PacketBufferOwnership/borrowed`` bytes, which are copied.
     public struct Engine: Sendable {
+        /// An IPv4 address is held in the low bits of an IPv6 one; `isIPv6`
+        /// tells the two apart. IPv6 fragments of one datagram may differ in
+        /// their next header (RFC 8200 §4.5), so `proto` is 0 for them.
         fileprivate struct Key: Hashable, Sendable {
-            let source: [UInt8]
-            let destination: [UInt8]
+            let source: IPv6Address
+            let destination: IPv6Address
             let identification: UInt32
             let proto: UInt8
             let isIPv6: Bool
+
+            func hash(into hasher: inout Hasher) {
+                hasher.combine(source.high)
+                hasher.combine(source.low)
+                hasher.combine(destination.high)
+                hasher.combine(destination.low)
+                let version: UInt64 = isIPv6 ? 1 : 0
+                hasher.combine(UInt64(identification) << 16 | UInt64(proto) << 8 | version)
+            }
+        }
+
+        /// The outermost header in a packet that marks it as a fragment.
+        private enum Fragment {
+            case ipv4(IPv4)
+            /// With the IPv6 header it belongs to.
+            case ipv6(IPv6, IPv6Fragment)
         }
 
         /// A run of reassembled bytes at a fixed offset within the datagram.
@@ -327,7 +366,8 @@ extension IPDefragmenter {
             var totalLength: Int?
             var receivedBytes = 0
             var lastActivity: Int64
-            /// Template for rebuilding the reassembled datagram's header.
+            /// Template for rebuilding the reassembled datagram's header: what
+            /// precedes the fragment's payload, without the fragment header.
             var headerTemplate: Data
             /// For IPv6, the real transport protocol from the fragment header.
             var finalProtocol: UInt8
@@ -364,9 +404,7 @@ extension IPDefragmenter {
         ) -> DefragmentationResult {
             let now = resolve(nowNanoseconds, packet.timestampNanoseconds)
             evictStale(now: now)
-            switch core(ipv4: packet.layer(IPv4.self), ipv6: packet.layer(IPv6.self),
-                        fragment: { packet.layer(IPv6Fragment.self) }, now: now, copy: false)
-            {
+            switch core(Self.fragment(in: packet), now: now, copy: false) {
             case .notFragment:
                 return .passThrough(packet)
             case .incomplete:
@@ -393,9 +431,7 @@ extension IPDefragmenter {
             evictStale(now: now)
             guard IPDefragmenter.mayBeFragment(captured) else { return .passThrough(captured) }
             let packet = captured.decoded(using: registry)
-            switch core(ipv4: packet.layer(IPv4.self), ipv6: packet.layer(IPv6.self),
-                        fragment: { packet.layer(IPv6Fragment.self) }, now: now, copy: false)
-            {
+            switch core(Self.fragment(in: packet), now: now, copy: false) {
             case .notFragment:
                 return .passThrough(captured)
             case .incomplete:
@@ -421,17 +457,16 @@ extension IPDefragmenter {
         ) -> StackReassemblyResult {
             let now = resolve(nowNanoseconds, stack.timestampNanoseconds)
             evictStale(now: now)
-            switch core(ipv4: stack.outerIPv4 ?? stack.ipv4, ipv6: stack.outerIPv6 ?? stack.ipv6,
-                        fragment: { stack.layer(IPv6Fragment.self) }, now: now,
-                        copy: ownership == .borrowed)
-            {
+            switch core(Self.fragment(in: stack), now: now, copy: ownership == .borrowed) {
             case .notFragment:
                 return .passThrough
             case .incomplete:
                 return .incomplete
             case let .complete(bytes, _):
                 return .reassembled(
-                    CapturedPacket(data: bytes, info: Self.info(for: bytes, at: now), linkType: .raw))
+                    CapturedPacket(
+                        data: bytes, info: Self.info(for: bytes, at: stack.timestampNanoseconds ?? now),
+                        linkType: .raw))
             }
         }
 
@@ -446,24 +481,58 @@ extension IPDefragmenter {
             return now
         }
 
-        private mutating func core(
-            ipv4: IPv4?, ipv6: IPv6?, fragment: () -> IPv6Fragment?, now: Int64, copy: Bool
-        ) -> CoreResult {
-            if let ipv4, ipv4.moreFragments || ipv4.fragmentOffset > 0 {
-                return handleIPv4(ipv4, now: now, copy: copy)
+        private static func fragment(in packet: Packet) -> Fragment? {
+            var enclosing: IPv6?
+            for layer in packet.layers {
+                let type = type(of: layer)
+                if type == IPv4.self {
+                    if let ipv4 = cast(layer, to: IPv4.self), isFragment(ipv4) { return .ipv4(ipv4) }
+                } else if type == IPv6.self {
+                    enclosing = cast(layer, to: IPv6.self)
+                } else if type == IPv6Fragment.self {
+                    if let enclosing, let fragment = cast(layer, to: IPv6Fragment.self) { return .ipv6(enclosing, fragment) }
+                }
             }
-            if let ipv6, let fragment = fragment() {
-                return handleIPv6(ipv6, fragment, now: now, copy: copy)
+            return nil
+        }
+
+        /// The same for a stack, which holds the outermost and the innermost IP
+        /// header only: a fragment that belongs to one between is not found.
+        private static func fragment(in stack: DecodedStack) -> Fragment? {
+            if stack.outerIPv4 != nil, isFragment(stack.outerIPv4!) { return .ipv4(stack.outerIPv4!) }
+            if stack.ipv4 != nil, isFragment(stack.ipv4!) { return .ipv4(stack.ipv4!) }
+            guard stack.ipv6 != nil || stack.outerIPv6 != nil, !stack.overflow.isEmpty, let fragment = stack.layer(IPv6Fragment.self) else {
+                return nil
             }
-            return .notFragment
+            let isIP = { (type: LayerType) in type == .ipv4 || type == .ipv6 }
+            let types = stack.layerTypes
+            let before = types.prefix { $0 != .ipv6Fragment }.filter(isIP).count
+            let enclosing =
+                stack.isTunneled && before == 1
+                ? stack.outerIPv6 : before == types.filter(isIP).count ? stack.ipv6 : nil
+            return enclosing.map { .ipv6($0, fragment) }
+        }
+
+        @inline(__always)
+        private static func isFragment(_ ipv4: borrowing IPv4) -> Bool { ipv4.moreFragments || ipv4.fragmentOffset > 0 }
+
+        private mutating func core(_ fragment: Fragment?, now: Int64, copy: Bool) -> CoreResult {
+            switch fragment {
+            case nil: return .notFragment
+            case .ipv4(let ipv4): return handleIPv4(ipv4, now: now, copy: copy)
+            case .ipv6(let ipv6, let fragment): return handleIPv6(ipv6, fragment, now: now, copy: copy)
+            }
         }
 
         // MARK: - IPv4
 
         private mutating func handleIPv4(_ ipv4: IPv4, now: Int64, copy: Bool) -> CoreResult {
+            // Bytes the capture cut off would leave a hole, or a last fragment
+            // that ends too early.
+            guard ipv4.uncapturedBytes == 0 else { return .incomplete }
             let key = Key(
-                source: ipv4.sourceAddress.octets,
-                destination: ipv4.destinationAddress.octets,
+                source: IPv6Address(high: 0, low: UInt64(ipv4.sourceAddress.rawValue)),
+                destination: IPv6Address(high: 0, low: UInt64(ipv4.destinationAddress.rawValue)),
                 identification: UInt32(ipv4.identification),
                 proto: ipv4.proto.rawValue,
                 isIPv6: false)
@@ -476,39 +545,54 @@ extension IPDefragmenter {
                 now: now,
                 copy: copy,
                 headerTemplate: ipv4.layerContents,
-                finalProtocol: ipv4.proto.rawValue,
-                rebuild: Self.rebuildIPv4)
+                finalProtocol: ipv4.proto.rawValue)
         }
 
-        /// Rebuilds a complete IPv4 datagram from the first fragment's header plus
-        /// the reassembled payload: patches total length, clears the fragment
-        /// fields, and recomputes the header checksum. Returns `nil` if the
-        /// resulting total length would exceed IPv4's 65,535-byte header limit.
-        private static func rebuildIPv4(header: Data, payload: Data, finalProtocol: UInt8) -> Data? {
-            var bytes = [UInt8](header)
-            guard bytes.count >= 20 else { return nil }
-            let total = bytes.count + payload.count
-            guard total <= 65_535 else { return nil }
-            bytes[2] = UInt8((total >> 8) & 0xFF)
-            bytes[3] = UInt8(total & 0xFF)
+        /// Turns the first fragment's header, at the start of `bytes`, into the
+        /// whole datagram's: patches total length, clears the fragment fields,
+        /// and recomputes the header checksum. Returns `false` if the total
+        /// length would exceed IPv4's 65,535-byte limit.
+        private static func patchIPv4(_ bytes: inout Data, headerLength: Int) -> Bool {
+            guard headerLength >= 20, bytes.count <= 65_535 else { return false }
+            bytes[2] = UInt8(bytes.count >> 8)
+            bytes[3] = UInt8(bytes.count & 0xFF)
             bytes[6] = 0  // clear flags (incl. MF) and the high fragment-offset bits
             bytes[7] = 0  // clear the low fragment-offset bits
             bytes[10] = 0  // zero the checksum before recomputing
             bytes[11] = 0
-            let checksum = internetChecksum(bytes)
+            let checksum = internetChecksum(bytes.prefix(headerLength))
             bytes[10] = UInt8(checksum >> 8)
             bytes[11] = UInt8(checksum & 0xFF)
-            return Data(bytes) + payload
+            return true
         }
 
         // MARK: - IPv6
 
         private mutating func handleIPv6(_ ipv6: IPv6, _ fragment: IPv6Fragment, now: Int64, copy: Bool) -> CoreResult {
+            // Extension headers before the fragment header stay in the datagram.
+            let extensions = ipv6.payload.count - fragment.payload.count - 8
+            guard extensions >= 0, ipv6.uncapturedBytes == 0,
+                // All but the last hold a multiple of 8 bytes (RFC 8200 §4.5).
+                !fragment.moreFragments || fragment.payload.count % 8 == 0
+            else { return .incomplete }
+            var header = ipv6.layerContents.prefix(40)
+            if extensions > 0 { header = Data(header) + ipv6.payload.prefix(extensions) }
+
+            if !fragment.moreFragments, fragment.fragmentOffset == 0 {
+                // A whole datagram that only has a fragment header. It has
+                // nothing to do with others of the same identification
+                // (RFC 6946).
+                var bytes = Data(header) + fragment.payload
+                let isValid = Self.patchIPv6(
+                    &bytes, headerLength: header.count, finalProtocol: fragment.nextHeader.rawValue)
+                return isValid ? .complete(bytes, isIPv6: true) : .incomplete
+            }
+
             let key = Key(
-                source: ipv6.sourceAddress.bytes,
-                destination: ipv6.destinationAddress.bytes,
+                source: ipv6.sourceAddress,
+                destination: ipv6.destinationAddress,
                 identification: fragment.identification,
-                proto: fragment.nextHeader.rawValue,
+                proto: 0,
                 isIPv6: true)
 
             return insert(
@@ -518,22 +602,29 @@ extension IPDefragmenter {
                 isLast: !fragment.moreFragments,
                 now: now,
                 copy: copy,
-                headerTemplate: ipv6.layerContents,
-                finalProtocol: fragment.nextHeader.rawValue,
-                rebuild: Self.rebuildIPv6)
+                headerTemplate: header,
+                finalProtocol: fragment.nextHeader.rawValue)
         }
 
-        /// Rebuilds a complete IPv6 datagram: the 40-byte base header with the
-        /// fragment extension removed, next-header set to the real transport, and
-        /// payload length patched. Returns `nil` if payload exceeds IPv6's 16-bit
-        /// payload-length field (65,535 bytes).
-        private static func rebuildIPv6(header: Data, payload: Data, finalProtocol: UInt8) -> Data? {
-            guard header.count >= 40, payload.count <= 65_535 else { return nil }
-            var bytes = [UInt8](header.prefix(40))
-            bytes[4] = UInt8((payload.count >> 8) & 0xFF)
-            bytes[5] = UInt8(payload.count & 0xFF)
-            bytes[6] = finalProtocol  // next header: skip the fragment extension
-            return Data(bytes) + payload
+        /// Turns the first fragment's headers, at the start of `bytes`, into
+        /// the whole datagram's: sets the last next-header field to what
+        /// followed the fragment header, and patches the payload length.
+        /// Returns `false` if that would exceed 65,535 bytes.
+        private static func patchIPv6(_ bytes: inout Data, headerLength: Int, finalProtocol: UInt8) -> Bool {
+            let length = bytes.count - 40
+            guard headerLength >= 40, length <= 65_535 else { return false }
+            bytes[4] = UInt8(length >> 8)
+            bytes[5] = UInt8(length & 0xFF)
+            var field = 6
+            var start = 40
+            while start + 1 < headerLength {
+                let isAH = bytes[field] == 51  // counts its length in 4-byte units
+                field = start
+                let units = Int(bytes[start + 1])
+                start += isAH ? (units + 2) * 4 : (units + 1) * 8
+            }
+            bytes[field] = finalProtocol
+            return true
         }
 
         // MARK: - Shared insertion / reassembly
@@ -546,8 +637,7 @@ extension IPDefragmenter {
             now: Int64,
             copy: Bool,
             headerTemplate: Data,
-            finalProtocol: UInt8,
-            rebuild: (Data, Data, UInt8) -> Data?
+            finalProtocol: UInt8
         ) -> CoreResult {
             // Reject obviously malformed or oversized fragments outright.
             let maxPayload = min(configuration.maximumDatagramBytes, 65_535)
@@ -556,46 +646,52 @@ extension IPDefragmenter {
             }
             let payload = copy ? Data(payload) : payload
 
-            // Take the datagram out of the table (rather than copying it) so its
-            // `pieces` array is uniquely referenced and appends happen in place.
-            // Every path below either writes it back or intentionally drops it.
-            var datagram =
-                datagrams.take(key)
-                ?? Datagram(
-                    lastActivity: now, headerTemplate: copy ? Data(headerTemplate) : headerTemplate,
-                    finalProtocol: finalProtocol)
-            datagram.lastActivity = now
+            let slot: Int
+            if let known = datagrams.slot(for: key) {
+                slot = known
+                datagrams[slot].lastActivity = now
+                datagrams.touch(slot)
+            } else {
+                slot = datagrams.insert(
+                    key,
+                    Datagram(
+                        lastActivity: now, headerTemplate: copy ? Data(headerTemplate) : headerTemplate,
+                        finalProtocol: finalProtocol))
+            }
             // The first fragment (offset 0) carries the header we rebuild from.
             if offsetBytes == 0 {
-                datagram.headerTemplate = copy ? Data(headerTemplate) : headerTemplate
-                datagram.finalProtocol = finalProtocol
+                datagrams[slot].headerTemplate = copy ? Data(headerTemplate) : headerTemplate
+                datagrams[slot].finalProtocol = finalProtocol
             }
             if isLast {
-                datagram.totalLength = offsetBytes + payload.count
+                datagrams[slot].totalLength = offsetBytes + payload.count
             }
-
-            datagram.pieces.append(Piece(offset: offsetBytes, data: payload))
-            datagram.receivedBytes += payload.count
+            datagrams[slot].pieces.append(Piece(offset: offsetBytes, data: payload))
+            datagrams[slot].receivedBytes += payload.count
 
             // Enforce caps: drop a datagram that is trying to exhaust us.
-            if datagram.pieces.count > configuration.maximumFragmentsPerDatagram
-                || datagram.receivedBytes > configuration.maximumDatagramBytes * 2
+            if datagrams[slot].pieces.count > configuration.maximumFragmentsPerDatagram
+                || datagrams[slot].receivedBytes > configuration.maximumDatagramBytes * 2
             {
-                return .incomplete  // already removed from the table
+                datagrams.remove(at: slot)
+                return .incomplete
             }
 
             // Fast interval check before allocating the reassembly buffer,
             // preventing O(fragments × totalLength) memory/CPU amplification.
-            if let total = datagram.totalLength,
-                Self.coversCompleteRange(datagram.pieces, total: total),
-                let assembled = reassemble(datagram.pieces, total: total)
+            if let total = datagrams[slot].totalLength, datagrams[slot].receivedBytes >= total,
+                Self.coversCompleteRange(datagrams[slot].pieces, total: total)
             {
-                guard let bytes = rebuild(datagram.headerTemplate, assembled, datagram.finalProtocol)
-                else { return .incomplete }
-                return .complete(bytes, isIPv6: key.isIPv6)
+                let datagram = datagrams.remove(at: slot)
+                var bytes = reassemble(datagram.pieces, total: total, after: datagram.headerTemplate)
+                let headerLength = datagram.headerTemplate.count
+                let isValid =
+                    key.isIPv6
+                    ? Self.patchIPv6(&bytes, headerLength: headerLength, finalProtocol: datagram.finalProtocol)
+                    : Self.patchIPv4(&bytes, headerLength: headerLength)
+                return isValid ? .complete(bytes, isIPv6: key.isIPv6) : .incomplete
             }
 
-            datagrams.append(key, datagram)
             while datagrams.count > configuration.maximumDatagrams {
                 datagrams.removeOldest()
             }
@@ -605,7 +701,10 @@ extension IPDefragmenter {
         /// Cheap O(k log k) interval-coverage check: returns `true` iff the union
         /// of `[piece.offset, piece.offset + piece.data.count)` covers `0..<total`.
         private static func coversCompleteRange(_ pieces: [Piece], total: Int) -> Bool {
-            if total == 0 { return true }
+            // Mostly they arrived in order.
+            var next = 0
+            for piece in pieces where piece.offset <= next { next = max(next, piece.offset + piece.data.count) }
+            if next >= total { return true }
             let sorted = pieces
                 .map { (start: $0.offset, end: $0.offset + $0.data.count) }
                 .sorted { $0.start < $1.start }
@@ -618,13 +717,10 @@ extension IPDefragmenter {
             return covered >= total
         }
 
-        /// Returns the fully reassembled payload of `pieces`, which must cover
-        /// `0..<total` with no gaps, resolving overlaps according to
-        /// ``Configuration/overlapPolicy``.
-        private func reassemble(_ pieces: [Piece], total: Int) -> Data? {
-            guard total >= 0, total <= min(configuration.maximumDatagramBytes, 65_535) else {
-                return nil
-            }
+        /// Returns `header` followed by the fully reassembled payload of
+        /// `pieces`, which must cover `0..<total` with no gaps, resolving
+        /// overlaps according to ``Configuration/overlapPolicy``.
+        private func reassemble(_ pieces: [Piece], total: Int, after header: Data) -> Data {
             // Pieces are copied whole, so the one that should win an overlap
             // has to be copied last.
             let order: [Int]
@@ -644,8 +740,10 @@ extension IPDefragmenter {
                     (pieces[$0].offset, -$0) > (pieces[$1].offset, -$1)
                 }
             }
-            var buffer = Data(count: total)
-            buffer.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
+            var datagram = Data(count: header.count + total)
+            datagram.withUnsafeMutableBytes { (datagram: UnsafeMutableRawBufferPointer) in
+                header.withUnsafeBytes { datagram.copyMemory(from: $0) }
+                let buffer = UnsafeMutableRawBufferPointer(rebasing: datagram[header.count...])
                 for index in order {
                     let piece = pieces[index]
                     guard piece.offset < total else { continue }
@@ -656,7 +754,7 @@ extension IPDefragmenter {
                     }
                 }
             }
-            return buffer
+            return datagram
         }
 
         // MARK: - Eviction
@@ -666,10 +764,10 @@ extension IPDefragmenter {
         /// one.
         private mutating func evictStale(now: Int64) {
             let timeout = timeoutNanoseconds
-            while let idle = datagrams.withOldest({ _, datagram in
-                ReassemblyClock.isIdle(last: datagram.lastActivity, now: now, timeout: timeout)
-            }), idle {
-                datagrams.removeOldest()
+            while let slot = datagrams.oldest,
+                ReassemblyClock.isIdle(last: datagrams[slot].lastActivity, now: now, timeout: timeout)
+            {
+                datagrams.remove(at: slot)
             }
         }
     }

@@ -344,49 +344,61 @@ public struct DNSDecoder: LayerDecoder {
 
     /// Decodes `data` as a concrete ``DNS`` value (no boxing, no cast).
     func decodeValue(_ data: Data) throws -> DNS {
+        try data.withUnsafeBytes { try Self.decode($0, of: data) }
+    }
+
+    /// Decodes `bytes`, which are those of `data`. Offsets count from the start
+    /// of the message.
+    private static func decode(_ bytes: UnsafeRawBufferPointer, of data: Data) throws -> DNS {
+        let id = try readUInt16(bytes, 0)
+        let flags = try readUInt16(bytes, 2)
+        let questionCount = Int(try readUInt16(bytes, 4))
+        let answerCount = Int(try readUInt16(bytes, 6))
+        let authorityCount = Int(try readUInt16(bytes, 8))
+        let additionalCount = Int(try readUInt16(bytes, 10))
+
         let base = data.startIndex
-        var reader = ByteReader(data)
-
-        let id = try reader.readUInt16()
-        let flags = try reader.readUInt16()
-        let questionCount = Int(try reader.readUInt16())
-        let answerCount = Int(try reader.readUInt16())
-        let authorityCount = Int(try reader.readUInt16())
-        let additionalCount = Int(try reader.readUInt16())
-
-        var offset = base + 12  // 12-byte header consumed
+        let questionsStart = 12
+        var offset = questionsStart
 
         var questions: [DNSQuestion] = []
+        questions.reserveCapacity(min(questionCount, 4))  // the count is not trusted
         for _ in 0..<questionCount {
-            let (name, afterName) = try Self.parseName(data, at: offset)
-            offset = afterName
-            let type = try Self.readUInt16(data, offset)
-            let recordClass = try Self.readUInt16(data, offset + 2)
-            offset += 4
+            let (name, afterName) = try parseName(bytes, at: offset)
+            let type = try readUInt16(bytes, afterName)
+            let recordClass = try readUInt16(bytes, afterName + 2)
+            offset = afterName + 4
             questions.append(DNSQuestion(name: name, type: type, recordClass: recordClass))
         }
 
         func parseRecords(_ count: Int) throws -> [DNSResourceRecord] {
+            guard count > 0 else { return [] }
             var records: [DNSResourceRecord] = []
+            records.reserveCapacity(min(count, 16))
             for _ in 0..<count {
-                let (name, afterName) = try Self.parseName(data, at: offset)
-                offset = afterName
-                let type = try Self.readUInt16(data, offset)
-                let recordClass = try Self.readUInt16(data, offset + 2)
-                let ttl = try Self.readUInt32(data, offset + 4)
-                let rdlength = Int(try Self.readUInt16(data, offset + 8))
+                let name: String
+                if let question = questions.first, offset + 2 <= bytes.count, bytes[offset] == 0xC0,
+                    Int(bytes[offset + 1]) == questionsStart
+                {
+                    // Nearly every answer points back to the question's name.
+                    name = question.name
+                    offset += 2
+                } else {
+                    (name, offset) = try parseName(bytes, at: offset)
+                }
+                let type = try readUInt16(bytes, offset)
+                let recordClass = try readUInt16(bytes, offset + 2)
+                let ttl = try readUInt32(bytes, offset + 4)
+                let rdlength = Int(try readUInt16(bytes, offset + 8))
                 offset += 10
 
-                let rdataStart = offset
-                let rdataEnd = rdataStart + rdlength
-                guard rdataEnd <= data.endIndex else {
-                    throw DecodingError.insufficientBytes(
-                        needed: rdlength,
-                        available: data.endIndex - rdataStart
-                    )
+                guard rdlength <= bytes.count - offset else {
+                    throw DecodingError.insufficientBytes(needed: rdlength, available: bytes.count - offset)
                 }
+                let rdataStart = base + offset
+                let rdataEnd = rdataStart + rdlength
                 let rdata = data[rdataStart..<rdataEnd]
-                offset = rdataEnd
+                offset += rdlength
 
                 records.append(
                     DNSResourceRecord(
@@ -398,17 +410,17 @@ public struct DNSDecoder: LayerDecoder {
                         ipv4: type == 1 ? IPv4Address(rdata) : nil,
                         ipv6: type == 28 ? IPv6Address(rdata) : nil,
                         targetName: (type == 5 || type == 2 || type == 12)
-                            ? Self.parseBoundedName(data, start: rdataStart, end: rdataEnd) : nil,
-                        txtStrings: type == 16 ? Self.parseTXT(rdata) : nil,
+                            ? parseBoundedName(data, start: rdataStart, end: rdataEnd) : nil,
+                        txtStrings: type == 16 ? parseTXT(rdata) : nil,
                         // Names inside RDATA may point back into the whole
                         // message via compression, while the un-jumped bytes
                         // must remain inside `rdataStart..<rdataEnd`.
-                        mx: type == 15 ? Self.parseMX(data, rdataStart: rdataStart, rdataEnd: rdataEnd) : nil,
-                        srv: type == 33 ? Self.parseSRV(data, rdataStart: rdataStart, rdataEnd: rdataEnd) : nil,
-                        soa: type == 6 ? Self.parseSOA(data, rdataStart: rdataStart, rdataEnd: rdataEnd) : nil,
-                        caa: type == 257 ? Self.parseCAA(rdata) : nil,
+                        mx: type == 15 ? parseMX(data, rdataStart: rdataStart, rdataEnd: rdataEnd) : nil,
+                        srv: type == 33 ? parseSRV(data, rdataStart: rdataStart, rdataEnd: rdataEnd) : nil,
+                        soa: type == 6 ? parseSOA(data, rdataStart: rdataStart, rdataEnd: rdataEnd) : nil,
+                        caa: type == 257 ? parseCAA(rdata) : nil,
                         svcb: (type == 64 || type == 65)
-                            ? Self.parseSVCB(data, rdataStart: rdataStart, rdataEnd: rdataEnd) : nil
+                            ? parseSVCB(data, rdataStart: rdataStart, rdataEnd: rdataEnd) : nil
                     )
                 )
             }
@@ -419,7 +431,7 @@ public struct DNSDecoder: LayerDecoder {
         let authorities = try parseRecords(authorityCount)
         let additionals = try parseRecords(additionalCount)
 
-        let layer = DNS(
+        return DNS(
             id: id,
             isResponse: flags & 0x8000 != 0,
             opcode: UInt8((flags >> 11) & 0x0F),
@@ -434,7 +446,6 @@ public struct DNSDecoder: LayerDecoder {
             additionals: additionals,
             message: data
         )
-        return layer
     }
 
     // MARK: - RDATA decoding
@@ -584,7 +595,7 @@ public struct DNSDecoder: LayerDecoder {
 
     /// The same on raw bytes, with offsets counted from the start of the message.
     private static func parseName(
-        _ bytes: UnsafeRawBufferPointer, at position: Int, maxJumps: Int
+        _ bytes: UnsafeRawBufferPointer, at position: Int, maxJumps: Int = 64
     ) throws -> (name: String, next: Int) {
         // The labels' bytes joined by dots: shorter than the wire form.
         try withUnsafeTemporaryAllocation(byteCount: 256, alignment: 1) { text in
@@ -618,7 +629,8 @@ public struct DNSDecoder: LayerDecoder {
                     offset = pointer
                 } else if kind == 0 {
                     totalWireLength += 1 + length
-                    guard totalWireLength <= 255 else {
+                    // The root label, not counted here, takes the last octet.
+                    guard totalWireLength <= 254 else {
                         throw DecodingError.malformed("DNS name exceeds 255 octets")
                     }
                     let start = offset + 1
@@ -646,23 +658,27 @@ public struct DNSDecoder: LayerDecoder {
     }
 
     static func readUInt16(_ data: Data, _ offset: Int) throws -> UInt16 {
-        guard offset >= data.startIndex, offset + 2 <= data.endIndex else {
-            throw DecodingError.insufficientBytes(needed: 2, available: max(0, data.endIndex - offset))
-        }
-        let start = offset - data.startIndex
-        return data.withUnsafeBytes {
-            UInt16(bigEndian: $0.loadUnaligned(fromByteOffset: start, as: UInt16.self))
-        }
+        try data.withUnsafeBytes { try readUInt16($0, offset - data.startIndex) }
     }
 
     static func readUInt32(_ data: Data, _ offset: Int) throws -> UInt32 {
-        guard offset >= data.startIndex, offset + 4 <= data.endIndex else {
-            throw DecodingError.insufficientBytes(needed: 4, available: max(0, data.endIndex - offset))
+        try data.withUnsafeBytes { try readUInt32($0, offset - data.startIndex) }
+    }
+
+    @inline(__always)
+    private static func readUInt16(_ bytes: UnsafeRawBufferPointer, _ offset: Int) throws -> UInt16 {
+        guard offset >= 0, offset + 2 <= bytes.count else {
+            throw DecodingError.insufficientBytes(needed: 2, available: max(0, bytes.count - offset))
         }
-        let start = offset - data.startIndex
-        return data.withUnsafeBytes {
-            UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: start, as: UInt32.self))
+        return UInt16(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+    }
+
+    @inline(__always)
+    private static func readUInt32(_ bytes: UnsafeRawBufferPointer, _ offset: Int) throws -> UInt32 {
+        guard offset >= 0, offset + 4 <= bytes.count else {
+            throw DecodingError.insufficientBytes(needed: 4, available: max(0, bytes.count - offset))
         }
+        return UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
     }
 }
 
@@ -690,7 +706,7 @@ extension DNS: SerializableLayer {
         writer.writeUInt16(UInt16(truncatingIfNeeded: authorities.count))
         writer.writeUInt16(UInt16(truncatingIfNeeded: additionals.count))
 
-        func writeName(_ name: String) {
+        func writeName(_ name: String, to writer: inout ByteWriter) {
             if !name.isEmpty {
                 for label in name.split(separator: ".") {
                     let bytes = Data(label.utf8.prefix(63))
@@ -701,19 +717,56 @@ extension DNS: SerializableLayer {
             writer.writeUInt8(0)
         }
 
+        /// The record's RDATA with compressed names written out: a pointer is
+        /// an offset into the message the record was decoded from.
+        func uncompressedRDATA(of record: DNSResourceRecord) -> Data {
+            let rdata = record.rdata
+            var names: [String] = []
+            var offset = rdata.startIndex
+            if let name = record.targetName {
+                names = [name]
+            } else if let mx = record.mx {
+                names = [mx.exchange]
+                offset += 2
+            } else if let srv = record.srv {
+                names = [srv.target]
+                offset += 6
+            } else if let soa = record.soa {
+                names = [soa.primaryNameServer, soa.responsibleMailbox]
+            }
+            guard !names.isEmpty else { return rdata }
+
+            var result = ByteWriter(capacity: 64)
+            result.writeBytes(rdata[..<offset])
+            for name in names {
+                let start = offset
+                while (1..<0x40).contains(rdata[offset]) { offset += 1 + Int(rdata[offset]) }
+                if rdata[offset] == 0 {
+                    offset += 1
+                    result.writeBytes(rdata[start..<offset])
+                } else {
+                    offset += 2
+                    writeName(name, to: &result)
+                }
+            }
+            result.writeBytes(rdata[offset...])
+            return result.data
+        }
+
         for q in questions {
-            writeName(q.name)
+            writeName(q.name, to: &writer)
             writer.writeUInt16(q.type)
             writer.writeUInt16(q.recordClass)
         }
         for section in [answers, authorities, additionals] {
             for rr in section {
-                writeName(rr.name)
+                let rdata = uncompressedRDATA(of: rr)
+                writeName(rr.name, to: &writer)
                 writer.writeUInt16(rr.type)
                 writer.writeUInt16(rr.recordClass)
                 writer.writeUInt32(rr.ttl)
-                writer.writeUInt16(UInt16(truncatingIfNeeded: rr.rdata.count))
-                writer.writeBytes(rr.rdata)
+                writer.writeUInt16(UInt16(truncatingIfNeeded: rdata.count))
+                writer.writeBytes(rdata)
             }
         }
         buffer.prepend(writer.data)

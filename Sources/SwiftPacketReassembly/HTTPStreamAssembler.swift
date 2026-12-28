@@ -13,7 +13,9 @@ public struct HTTPStreamEvent: Sendable {
     /// Total body bytes observed on the wire (may exceed `body.count` when
     /// ``bodyTruncated`` is `true`).
     public let bodyBytesObserved: Int
-    /// Whether the retained body was truncated to fit `maximumBodyBytes`.
+    /// Whether `body` is not the whole body: it was cut to fit
+    /// `maximumBodyBytes`, or, for one that runs until the connection closes,
+    /// the capture is missing its end.
     public let bodyTruncated: Bool
 
     /// The bidirectional connection this message belongs to.
@@ -30,8 +32,8 @@ public struct HTTPStreamEvent: Sendable {
 ///
 /// Responses are matched to the requests seen on the other direction of the
 /// connection, because a response to `HEAD` has no body even when it declares
-/// a `Content-Length`. If the request was not captured, the response is framed
-/// by its headers alone.
+/// a `Content-Length`, and neither has one that accepts a `CONNECT`. If the
+/// request was not captured, the response is framed by its headers alone.
 ///
 /// An `actor` that owns one ``Engine`` and forwards every call to it (one
 /// actor hop per call, no nested awaits). Timeouts follow packet time; see
@@ -143,39 +145,128 @@ extension HTTPStreamAssembler {
             var buffer = Data()
             var phase: Phase = .header
             var progress = SearchProgress()
-            var lastActivity: Int64
+
+            var isIgnored: Bool { if case .ignored = phase { return true } else { return false } }
+
+            /// Stops looking at the stream.
+            mutating func ignore() {
+                phase = .ignored
+                buffer = Data()
+            }
         }
 
-        /// The requests on a connection whose responses have not been seen, in
-        /// order. A response to HEAD has no body whatever its headers say, so
-        /// framing a response needs to know which request it answers.
+        /// The requests of each connection whose responses have not been seen,
+        /// in order, keyed by the half-stream those will arrive on. A response
+        /// to HEAD has no body whatever its headers say, so framing a response
+        /// needs to know which request it answers.
         fileprivate struct UnansweredRequests: Sendable {
-            /// Whether each request was a HEAD, oldest first.
-            private var isHEAD: [Bool] = []
-            /// Too many requests went unanswered (a capture of one direction
-            /// only, say); responses can no longer be matched.
-            private var lostTrack = false
-            var lastActivity: Int64
-
-            static let limit = 256
-
-            init(lastActivity: Int64) {
-                self.lastActivity = lastActivity
+            /// The methods that change how a response is framed.
+            private enum Method: UInt8, Sendable {
+                case head, connect, other
             }
 
-            mutating func sent(isHEAD head: Bool) {
-                if lostTrack { return }
-                if isHEAD.count >= Self.limit {
-                    lostTrack = true
-                    isHEAD = []
+            private struct Queue: Sendable {
+                /// Oldest first, from `next` on.
+                var methods: [Method] = []
+                var next = 0
+                /// Too many requests went unanswered (a capture of one
+                /// direction only, say); responses can no longer be matched.
+                var lostTrack = false
+                var lastActivity: Int64
+            }
+
+            private static let limit = 256
+
+            private let maximumStreams: Int
+            private var queues = LRUTable<StreamAddress, Queue>()
+
+            init(maximumStreams: Int) {
+                self.maximumStreams = maximumStreams
+            }
+
+            /// Notes a message head and returns how its body is framed.
+            mutating func framing(of message: HTTPMessage, on stream: TCPStreamKey, now: Int64) -> HTTPBodyFraming {
+                switch message.kind {
+                case let .request(method, _, _):
+                    sent(method == "HEAD" ? .head : method == "CONNECT" ? .connect : .other, on: stream, now: now)
+                    return message.bodyFraming
+                case let .response(_, status, _):
+                    // Interim (1xx) responses precede the real one.
+                    let isInterim = (100..<200).contains(status)
+                    switch isInterim ? nil : answered(on: stream, now: now) {
+                    case .head: return message.bodyFraming(forRequestMethod: "HEAD")
+                    case .connect: return message.bodyFraming(forRequestMethod: "CONNECT")
+                    case .other, nil: return message.bodyFraming(forRequestMethod: nil)
+                    }
+                }
+            }
+
+            private mutating func sent(_ method: Method, on stream: TCPStreamKey, now: Int64) {
+                guard let responses = stream.address?.reversed else { return }
+                let slot: Int
+                if let known = queues.slot(for: responses) {
+                    slot = known
+                    queues[slot].lastActivity = now
+                    queues.touch(slot)
                 } else {
-                    isHEAD.append(head)
+                    slot = queues.insert(responses, Queue(lastActivity: now))
+                    while queues.count > max(maximumStreams, 1) { queues.removeOldest() }
+                }
+                if queues[slot].lostTrack { return }
+                if queues[slot].methods.count - queues[slot].next >= Self.limit {
+                    queues[slot].lostTrack = true
+                    queues[slot].methods = []
+                    queues[slot].next = 0
+                } else {
+                    queues[slot].methods.append(method)
                 }
             }
 
             /// Takes the oldest request; `nil` when it was not seen.
-            mutating func answered() -> Bool? { isHEAD.isEmpty ? nil : isHEAD.removeFirst() }
-            var isEmpty: Bool { isHEAD.isEmpty && !lostTrack }
+            private mutating func answered(on stream: TCPStreamKey, now: Int64) -> Method? {
+                guard !queues.isEmpty, let address = stream.address, let slot = queues.slot(for: address),
+                    !queues[slot].lostTrack else { return nil }
+                let method = queues[slot].methods[queues[slot].next]
+                queues[slot].next += 1
+                if queues[slot].next == queues[slot].methods.count {
+                    queues.remove(at: slot)
+                    return method
+                }
+                if queues[slot].next >= Self.limit {
+                    queues[slot].methods.removeFirst(queues[slot].next)
+                    queues[slot].next = 0
+                }
+                queues[slot].lastActivity = now
+                queues.touch(slot)
+                return method
+            }
+
+            /// Forgets the requests whose responses would arrive on `stream`.
+            mutating func forget(_ stream: TCPStreamKey) {
+                if !queues.isEmpty, let address = stream.address { queues.remove(address) }
+            }
+
+            mutating func removeAll() { queues.removeAll() }
+
+            mutating func restamp(_ adjustment: ReassemblyClock.Adjustment, now: Int64) {
+                queues.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) }
+            }
+
+            /// Drops what is idle at `now`, unless `isTracked` says that a
+            /// stream is still there (kept open by empty segments).
+            mutating func dropIdle(now: Int64, timeout: Int64, isTracked: (StreamAddress) -> Bool) {
+                while let slot = queues.oldest,
+                    ReassemblyClock.isIdle(last: queues[slot].lastActivity, now: now, timeout: timeout)
+                {
+                    let stream = queues.key(at: slot)
+                    if isTracked(stream) || isTracked(stream.reversed) {
+                        queues[slot].lastActivity = now
+                        queues.touch(slot)
+                    } else {
+                        queues.remove(at: slot)
+                    }
+                }
+            }
         }
 
         /// Body limits for parsed messages.
@@ -183,11 +274,8 @@ extension HTTPStreamAssembler {
         private let timeoutNanoseconds: Int64
         private var tcp: TCPReassembler.Engine
         private var clock: ReassemblyClock
-        private var states: [TCPStreamKey: StreamState] = [:]
-        private let maximumStreams: Int
-        /// Requests seen and not yet answered, keyed by the half-stream their
-        /// responses arrive on.
-        private var unanswered = LRUTable<TCPStreamKey, UnansweredRequests>()
+        private var states = SlotTable<StreamState>()
+        private var unanswered: UnansweredRequests
         private var scratch: [TCPSegmentDelivery] = []
 
         public init(
@@ -199,7 +287,7 @@ extension HTTPStreamAssembler {
             self.clock = ReassemblyClock(timeout: timeoutNanoseconds)
             self.tcp = TCPReassembler.Engine(configuration: reassemblerConfiguration)
             self.tcp.recordsEvictions = true
-            self.maximumStreams = reassemblerConfiguration.maximumStreams
+            self.unanswered = UnansweredRequests(maximumStreams: reassemblerConfiguration.maximumStreams)
         }
 
         /// The number of half-streams currently tracked.
@@ -211,15 +299,9 @@ extension HTTPStreamAssembler {
         public mutating func process(
             _ packet: Packet, nowNanoseconds: Int64? = nil, into events: inout [HTTPStreamEvent]
         ) {
-            guard let tcpLayer = packet.layer(TCP.self),
-                let network = packet.networkFlow,
-                let transport = packet.transportFlow
-            else { return }
+            guard let segment = TCPInput(packet) else { return }
             let now = resolve(nowNanoseconds, packet.timestampNanoseconds)
-            tcp.ingest(
-                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
-                copyRetained: false, into: &scratch)
-            consumeScratch(now: now, into: &events)
+            ingest(segment, now: now, copyRetained: false, into: &events)
         }
 
         /// Processes one packet and returns the messages it completed.
@@ -236,15 +318,9 @@ extension HTTPStreamAssembler {
             _ stack: DecodedStack, ownership: PacketBufferOwnership = .borrowed,
             nowNanoseconds: Int64? = nil, into events: inout [HTTPStreamEvent]
         ) {
-            guard let tcpLayer = stack.tcp,
-                let network = stack.networkFlow,
-                let transport = stack.transportFlow
-            else { return }
+            guard let segment = TCPInput(stack) else { return }
             let now = resolve(nowNanoseconds, stack.timestampNanoseconds)
-            tcp.ingest(
-                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
-                copyRetained: ownership == .borrowed, into: &scratch)
-            consumeScratch(now: now, into: &events)
+            ingest(segment, now: now, copyRetained: ownership == .borrowed, into: &events)
         }
 
         /// Processes a stack filled by `StackDecoder` and returns the messages
@@ -266,7 +342,7 @@ extension HTTPStreamAssembler {
             let now = resolve(nowNanoseconds, nil)
             tcp.flush(force: force, at: now, into: &scratch)
             consumeScratch(now: now, into: &events)
-            dropIdle(now: now)
+            dropIdle(now: now, tcp: tcp)
         }
 
         /// Flushes reassembly and drops idle streams.
@@ -280,9 +356,9 @@ extension HTTPStreamAssembler {
         /// close-delimited messages.
         public mutating func close(nowNanoseconds: Int64? = nil, into events: inout [HTTPStreamEvent]) {
             let now = resolve(nowNanoseconds, nil)
-            tcp.closeAll(into: &scratch)
+            let streams = tcp.closeAll(into: &scratch)
             consumeScratch(now: now, into: &events)
-            finish(into: &events)
+            finish(streams, into: &events)
         }
 
         /// Drains everything at end of capture.
@@ -304,6 +380,17 @@ extension HTTPStreamAssembler {
             return now
         }
 
+        private mutating func ingest(
+            _ segment: TCPInput, now: Int64, copyRetained: Bool, into events: inout [HTTPStreamEvent]
+        ) {
+            if tcp.endConnection(reusedBy: segment, now: now, into: &scratch) {
+                consumeScratch(now: now, into: &events)
+                forgetRequests(of: segment.stream)
+            }
+            tcp.ingest(segment, now: now, copyRetained: copyRetained, into: &scratch)
+            consumeScratch(now: now, into: &events)
+        }
+
         /// Handles and then clears the TCP deliveries in `scratch`.
         private mutating func consumeScratch(now: Int64, into events: inout [HTTPStreamEvent]) {
             consume(scratch, evicted: tcp.takeEvicted(), now: now, into: &events)
@@ -316,7 +403,7 @@ extension HTTPStreamAssembler {
         /// Handles what one call on a TCP engine produced: its deliveries, and
         /// the streams its cap evicted.
         mutating func consume(
-            _ deliveries: [TCPSegmentDelivery], evicted: [TCPStreamKey], now: Int64,
+            _ deliveries: [TCPSegmentDelivery], evicted: [TCPReassembler.Engine.StreamPlace], now: Int64,
             into events: inout [HTTPStreamEvent]
         ) {
             for delivery in deliveries {
@@ -326,384 +413,359 @@ extension HTTPStreamAssembler {
             // and a stream picked up again after eviction has bytes missing,
             // which must not be spliced into the message being read.
             for stream in evicted {
-                if let state = states.removeValue(forKey: stream),
-                    case let .untilClose(message, body, observed, _) = state.phase
-                {
-                    events.append(
-                        HTTPStreamEvent(
-                            stream: stream, message: message, body: body,
-                            bodyBytesObserved: observed, bodyTruncated: true))
-                }
+                end(stream.key, slot: stream.slot, isCut: true, events: &events)
                 // Requests or responses will be missing from here on, so the
                 // two can no longer be matched up.
-                _ = unanswered.take(stream)
-                _ = unanswered.take(stream.reversed)
+                forgetRequests(of: stream.key)
             }
+        }
+
+        /// Forgets the requests waiting for a response on a connection, in
+        /// either direction.
+        mutating func forgetRequests(of stream: TCPStreamKey) {
+            unanswered.forget(stream)
+            unanswered.forget(stream.reversed)
         }
 
         /// Adjusts every last-activity time after the owning clock jumped.
         mutating func restamp(_ adjustment: ReassemblyClock.Adjustment, now: Int64) {
-            unanswered.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) }
-            for index in states.values.indices {
-                adjustment.apply(to: &states.values[index].lastActivity, now: now)
-            }
+            unanswered.restamp(adjustment, now: now)
         }
 
-        /// Drops the state of streams idle at `now`.
-        mutating func dropIdle(now: Int64) {
-            let timeout = timeoutNanoseconds
-            states = states.filter {
-                !ReassemblyClock.isIdle(last: $0.value.lastActivity, now: now, timeout: timeout)
-            }
-            while let idle = unanswered.withOldest({ _, requests in
-                ReassemblyClock.isIdle(last: requests.lastActivity, now: now, timeout: timeout)
-            }), idle {
-                unanswered.removeOldest()
-            }
+        /// Drops the requests of connections idle at `now` that `tcp`, which
+        /// has just dropped its idle streams, no longer tracks.
+        mutating func dropIdle(now: Int64, tcp: TCPReassembler.Engine) {
+            unanswered.dropIdle(now: now, timeout: timeoutNanoseconds) { tcp.slot(for: $0) != nil }
         }
 
         /// Drops all state at end of capture, appending pending close-delimited
-        /// messages.
-        mutating func finish(into events: inout [HTTPStreamEvent]) {
-            for (key, state) in states {
-                if case let .untilClose(message, body, observed, truncated) = state.phase {
-                    events.append(
-                        HTTPStreamEvent(
-                            stream: key, message: message, body: body,
-                            bodyBytesObserved: observed, bodyTruncated: truncated))
-                }
+        /// messages, in the order of `streams`.
+        mutating func finish(
+            _ streams: [TCPReassembler.Engine.StreamPlace], into events: inout [HTTPStreamEvent]
+        ) {
+            for stream in streams {
+                end(stream.key, slot: stream.slot, isCut: false, events: &events)
             }
             states.removeAll()
             unanswered.removeAll()
         }
 
-        /// Notes a message head and returns how its body is framed, given the
-        /// request it answers.
-        private mutating func framing(of message: HTTPMessage, on stream: TCPStreamKey, now: Int64) -> HTTPBodyFraming {
-            switch message.kind {
-            case let .request(method, _, _):
-                let responses = stream.reversed
-                var requests = unanswered.take(responses) ?? UnansweredRequests(lastActivity: now)
-                requests.lastActivity = now
-                requests.sent(isHEAD: method == "HEAD")
-                unanswered.append(responses, requests)
-                while unanswered.count > maximumStreams { unanswered.removeOldest() }
-                return message.bodyFraming
-            case let .response(_, status, _):
-                // Interim (1xx) responses precede the real one.
-                if (100..<200).contains(status) { return message.bodyFraming(forRequestMethod: nil) }
-                guard var requests = unanswered.take(stream) else {
-                    return message.bodyFraming(forRequestMethod: nil)
-                }
-                let toHEAD = requests.answered() ?? false
-                if !requests.isEmpty {
-                    requests.lastActivity = now
-                    unanswered.append(stream, requests)
-                }
-                return message.bodyFraming(forRequestMethod: toHEAD ? "HEAD" : nil)
+        /// Drops a stream's state. A message that runs until the connection
+        /// closes is complete now, unless the stream was cut short.
+        private mutating func end(
+            _ stream: TCPStreamKey, slot: Int, isCut: Bool, events: inout [HTTPStreamEvent]
+        ) {
+            if case let .untilClose(message, body, observed, truncated)? = states.remove(at: slot)?.phase {
+                events.append(
+                    HTTPStreamEvent(
+                        stream: stream, message: message, body: body,
+                        bodyBytesObserved: observed, bodyTruncated: truncated || isCut))
             }
         }
 
         private mutating func handle(_ delivery: TCPSegmentDelivery, now: Int64, events: inout [HTTPStreamEvent]) {
+            let slot = delivery.slot
             // No more (readable) responses on this stream.
-            if delivery.isEnd || delivery.hasGap { _ = unanswered.take(delivery.stream) }
+            if delivery.isEnd || delivery.hasGap { unanswered.forget(delivery.stream) }
 
-            if delivery.hasGap {
-                if delivery.isEnd {
-                    states[delivery.stream] = nil
-                } else {
-                    var state = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
-                    state.phase = .ignored
-                    state.buffer = Data()
-                    state.lastActivity = now
-                    states[delivery.stream] = state
+            if delivery.hasGap || (delivery.isEnd && delivery.data.isEmpty) {
+                end(delivery.stream, slot: slot, isCut: delivery.hasGap, events: &events)
+                if !delivery.isEnd {
+                    var state = StreamState()
+                    state.ignore()
+                    states.insert(state, at: slot)
                 }
                 return
             }
 
-            if delivery.isEnd && delivery.data.isEmpty {
-                if let existing = states.removeValue(forKey: delivery.stream),
-                    case let .untilClose(message, body, observed, truncated) = existing.phase
-                {
-                    events.append(
-                        HTTPStreamEvent(
-                            stream: delivery.stream, message: message, body: body,
-                            bodyBytesObserved: observed, bodyTruncated: truncated))
+            if !states.contains(slot) { states.insert(StreamState(), at: slot) }
+            if !states.states[slot]!.isIgnored {
+                states.states[slot]!.receive(
+                    delivery, maximumBodyBytes: configuration.maximumBodyBytes, requests: &unanswered, now: now,
+                    events: &events)
+            }
+            if delivery.isEnd { states.remove(at: slot) }
+        }
+    }
+}
+
+// MARK: - One stream
+
+extension HTTPStreamAssembler.Engine.StreamState {
+    /// Takes in the next bytes of the stream.
+    fileprivate mutating func receive(
+        _ delivery: TCPSegmentDelivery, maximumBodyBytes: Int,
+        requests: inout HTTPStreamAssembler.Engine.UnansweredRequests, now: Int64,
+        events: inout [HTTPStreamEvent]
+    ) {
+        // The unconsumed bytes: the delivery itself when nothing is buffered
+        // (no copy), else the buffer with the delivery appended.
+        var window = delivery.data
+        var owned = false
+        if !buffer.isEmpty {
+            buffer.append(window)
+            window = buffer
+            buffer = Data()  // `window` now holds the only reference
+            owned = true
+        }
+
+        advance(
+            window: &window, owned: &owned, stream: delivery.stream, isEnd: delivery.isEnd,
+            maximumBodyBytes: maximumBodyBytes, requests: &requests, now: now, events: &events)
+
+        // Keep only what is left: copy it when it is still the delivery's
+        // storage, or when the consumed prefix of our own storage has outgrown
+        // it (amortized compaction; owned buffers start at 0).
+        if !window.isEmpty {
+            buffer = !owned || window.startIndex > window.count ? Data(window) : window
+        }
+    }
+
+    private static func appendBody(
+        _ chunk: Data, limit: Int, into body: inout Data, observed: inout Int, truncated: inout Bool
+    ) {
+        observed += chunk.count
+        let budget = limit - body.count
+        if budget > 0 {
+            let take = min(budget, chunk.count)
+            body.append(chunk.prefix(take))
+            if take < chunk.count { truncated = true }
+        } else if !chunk.isEmpty {
+            truncated = true
+        }
+    }
+
+    /// Runs the message state machine over `window` (the unconsumed bytes),
+    /// consuming from its front by re-slicing (O(1)). `owned` says whether
+    /// `window` is engine-owned storage or a slice of the delivery; header
+    /// parsing always runs on owned bytes, because the parsed message keeps
+    /// slices of its input.
+    private mutating func advance(
+        window: inout Data, owned: inout Bool, stream: TCPStreamKey, isEnd: Bool, maximumBodyBytes: Int,
+        requests: inout HTTPStreamAssembler.Engine.UnansweredRequests, now: Int64,
+        events: inout [HTTPStreamEvent]
+    ) {
+        while true {
+            switch phase {
+            case .ignored:
+                window = Data()
+                return
+
+            case .header:
+                // An empty line may precede a message (RFC 9112 §2.2).
+                while window.first == 0x0D {
+                    if window.count == 1 { return }
+                    guard window[window.startIndex + 1] == 0x0A else { break }
+                    window.removeFirst(2)
                 }
-                return
-            }
-
-            var state = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
-            state.lastActivity = now
-
-            if case .ignored = state.phase {
-                states[delivery.stream] = delivery.isEnd ? nil : state
-                return
-            }
-
-            // The unconsumed bytes: the delivery itself when nothing is
-            // buffered (no copy), else the buffer with the delivery appended.
-            var window: Data
-            var owned: Bool
-            if state.buffer.isEmpty {
-                window = delivery.data
-                owned = false
-            } else {
-                state.buffer.append(delivery.data)
-                window = state.buffer
-                state.buffer = Data()  // `window` now holds the only reference
-                owned = true
-            }
-
-            advance(
-                &state.phase, progress: &state.progress, window: &window, owned: &owned, stream: delivery.stream,
-                isEnd: delivery.isEnd, now: now, events: &events)
-
-            // Keep only what is left: copy it when it is still the delivery's
-            // storage, or when the consumed prefix of our own storage has
-            // outgrown it (amortized compaction; owned buffers start at 0).
-            if window.isEmpty {
-                state.buffer = Data()
-            } else if !owned || window.startIndex > window.count {
-                state.buffer = Data(window)
-            } else {
-                state.buffer = window
-            }
-            states[delivery.stream] = delivery.isEnd ? nil : state
-        }
-
-        private func appendBody(
-            _ chunk: Data, into body: inout Data, observed: inout Int, truncated: inout Bool
-        ) {
-            observed += chunk.count
-            let budget = configuration.maximumBodyBytes - body.count
-            if budget > 0 {
-                let take = min(budget, chunk.count)
-                body.append(chunk.prefix(take))
-                if take < chunk.count { truncated = true }
-            } else if !chunk.isEmpty {
-                truncated = true
-            }
-        }
-
-        /// Runs the message state machine over `window` (the unconsumed bytes),
-        /// consuming from its front by re-slicing (O(1)). `owned` says whether
-        /// `window` is engine-owned storage or a slice of the delivery; header
-        /// parsing always runs on owned bytes, because the parsed message keeps
-        /// slices of its input.
-        private mutating func advance(
-            _ phase: inout Phase, progress: inout SearchProgress, window: inout Data, owned: inout Bool,
-            stream: TCPStreamKey, isEnd: Bool, now: Int64, events: inout [HTTPStreamEvent]
-        ) {
-            while true {
-                switch phase {
-                case .ignored:
+                guard let first = window.first else { return }
+                guard HTTPFramer.canBegin(with: first) else {
+                    phase = .ignored
                     window = Data()
                     return
-
-                case .header:
-                    if !owned {
-                        window = Data(window)
-                        owned = true
-                    }
-                    switch HTTPFramer.parse(window, resuming: &progress.head) {
-                    case .incomplete:
-                        return
-                    case .notHTTP:
-                        phase = .ignored
-                        window = Data()
-                        return
-                    case let .message(message):
-                        progress.head = .init()
-                        window.removeFirst(message.headerLength)
-                        switch framing(of: message, on: stream, now: now) {
-                        case .none, .length(0):
-                            events.append(
-                                HTTPStreamEvent(
-                                    stream: stream, message: message, body: Data(),
-                                    bodyBytesObserved: 0, bodyTruncated: false))
-                            continue
-                        case let .length(length):
-                            // Reserve for the body up front (bounded, so a large
-                            // declared length costs nothing until bytes arrive).
-                            var body = Data()
-                            body.reserveCapacity(min(length, configuration.maximumBodyBytes, 64 << 10))
-                            phase = .fixedBody(
-                                message: message, remaining: length, body: body,
-                                observed: 0, truncated: false)
-                        case .chunked:
-                            phase = .chunkedSize(
-                                message: message, body: Data(), observed: 0, truncated: false)
-                        case .untilClose:
-                            phase = .untilClose(
-                                message: message, body: Data(), observed: 0, truncated: false)
-                        }
-                    }
-
-                case .fixedBody(let message, var remaining, var body, var observed, var truncated):
-                    // Drop the enum's reference to `body` before appending so the
-                    // append is in place rather than a full copy of the body so far.
-                    // Every path below reassigns `phase`.
-                    phase = .header
-                    if !window.isEmpty {
-                        let take = min(remaining, window.count)
-                        appendBody(
-                            window.prefix(take), into: &body, observed: &observed,
-                            truncated: &truncated)
-                        window.removeFirst(take)
-                        remaining -= take
-                    }
-                    if remaining == 0 {
+                }
+                if !owned {
+                    window = Data(window)
+                    owned = true
+                }
+                switch HTTPFramer.parse(window, resuming: &progress.head) {
+                case .incomplete:
+                    return
+                case .notHTTP:
+                    phase = .ignored
+                    window = Data()
+                    return
+                case let .message(message):
+                    progress.head = .init()
+                    window.removeFirst(message.headerLength)
+                    switch requests.framing(of: message, on: stream, now: now) {
+                    case .none, .length(0):
                         events.append(
                             HTTPStreamEvent(
-                                stream: stream, message: message, body: body,
-                                bodyBytesObserved: observed, bodyTruncated: truncated))
-                        phase = .header
-                    } else {
+                                stream: stream, message: message, body: Data(),
+                                bodyBytesObserved: 0, bodyTruncated: false))
+                        continue
+                    case let .length(length):
+                        // Reserve for the body up front (bounded, so a large
+                        // declared length costs nothing until bytes arrive).
+                        var body = Data()
+                        body.reserveCapacity(min(length, maximumBodyBytes, 64 << 10))
                         phase = .fixedBody(
-                            message: message, remaining: remaining, body: body,
-                            observed: observed, truncated: truncated)
-                        return
-                    }
-
-                case .chunkedSize(let message, let body, let observed, let truncated):
-                    guard let crlf = Self.findCRLF(in: window) else {
-                        if window.count > 256 {
-                            phase = .ignored
-                            window = Data()
-                        }
-                        return
-                    }
-                    let line = String(
-                        decoding: window[window.startIndex..<(window.startIndex + crlf)],
-                        as: UTF8.self)
-                    window.removeFirst(crlf + 2)
-                    let sizeToken = line.split(separator: ";", maxSplits: 1).first?
-                        .trimmingCharacters(in: .whitespaces) ?? ""
-                    guard !sizeToken.isEmpty,
-                        sizeToken.allSatisfy({ $0.isASCII && $0.isHexDigit }),
-                        let chunkSize = Int(sizeToken, radix: 16)
-                    else {
-                        phase = .ignored
-                        window = Data()
-                        return
-                    }
-                    if chunkSize == 0 {
-                        phase = .chunkedTrailers(
-                            message: message, body: body, observed: observed, truncated: truncated)
-                    } else {
-                        phase = .chunkedData(
-                            message: message, remaining: chunkSize, body: body,
-                            observed: observed, truncated: truncated)
-                    }
-
-                case .chunkedData(let message, var remaining, var body, var observed, var truncated):
-                    phase = .header  // release `body` for in-place append (see .fixedBody)
-                    if !window.isEmpty {
-                        let take = min(remaining, window.count)
-                        appendBody(
-                            window.prefix(take), into: &body, observed: &observed,
-                            truncated: &truncated)
-                        window.removeFirst(take)
-                        remaining -= take
-                    }
-                    if remaining == 0 {
-                        phase = .chunkedCRLF(
-                            message: message, body: body, observed: observed, truncated: truncated)
-                    } else {
-                        phase = .chunkedData(
-                            message: message, remaining: remaining, body: body,
-                            observed: observed, truncated: truncated)
-                        return
-                    }
-
-                case .chunkedCRLF(let message, let body, let observed, let truncated):
-                    guard window.count >= 2 else { return }
-                    let b = window.startIndex
-                    guard window[b] == 0x0D && window[b + 1] == 0x0A else {
-                        phase = .ignored
-                        window = Data()
-                        return
-                    }
-                    window.removeFirst(2)
-                    phase = .chunkedSize(
-                        message: message, body: body, observed: observed, truncated: truncated)
-
-                case .chunkedTrailers(let message, let body, let observed, let truncated):
-                    // Either an immediate CRLF (no trailers) or trailers terminated by CRLF CRLF.
-                    if window.count >= 2 {
-                        let b = window.startIndex
-                        if window[b] == 0x0D && window[b + 1] == 0x0A {
-                            window.removeFirst(2)
-                            events.append(
-                                HTTPStreamEvent(
-                                    stream: stream, message: message, body: body,
-                                    bodyBytesObserved: observed, bodyTruncated: truncated))
-                            phase = .header
-                            continue
-                        }
-                    }
-                    if let end = Self.findDoubleCRLF(in: window, from: progress.trailers) {
-                        progress.trailers = 0
-                        window.removeFirst(end + 4)
-                        events.append(
-                            HTTPStreamEvent(
-                                stream: stream, message: message, body: body,
-                                bodyBytesObserved: observed, bodyTruncated: truncated))
-                        phase = .header
-                    } else {
-                        progress.trailers = max(0, window.count - 3)
-                        if window.count > HTTPFramer.maximumHeaderBytes {
-                            phase = .ignored
-                            window = Data()
-                        }
-                        return
-                    }
-
-                case .untilClose(let message, var body, var observed, var truncated):
-                    phase = .header  // release `body` for in-place append (see .fixedBody)
-                    if !window.isEmpty {
-                        appendBody(
-                            window, into: &body, observed: &observed, truncated: &truncated)
-                        window = Data()
-                    }
-                    if isEnd {
-                        events.append(
-                            HTTPStreamEvent(
-                                stream: stream, message: message, body: body,
-                                bodyBytesObserved: observed, bodyTruncated: truncated))
-                        phase = .ignored
-                    } else {
+                            message: message, remaining: length, body: body,
+                            observed: 0, truncated: false)
+                    case .chunked:
+                        phase = .chunkedSize(
+                            message: message, body: Data(), observed: 0, truncated: false)
+                    case .untilClose:
                         phase = .untilClose(
-                            message: message, body: body, observed: observed, truncated: truncated)
+                            message: message, body: Data(), observed: 0, truncated: false)
+                    }
+                }
+
+            case .fixedBody(let message, var remaining, var body, var observed, var truncated):
+                // Drop the enum's reference to `body` before appending so the
+                // append is in place rather than a full copy of the body so far.
+                // Every path below reassigns `phase`.
+                phase = .header
+                if !window.isEmpty {
+                    let take = min(remaining, window.count)
+                    Self.appendBody(
+                        window.prefix(take), limit: maximumBodyBytes, into: &body, observed: &observed,
+                        truncated: &truncated)
+                    window.removeFirst(take)
+                    remaining -= take
+                }
+                if remaining == 0 {
+                    events.append(
+                        HTTPStreamEvent(
+                            stream: stream, message: message, body: body,
+                            bodyBytesObserved: observed, bodyTruncated: truncated))
+                    phase = .header
+                } else {
+                    phase = .fixedBody(
+                        message: message, remaining: remaining, body: body,
+                        observed: observed, truncated: truncated)
+                    return
+                }
+
+            case .chunkedSize(let message, let body, let observed, let truncated):
+                let limit = HTTPChunkFramer.maximumSizeLineBytes
+                guard let crlf = Self.findCRLF(in: window.prefix(limit)) else {
+                    if window.count >= limit {
+                        phase = .ignored
+                        window = Data()
                     }
                     return
                 }
+                let line = String(
+                    decoding: window[window.startIndex..<(window.startIndex + crlf)],
+                    as: UTF8.self)
+                window.removeFirst(crlf + 2)
+                let sizeToken = line.split(separator: ";", maxSplits: 1).first?
+                    .trimmingCharacters(in: .whitespaces) ?? ""
+                guard !sizeToken.isEmpty,
+                    sizeToken.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                    let chunkSize = Int(sizeToken, radix: 16)
+                else {
+                    phase = .ignored
+                    window = Data()
+                    return
+                }
+                if chunkSize == 0 {
+                    phase = .chunkedTrailers(
+                        message: message, body: body, observed: observed, truncated: truncated)
+                } else {
+                    phase = .chunkedData(
+                        message: message, remaining: chunkSize, body: body,
+                        observed: observed, truncated: truncated)
+                }
+
+            case .chunkedData(let message, var remaining, var body, var observed, var truncated):
+                phase = .header  // release `body` for in-place append (see .fixedBody)
+                if !window.isEmpty {
+                    let take = min(remaining, window.count)
+                    Self.appendBody(
+                        window.prefix(take), limit: maximumBodyBytes, into: &body, observed: &observed,
+                        truncated: &truncated)
+                    window.removeFirst(take)
+                    remaining -= take
+                }
+                if remaining == 0 {
+                    phase = .chunkedCRLF(
+                        message: message, body: body, observed: observed, truncated: truncated)
+                } else {
+                    phase = .chunkedData(
+                        message: message, remaining: remaining, body: body,
+                        observed: observed, truncated: truncated)
+                    return
+                }
+
+            case .chunkedCRLF(let message, let body, let observed, let truncated):
+                guard window.count >= 2 else { return }
+                let b = window.startIndex
+                guard window[b] == 0x0D && window[b + 1] == 0x0A else {
+                    phase = .ignored
+                    window = Data()
+                    return
+                }
+                window.removeFirst(2)
+                phase = .chunkedSize(
+                    message: message, body: body, observed: observed, truncated: truncated)
+
+            case .chunkedTrailers(let message, let body, let observed, let truncated):
+                // Either an immediate CRLF (no trailers) or trailers terminated by CRLF CRLF.
+                if window.count >= 2 {
+                    let b = window.startIndex
+                    if window[b] == 0x0D && window[b + 1] == 0x0A {
+                        window.removeFirst(2)
+                        events.append(
+                            HTTPStreamEvent(
+                                stream: stream, message: message, body: body,
+                                bodyBytesObserved: observed, bodyTruncated: truncated))
+                        phase = .header
+                        continue
+                    }
+                }
+                if let end = Self.findDoubleCRLF(in: window, from: progress.trailers) {
+                    progress.trailers = 0
+                    window.removeFirst(end + 4)
+                    events.append(
+                        HTTPStreamEvent(
+                            stream: stream, message: message, body: body,
+                            bodyBytesObserved: observed, bodyTruncated: truncated))
+                    phase = .header
+                } else {
+                    progress.trailers = max(0, window.count - 3)
+                    if window.count > HTTPFramer.maximumHeaderBytes {
+                        phase = .ignored
+                        window = Data()
+                    }
+                    return
+                }
+
+            case .untilClose(let message, var body, var observed, var truncated):
+                phase = .header  // release `body` for in-place append (see .fixedBody)
+                if !window.isEmpty {
+                    Self.appendBody(
+                        window, limit: maximumBodyBytes, into: &body, observed: &observed, truncated: &truncated)
+                    window = Data()
+                }
+                if isEnd {
+                    events.append(
+                        HTTPStreamEvent(
+                            stream: stream, message: message, body: body,
+                            bodyBytesObserved: observed, bodyTruncated: truncated))
+                    phase = .ignored
+                } else {
+                    phase = .untilClose(
+                        message: message, body: body, observed: observed, truncated: truncated)
+                }
+                return
             }
         }
+    }
 
-        private static func findCRLF(in data: Data) -> Int? {
-            guard data.count >= 2 else { return nil }
-            let base = data.startIndex
-            for offset in 0...(data.count - 2) {
-                if data[base + offset] == 0x0D && data[base + offset + 1] == 0x0A { return offset }
+    private static func findCRLF(in data: Data) -> Int? {
+        guard data.count >= 2 else { return nil }
+        let base = data.startIndex
+        for offset in 0...(data.count - 2) {
+            if data[base + offset] == 0x0D && data[base + offset + 1] == 0x0A { return offset }
+        }
+        return nil
+    }
+
+    private static func findDoubleCRLF(in data: Data, from start: Int) -> Int? {
+        data.withUnsafeBytes { bytes in
+            var offset = start
+            while offset + 4 <= bytes.count {
+                if bytes[offset] == 0x0D && bytes[offset + 1] == 0x0A
+                    && bytes[offset + 2] == 0x0D && bytes[offset + 3] == 0x0A
+                {
+                    return offset
+                }
+                offset += 1
             }
             return nil
-        }
-
-        private static func findDoubleCRLF(in data: Data, from start: Int) -> Int? {
-            data.withUnsafeBytes { bytes in
-                var offset = start
-                while offset + 4 <= bytes.count {
-                    if bytes[offset] == 0x0D && bytes[offset + 1] == 0x0A
-                        && bytes[offset + 2] == 0x0D && bytes[offset + 3] == 0x0A
-                    {
-                        return offset
-                    }
-                    offset += 1
-                }
-                return nil
-            }
         }
     }
 }

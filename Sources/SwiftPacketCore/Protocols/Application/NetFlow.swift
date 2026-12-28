@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - NetFlow v5 (UDP 2055)
+// MARK: - NetFlow v5, v9 and IPFIX (UDP 2055)
 
 public struct NetFlowV5Record: Sendable, Hashable {
     public let sourceAddress: IPv4Address
@@ -19,11 +19,20 @@ public struct NetFlowV5Record: Sendable, Hashable {
 public struct NetFlow: Layer {
     public static let layerType = LayerType.netflow
 
+    /// 5, 9, or 10 (IPFIX, RFC 7011).
     public let version: UInt16
+    /// The number of records in the message. Zero for IPFIX, which carries
+    /// ``messageLength`` instead.
     public let count: UInt16
+    /// Zero for IPFIX, which does not carry it.
     public let sysUptimeMilliseconds: UInt32
+    /// The export time.
     public let unixSeconds: UInt32
     public let flowSequence: UInt32
+    /// IPFIX only: the length of the message, header included.
+    public let messageLength: UInt16?
+    /// IPFIX only.
+    public let observationDomainID: UInt32?
     public let records: [NetFlowV5Record]
 
     fileprivate let bytes: Data
@@ -39,6 +48,17 @@ public struct NetFlowDecoder: LayerDecoder {
         let version = try reader.readUInt16()
         guard version == 5 || version == 9 || version == 10 else {
             throw DecodingError.invalidValue(field: "NetFlow version", value: UInt64(version))
+        }
+        if version == 10 {
+            let length = try reader.readUInt16()
+            let exportTime = try reader.readUInt32()
+            let sequence = try reader.readUInt32()
+            let domainID = try reader.readUInt32()
+            let layer = NetFlow(
+                version: version, count: 0, sysUptimeMilliseconds: 0, unixSeconds: exportTime,
+                flowSequence: sequence, messageLength: length, observationDomainID: domainID,
+                records: [], bytes: data)
+            return DecodeResult(layer: layer, next: .done)
         }
         let count = try reader.readUInt16()
         let sysUptime = try reader.readUInt32()
@@ -80,7 +100,8 @@ public struct NetFlowDecoder: LayerDecoder {
 
         let layer = NetFlow(
             version: version, count: count, sysUptimeMilliseconds: sysUptime,
-            unixSeconds: unixSecs, flowSequence: flowSeq, records: records, bytes: data)
+            unixSeconds: unixSecs, flowSequence: flowSeq, messageLength: nil,
+            observationDomainID: nil, records: records, bytes: data)
         return DecodeResult(layer: layer, next: .done)
     }
 }

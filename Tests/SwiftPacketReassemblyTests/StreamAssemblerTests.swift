@@ -110,7 +110,9 @@ struct StreamAssemblerTests {
                 }
                 let label = "\(scenario.name) \(C.stepLabel(step, number))"
                 #expect(Self.lines(actual) == Self.lines(expected), "\(label)")
-                #expect(combined.streamCount == tcp.streamCount, "\(label)")
+                // Fewer when a new connection reused the ports of an old one,
+                // whose other direction the combined engine ends as well.
+                #expect(combined.streamCount <= tcp.streamCount, "\(label)")
             }
         }
         // The corpus reaches all three protocols.

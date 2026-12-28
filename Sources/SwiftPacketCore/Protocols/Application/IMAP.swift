@@ -7,8 +7,9 @@ public struct IMAPMessage: Sendable, Equatable {
     /// Command/response tag (`"A001"`, `"*"` for untagged, `"+"` for continuation).
     public let tag: String
     /// Uppercased command or status keyword (`"LOGIN"`, `"STARTTLS"`, `"AUTHENTICATE"`, `"OK"`, `"NO"`, `"BAD"`, `"CAPABILITY"`, …).
+    /// Empty for a continuation, which has none.
     public let commandOrStatus: String
-    /// Remaining arguments/text after the keyword.
+    /// Remaining arguments/text after the keyword, or after the `+` of a continuation.
     public let arguments: String
     /// Bytes consumed from the input buffer.
     public let bytesConsumed: Int
@@ -46,6 +47,10 @@ public enum IMAPFramer {
             })
         else { return nil }
 
+        if tag == "+" {
+            return IMAPMessage(
+                tag: tag, commandOrStatus: "", arguments: String(line.dropFirst(2)), bytesConsumed: consumed)
+        }
         let keyword = String(parts[1]).uppercased()
         let args = parts.count >= 3 ? String(parts[2]) : ""
         return IMAPMessage(

@@ -129,11 +129,11 @@ public struct QUICDecoder: LayerDecoder {
     public static let version2: UInt32 = 0x6B33_43CF
 
     // RFC 9001 §5.2 (v1) and RFC 9369 §5 (v2) fixed initial salts.
-    private static let v1InitialSalt = Data([
+    static let v1InitialSalt = Data([
         0x38, 0x76, 0x2C, 0xF7, 0xF5, 0x59, 0x34, 0xB3, 0x4D, 0x17,
         0x9A, 0xE6, 0xA4, 0xC8, 0x0C, 0xAD, 0xCC, 0xBB, 0x7F, 0x0A,
     ])
-    private static let v2InitialSalt = Data([
+    static let v2InitialSalt = Data([
         0x0D, 0xED, 0xE3, 0xDE, 0xF7, 0x00, 0xA6, 0xDB, 0x81, 0x93,
         0x81, 0xBE, 0x6E, 0x26, 0x9D, 0xCB, 0xF9, 0xBD, 0x2E, 0xD9,
     ])
@@ -163,13 +163,16 @@ public struct QUICDecoder: LayerDecoder {
             throw DecodingError.malformed("not a QUIC long-header packet")
         }
         let version = try reader.readUInt32()
+        // Only v1 and v2 limit connection IDs to 20 bytes; Version Negotiation
+        // can carry longer ones for other versions (RFC 9000 §17.2, §17.2.1).
+        let maxCIDLength = (version == Self.version1 || version == Self.version2) ? 20 : 255
         let dcidLen = Int(try reader.readUInt8())
-        guard dcidLen <= 20 else {
+        guard dcidLen <= maxCIDLength else {
             throw DecodingError.malformed("QUIC DCID length \(dcidLen) > 20")
         }
         let dcid = try reader.readBytes(dcidLen)
         let scidLen = Int(try reader.readUInt8())
-        guard scidLen <= 20 else {
+        guard scidLen <= maxCIDLength else {
             throw DecodingError.malformed("QUIC SCID length \(scidLen) > 20")
         }
         let scid = try reader.readBytes(scidLen)
@@ -265,39 +268,99 @@ public struct QUICDecoder: LayerDecoder {
 
     // MARK: - RFC 9001 / RFC 9369 Initial Decryption
 
-    /// A pseudorandom key set up for HKDF-Expand (RFC 5869 §2.3). Setting up
-    /// the HMAC costs as much as using it once, so every label expanded from
-    /// one key starts from a copy of it.
-    private struct ExpandKey {
-        private let hmac: HMAC<SHA256>
+    /// HMAC-SHA256 (RFC 2104) of a message that fits one hash block, with a key
+    /// that does too, padded with zeros. An Initial takes five of these, and
+    /// two plain hashes cost less than half of setting up an `HMAC` value.
+    private static func hmac(_ message: SIMD64<UInt8>, count: Int, key: SIMD64<UInt8>) -> SIMD32<UInt8> {
+        func hash(_ first: SIMD64<UInt8>, _ second: SIMD64<UInt8>, count: Int) -> SIMD32<UInt8> {
+            withUnsafeBytes(of: (first, second)) { blocks in
+                var hash = SHA256()
+                hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: blocks[..<(64 + count)]))
+                return hash.finalize().withUnsafeBytes { $0.loadUnaligned(as: SIMD32<UInt8>.self) }
+            }
+        }
+        let inner = hash(key ^ SIMD64(repeating: 0x36), message, count: count)
+        return hash(key ^ SIMD64(repeating: 0x5C), padded(inner), count: 32)
+    }
 
-        init(_ key: SymmetricKey) { hmac = HMAC<SHA256>(key: key) }
+    private static func padded(_ secret: SIMD32<UInt8>) -> SIMD64<UInt8> {
+        SIMD64(lowHalf: secret, highHalf: .zero)
+    }
 
-        /// TLS 1.3 HKDF-Expand-Label with an empty context, for at most one
-        /// hash's worth (32 bytes) of output.
-        func expand(_ label: StaticString, length: Int) -> [UInt8] {
-            // length(2), label length(1), "tls13 " + label, context length(1),
-            // and the T(1) block counter.
-            var info: [UInt8] = [0, UInt8(length), UInt8(6 + label.utf8CodeUnitCount)]
-            info.reserveCapacity(32)
-            info.append(contentsOf: "tls13 ".utf8)
-            info.append(contentsOf: UnsafeBufferPointer(start: label.utf8Start, count: label.utf8CodeUnitCount))
-            info.append(0)
-            info.append(1)
-            var hmac = self.hmac
-            hmac.update(data: info)
-            return Array(hmac.finalize().prefix(length))
+    /// What HKDF-Expand (RFC 5869 §2.3) hashes to derive one secret: a TLS 1.3
+    /// HkdfLabel with an empty context, then the counter of the first block.
+    private struct ExpandLabel {
+        private var message = SIMD64<UInt8>.zero
+        private var count = 0
+
+        init(_ label: StaticString, length: UInt8) {
+            // length(2), label length(1), "tls13 " + label, context length(1).
+            let name = UnsafeBufferPointer(start: label.utf8Start, count: label.utf8CodeUnitCount)
+            append([0, length, UInt8(6 + name.count)])
+            append("tls13 ".utf8)
+            append(name)
+            append([0, 1])
+        }
+
+        private mutating func append(_ bytes: some Sequence<UInt8>) {
+            for byte in bytes {
+                message[count] = byte
+                count += 1
+            }
+        }
+
+        func expand(_ secret: SIMD32<UInt8>) -> SIMD32<UInt8> {
+            QUICDecoder.hmac(message, count: count, key: QUICDecoder.padded(secret))
         }
     }
 
-    /// The Initial secret of one direction, from which its keys are expanded.
-    private static func initialSecret(dcid: Data, version: UInt32, isClient: Bool) -> ExpandKey {
-        let salt = (version == version2) ? v2InitialSalt : v1InitialSalt
-        // HKDF-Extract (RFC 5869 §2.2) is an HMAC keyed with the salt.
-        let initial = HMAC<SHA256>.authenticationCode(for: dcid, using: SymmetricKey(data: salt))
-        let direction = ExpandKey(SymmetricKey(data: initial))
-            .expand(isClient ? "client in" : "server in", length: 32)
-        return ExpandKey(SymmetricKey(data: direction))
+    /// What differs between QUIC v1 (RFC 9001 §5.2) and v2 (RFC 9369 §3.3) in
+    /// deriving Initial keys.
+    private struct InitialKeySchedule {
+        let salt: SIMD64<UInt8>
+        let key: ExpandLabel
+        let iv: ExpandLabel
+        let hp: ExpandLabel
+
+        init(salt: Data, key: StaticString, iv: StaticString, hp: StaticString) {
+            var padded = SIMD64<UInt8>.zero
+            for (index, byte) in salt.enumerated() { padded[index] = byte }
+            self.salt = padded
+            self.key = ExpandLabel(key, length: 16)
+            self.iv = ExpandLabel(iv, length: 12)
+            self.hp = ExpandLabel(hp, length: 16)
+        }
+
+        static let v1 = InitialKeySchedule(salt: v1InitialSalt, key: "quic key", iv: "quic iv", hp: "quic hp")
+        static let v2 = InitialKeySchedule(salt: v2InitialSalt, key: "quicv2 key", iv: "quicv2 iv", hp: "quicv2 hp")
+        static let clientSecret = ExpandLabel("client in", length: 32)
+        static let serverSecret = ExpandLabel("server in", length: 32)
+    }
+
+    /// Initial packet protection keys. Only the first 12 bytes of `iv` count.
+    private struct InitialKeys {
+        let key: SIMD16<UInt8>
+        let iv: SIMD16<UInt8>
+        let hp: SIMD16<UInt8>
+
+        init(dcid: Data, version: UInt32, isClient: Bool) {
+            let schedule: InitialKeySchedule = version == version2 ? .v2 : .v1
+            // HKDF-Extract (RFC 5869 §2.2) is an HMAC keyed with the salt.
+            let initial: SIMD32<UInt8>
+            if dcid.count <= 64 {
+                var message = SIMD64<UInt8>.zero
+                for (index, byte) in dcid.enumerated() { message[index] = byte }
+                initial = hmac(message, count: dcid.count, key: schedule.salt)
+            } else {  // longer than any connection ID, but callers can pass what they like
+                let salt = version == version2 ? v2InitialSalt : v1InitialSalt
+                initial = HMAC<SHA256>.authenticationCode(for: dcid, using: SymmetricKey(data: salt))
+                    .withUnsafeBytes { $0.loadUnaligned(as: SIMD32<UInt8>.self) }
+            }
+            let secret = (isClient ? InitialKeySchedule.clientSecret : InitialKeySchedule.serverSecret).expand(initial)
+            key = schedule.key.expand(secret).lowHalf
+            iv = schedule.iv.expand(secret).lowHalf
+            hp = schedule.hp.expand(secret).lowHalf
+        }
     }
 
     /// Derives RFC 9001 / RFC 9369 Initial packet keys (`key`, `iv`, `hp`) from
@@ -310,13 +373,9 @@ public struct QUICDecoder: LayerDecoder {
     public static func deriveInitialKeys(
         dcid: Data, version: UInt32, isClient: Bool = true
     ) -> (key: Data, iv: Data, hp: Data) {
-        let secret = initialSecret(dcid: dcid, version: version, isClient: isClient)
-        let isV2 = version == version2
-        return (
-            key: Data(secret.expand(isV2 ? "quicv2 key" : "quic key", length: 16)),
-            iv: Data(secret.expand(isV2 ? "quicv2 iv" : "quic iv", length: 12)),
-            hp: Data(secret.expand(isV2 ? "quicv2 hp" : "quic hp", length: 16))
-        )
+        let keys = InitialKeys(dcid: dcid, version: version, isClient: isClient)
+        func bytes(_ value: SIMD16<UInt8>, count: Int) -> Data { withUnsafeBytes(of: value) { Data($0[..<count]) } }
+        return (key: bytes(keys.key, count: 16), iv: bytes(keys.iv, count: 12), hp: bytes(keys.hp, count: 16))
     }
 
     /// Decrypts a QUIC v1/v2 Server Initial packet using the client's original
@@ -367,46 +426,39 @@ public struct QUICDecoder: LayerDecoder {
     ) -> QUICDecryptedInitial? {
         // Need at least 4 bytes for PN + 16 bytes for header-protection sample.
         guard pnOffset + 20 <= packet.count else { return nil }
-        let (keyBytes, ivBytes, hpKey) = deriveInitialKeys(
-            dcid: dcid, version: version, isClient: isClient)
-
-        let base = packet.startIndex
-        let sampleStart = base + pnOffset + 4
-        let sample = Array(packet[sampleStart..<(sampleStart + 16)])
-        let mask = AES128Block.encrypt(block: sample, key: Array(hpKey))
+        let keys = InitialKeys(dcid: dcid, version: version, isClient: isClient)
 
         // Remove header protection (RFC 9001 §5.4.1).
+        let sampleStart = pnOffset + 4
+        let sample = packet.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: sampleStart, as: SIMD16<UInt8>.self) }
+        let mask = AES128Block.encrypt(sample, key: keys.hp)
+        let base = packet.startIndex
         let unmaskedFirst = packet[base] ^ (mask[0] & 0x0F)
         let pnLength = Int(unmaskedFirst & 0x03) + 1
         let ciphertextStart = pnOffset + pnLength
         // AES-128-GCM tag is 16 bytes.
         guard ciphertextStart + 16 <= packet.count else { return nil }
 
-        var header = Array(packet[base..<(base + ciphertextStart)])
+        var header = Data(packet[base..<(base + ciphertextStart)])
         header[0] = unmaskedFirst
+        // The nonce is the IV XOR the big-endian packet number (RFC 9001 §5.3).
+        var nonceBytes = keys.iv
         var packetNumber: UInt64 = 0
         for i in 0..<pnLength {
             let unmasked = header[pnOffset + i] ^ mask[1 + i]
             header[pnOffset + i] = unmasked
+            nonceBytes[12 - pnLength + i] ^= unmasked
             packetNumber = (packetNumber << 8) | UInt64(unmasked)
         }
 
-        // Build 12-byte GCM nonce: IV XOR big-endian packet number (RFC 9001 §5.3).
-        var nonceBytes = Array(ivBytes)
-        for i in 0..<8 {
-            nonceBytes[11 - i] ^= UInt8((packetNumber >> (8 * i)) & 0xFF)
-        }
-
-        let payloadStart = base + ciphertextStart
         let tagStart = packet.endIndex - 16
-        let ciphertext = packet[payloadStart..<tagStart]
-        let tag = packet[tagStart..<packet.endIndex]
-
-        guard let nonce = try? AES.GCM.Nonce(data: nonceBytes),
+        guard let nonce = try? withUnsafeBytes(of: nonceBytes, {
+                try AES.GCM.Nonce(data: UnsafeRawBufferPointer(rebasing: $0[..<12]))
+            }),
             let sealedBox = try? AES.GCM.SealedBox(
-                nonce: nonce, ciphertext: ciphertext, tag: tag),
+                nonce: nonce, ciphertext: packet[(base + ciphertextStart)..<tagStart], tag: packet[tagStart...]),
             let plaintext = try? AES.GCM.open(
-                sealedBox, using: SymmetricKey(data: keyBytes), authenticating: Data(header))
+                sealedBox, using: withUnsafeBytes(of: keys.key) { SymmetricKey(data: $0) }, authenticating: header)
         else { return nil }
 
         let fragments = extractCryptoFragments(from: plaintext)
@@ -431,9 +483,11 @@ public struct QUICDecoder: LayerDecoder {
         var fragments: [QUICCryptoFragment] = []
 
         frameLoop: while !reader.isAtEnd {
+            // PADDING fills most of a client's first datagram.
+            reader.skipZeros()
             guard let frameType = readVarInt(&reader) else { break frameLoop }
             switch frameType {
-            case 0x00, 0x01:  // PADDING, PING
+            case 0x00, 0x01:  // PADDING (in a longer encoding), PING
                 continue
             case 0x02, 0x03:  // ACK / ACK_ECN (RFC 9000 §19.3)
                 guard readVarInt(&reader) != nil,  // Largest Acknowledged
@@ -484,7 +538,8 @@ public struct QUICDecoder: LayerDecoder {
     }
 
     private static func assembleContiguousCrypto(from fragments: [QUICCryptoFragment]) -> Data? {
-        guard !fragments.isEmpty else { return nil }
+        guard let first = fragments.first else { return nil }
+        if fragments.count == 1 { return first.offset == 0 && !first.data.isEmpty ? first.data : nil }
         let sorted = fragments.sorted { $0.offset < $1.offset }
         var stream = Data()
         for chunk in sorted {
@@ -557,56 +612,63 @@ enum AES128Block {
         0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
     ]
 
-    private static let rcon: [UInt8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36]
-
-    private static func xtime(_ x: UInt8) -> UInt8 {
-        let shifted = x << 1
-        return (x & 0x80) != 0 ? (shifted ^ 0x1B) : shifted
+    /// SubBytes and MixColumns of the first byte of a column in one step
+    /// (FIPS 197 §5.1); the other three bytes use the same words, rotated.
+    private static let columns: [UInt32] = sbox.map { s in
+        let s = UInt32(s)
+        let doubled = (s << 1) ^ (s & 0x80 != 0 ? 0x11B : 0)
+        return doubled << 24 | s << 16 | s << 8 | (s ^ doubled)
     }
 
-    static func encrypt(block: [UInt8], key: [UInt8]) -> [UInt8] {
-        // Key expansion: 11 round keys × 16 bytes = 176 bytes.
-        var rk = [UInt8](repeating: 0, count: 176)
-        for i in 0..<16 { rk[i] = key[i] }
-        for round in 1...10 {
-            let prev = (round - 1) * 16
-            let cur = round * 16
-            rk[cur] = rk[prev] ^ sbox[Int(rk[prev + 13])] ^ rcon[round - 1]
-            rk[cur + 1] = rk[prev + 1] ^ sbox[Int(rk[prev + 14])]
-            rk[cur + 2] = rk[prev + 2] ^ sbox[Int(rk[prev + 15])]
-            rk[cur + 3] = rk[prev + 3] ^ sbox[Int(rk[prev + 12])]
-            for j in 4..<16 {
-                rk[cur + j] = rk[prev + j] ^ rk[cur + j - 4]
-            }
-        }
-
-        var s = block
-        // Initial AddRoundKey.
-        for i in 0..<16 { s[i] ^= rk[i] }
-
-        for round in 1...10 {
-            // SubBytes.
-            for i in 0..<16 { s[i] = sbox[Int(s[i])] }
-            // ShiftRows (column-major state).
-            let t1 = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t1
-            let t2 = s[2]; let t6 = s[6]; s[2] = s[10]; s[6] = s[14]; s[10] = t2; s[14] = t6
-            let t15 = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t15
-
-            if round < 10 {
-                // MixColumns.
-                for c in 0..<4 {
-                    let i = c * 4
-                    let a0 = s[i], a1 = s[i + 1], a2 = s[i + 2], a3 = s[i + 3]
-                    let u = a0 ^ a1 ^ a2 ^ a3
-                    s[i] = a0 ^ u ^ xtime(a0 ^ a1)
-                    s[i + 1] = a1 ^ u ^ xtime(a1 ^ a2)
-                    s[i + 2] = a2 ^ u ^ xtime(a2 ^ a3)
-                    s[i + 3] = a3 ^ u ^ xtime(a3 ^ a0)
+    static func encrypt(_ block: SIMD16<UInt8>, key: SIMD16<UInt8>) -> SIMD16<UInt8> {
+        sbox.withUnsafeBufferPointer { sbox in
+            columns.withUnsafeBufferPointer { columns in
+                /// The S-box applied to one byte of each word, in the order of ShiftRows.
+                func substitute(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32) -> UInt32 {
+                    UInt32(sbox[Int(a >> 24)]) << 24 | UInt32(sbox[Int(b >> 16 & 0xFF)]) << 16
+                        | UInt32(sbox[Int(c >> 8 & 0xFF)]) << 8 | UInt32(sbox[Int(d & 0xFF)])
                 }
+                func mix(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32) -> UInt32 {
+                    func rotated(_ word: UInt32, _ count: UInt32) -> UInt32 { word &>> count | word &<< (32 - count) }
+                    let first = columns[Int(a >> 24)] ^ rotated(columns[Int(b >> 16 & 0xFF)], 8)
+                    return first ^ rotated(columns[Int(c >> 8 & 0xFF)], 16) ^ rotated(columns[Int(d & 0xFF)], 24)
+                }
+
+                var k = SIMD4<UInt32>(bigEndianBytes: key)
+                var s = SIMD4<UInt32>(bigEndianBytes: block) ^ k
+                var roundConstant: UInt32 = 1
+                for round in 1...10 {
+                    // The next round key (§5.2).
+                    let last = k[3] << 8 | k[3] >> 24
+                    k[0] ^= substitute(last, last, last, last) ^ roundConstant << 24
+                    k[1] ^= k[0]
+                    k[2] ^= k[1]
+                    k[3] ^= k[2]
+                    roundConstant = (roundConstant << 1) ^ (roundConstant & 0x80 != 0 ? 0x11B : 0)
+
+                    let (a, b, c, d) = (s[0], s[1], s[2], s[3])
+                    if round < 10 {
+                        s = SIMD4(mix(a, b, c, d), mix(b, c, d, a), mix(c, d, a, b), mix(d, a, b, c)) ^ k
+                    } else {  // the last round leaves out MixColumns
+                        s = SIMD4(
+                            substitute(a, b, c, d), substitute(b, c, d, a), substitute(c, d, a, b),
+                            substitute(d, a, b, c)) ^ k
+                    }
+                }
+                return s.bigEndianBytes
             }
-            let base = round * 16
-            for i in 0..<16 { s[i] ^= rk[base + i] }
         }
-        return s
+    }
+}
+
+extension SIMD4<UInt32> {
+    fileprivate init(bigEndianBytes bytes: SIMD16<UInt8>) {
+        let words = unsafeBitCast(bytes, to: SIMD4<UInt32>.self)
+        self.init(words[0].bigEndian, words[1].bigEndian, words[2].bigEndian, words[3].bigEndian)
+    }
+
+    fileprivate var bigEndianBytes: SIMD16<UInt8> {
+        unsafeBitCast(
+            SIMD4(self[0].bigEndian, self[1].bigEndian, self[2].bigEndian, self[3].bigEndian), to: SIMD16<UInt8>.self)
     }
 }
