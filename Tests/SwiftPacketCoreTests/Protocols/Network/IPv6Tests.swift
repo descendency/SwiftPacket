@@ -48,7 +48,9 @@ struct IPv6Tests {
         let bare = Data([0x60, 0, 0, 0, 0, 4, 59, 64] + addresses + trailing)
         // Behind a Hop-by-Hop, Routing and Destination Options header in turn.
         let extended = [UInt8(0), 43, 60].map { header in
-            Data([0x60, 0, 0, 0, 0, 12, header, 64] + addresses + [59, 0, 0, 0, 0, 0, 0, 0] + trailing)
+            let start: [UInt8] = [0x60, 0, 0, 0, 0, 12, header, 64]
+            let noNext: [UInt8] = [59, 0, 0, 0, 0, 0, 0, 0]
+            return Data(start + addresses + noNext + trailing)
         }
         for wire in [bare] + extended {
             let packet = Packet.decode(wire, startingAt: .ipv6, using: .standard)

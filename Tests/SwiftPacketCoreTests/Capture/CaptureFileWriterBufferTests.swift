@@ -52,7 +52,10 @@ struct CaptureFileWriterBufferTests {
     func matchesEncode(format: CaptureFileFormat) throws {
         let url = TestFiles.temporaryURL("cap")
         defer { try? FileManager.default.removeItem(at: url) }
-        let packets = (0..<1_000).map { Self.packet($0, size: $0 % 250 == 7 ? 100_001 : $0 % 301) }
+        let packets = (0..<1_000).map { (index: Int) -> CapturedPacket in
+            let size: Int = index % 250 == 7 ? 100_001 : index % 301
+            return Self.packet(index, size: size)
+        }
         let writer = try CaptureFileWriter(url: url, linkType: .ethernet, format: format)
         for packet in packets { try writer.write(packet) }
         writer.close()
@@ -63,14 +66,13 @@ struct CaptureFileWriterBufferTests {
 
     @Test("borrowed packets are written like owned ones", arguments: [CaptureFileFormat.pcap, .pcapng])
     func borrowedPackets(format: CaptureFileFormat) throws {
-        let packets = (0..<9).map { size in
-            CapturedPacket(
-                data: Data(repeating: UInt8(size), count: size),
-                info: CaptureInfo(
-                    timestampNanoseconds: Int64(size) * 1_000_001_000, captureLength: size,
-                    originalLength: size * 2, comment: size == 3 ? "three" : nil,
-                    direction: size == 4 ? .outbound : nil),
-                linkType: .ethernet)
+        let packets = (0..<9).map { (size: Int) -> CapturedPacket in
+            let comment: String? = size == 3 ? "three" : nil
+            let direction: PacketDirection? = size == 4 ? .outbound : nil
+            let info = CaptureInfo(
+                timestampNanoseconds: Int64(size) * 1_000_001_000, captureLength: size,
+                originalLength: size * 2, comment: comment, direction: direction)
+            return CapturedPacket(data: Data(repeating: UInt8(size), count: size), info: info, linkType: .ethernet)
         }
         let expected = CaptureFileWriter.encode(packets: packets, linkType: .ethernet, format: format)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

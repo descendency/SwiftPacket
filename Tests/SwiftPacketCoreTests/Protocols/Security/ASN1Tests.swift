@@ -64,8 +64,8 @@ struct ASN1Tests {
             try ASN1Element.parse(Data([6, UInt8(content.count)] + content)).oidValue
         }
         // 2.25 (UUID arc) followed by 2^127, then by 2^128 - 1, then by 5.
-        let power = [0x82] + [UInt8](repeating: 0x80, count: 17) + [0x00]
-        let largest = [0x83] + [UInt8](repeating: 0xFF, count: 17) + [0x7F]
+        let power: [UInt8] = [0x82] + [UInt8](repeating: 0x80, count: 17) + [0x00]
+        let largest: [UInt8] = [0x83] + [UInt8](repeating: 0xFF, count: 17) + [0x7F]
         #expect(try oid([0x69] + power) == "2.25.170141183460469231731687303715884105728")
         #expect(try oid([0x69] + largest + [5]) == "2.25.340282366920938463463374607431768211455.5")
         #expect(try oid([0x69, 0x81] + [UInt8](repeating: 0x80, count: 30) + [0]) == nil)

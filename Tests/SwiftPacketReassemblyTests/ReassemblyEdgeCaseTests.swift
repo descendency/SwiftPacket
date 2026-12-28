@@ -92,7 +92,8 @@ struct ReassemblyEdgeCaseTests {
         e.process(Self.seg(101, Self.ack, "abc"), nowNanoseconds: 1, into: &out)
         e.process(Self.seg(110, Self.fin | Self.ack), nowNanoseconds: 1, into: &out)  // 104..<110 lost
         if closing { e.close(into: &out) } else { e.flush(nowNanoseconds: 100 * Self.s, into: &out) }
-        #expect(out.map(\.gapLength).reduce(0, +) == 6)
+        let missing = out.reduce(0) { $0 + $1.gapLength }
+        #expect(missing == 6)
         if !closing { #expect(out.last?.isEnd == true) }
     }
 
@@ -327,15 +328,21 @@ struct ReassemblyEdgeCaseTests {
                 nowNanoseconds: Int64(port), into: &ev)
         }
         e.close(into: &ev)
-        #expect(ev.map { Self.text($0.body) } == (1...20).map(String.init))
+        let expected = (1...20).map { (port: Int) -> String in "\(port)" }
+        #expect(ev.map { Self.text($0.body) } == expected)
     }
 
     // MARK: TLS / SSH
 
     static func serverHello13(random: [UInt8]) -> [UInt8] {
         let ext = TLSFixtures.ext(43, TLSFixtures.u16(0x0304)) + TLSFixtures.ext(51, TLSFixtures.u16(0x0017))
-        return TLSFixtures.u16(0x0303) + random + [0] + TLSFixtures.u16(0x1301) + [0]
-            + TLSFixtures.u16(UInt16(ext.count)) + ext
+        var hello: [UInt8] = TLSFixtures.u16(0x0303)
+        hello += random
+        hello.append(0)
+        hello += TLSFixtures.u16(0x1301)
+        hello.append(0)
+        hello += TLSFixtures.u16(UInt16(ext.count))
+        return hello + ext
     }
 
     @Test("The ServerHello after a HelloRetryRequest is reported")
@@ -355,13 +362,15 @@ struct ReassemblyEdgeCaseTests {
     static func kex() -> [UInt8] {
         var p: [UInt8] = [20] + [UInt8](repeating: 0xAB, count: 16)
         for l in ["curve25519-sha256", "ssh-ed25519", "aes128-ctr", "aes128-ctr", "hmac-sha2-256", "hmac-sha2-256", "none", "none", "", ""] {
-            p += [0, 0, 0, UInt8(l.utf8.count)] + Array(l.utf8)
+            p += [0, 0, 0, UInt8(l.utf8.count)] as [UInt8]
+            p += Array(l.utf8)
         }
-        return binary(p + [0, 0, 0, 0, 0])
+        return binary(p + [UInt8](repeating: 0, count: 5))
     }
     static func binary(_ payload: [UInt8]) -> [UInt8] {
         let n = payload.count + 5
-        return [0, 0, UInt8(n >> 8), UInt8(n & 0xFF), 4] + payload + [0, 0, 0, 0]
+        let header: [UInt8] = [0, 0, UInt8(n >> 8), UInt8(n & 0xFF), 4]
+        return header + payload + [UInt8](repeating: 0, count: 4)
     }
     static func ssh(_ parts: [[UInt8]]) -> [String] {
         var e = SSHStreamAssembler.Engine()
@@ -387,9 +396,11 @@ struct ReassemblyEdgeCaseTests {
     // MARK: IP
 
     static func v6(next: UInt8, _ payload: [UInt8], last: UInt8 = 2) -> [UInt8] {
-        [0x60, 0, 0, 0, UInt8(payload.count >> 8), UInt8(payload.count & 0xFF), next, 64]
-            + [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-            + [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last] + payload
+        let (high, low) = (UInt8(payload.count >> 8), UInt8(payload.count & 0xFF))
+        let start: [UInt8] = [0x60, 0, 0, 0, high, low, next, 64]
+        let source: [UInt8] = [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        let destination: [UInt8] = [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]
+        return start + source + destination + payload
     }
     static func fh(next: UInt8 = 17, offset: Int, more: Bool, id: UInt8 = 9) -> [UInt8] {
         let w = UInt16(offset) | (more ? 1 : 0)
@@ -560,7 +571,8 @@ struct ReassemblyEdgeCaseTests {
         e.process(Self.seg(100, Self.syn), nowNanoseconds: 1, into: &out)
         e.process(cut, nowNanoseconds: 1, into: &out)
         e.flush(nowNanoseconds: 100 * Self.s, into: &out)
-        #expect(out.map { $0.data.count + $0.gapLength }.reduce(0, +) == 10)
+        let total = out.reduce(0) { $0 + $1.data.count + $1.gapLength }
+        #expect(total == 10)
     }
 
     static func httpEvents(_ packets: [Packet]) -> [String] {

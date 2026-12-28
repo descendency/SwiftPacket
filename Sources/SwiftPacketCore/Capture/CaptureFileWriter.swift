@@ -65,7 +65,7 @@ public final class CaptureFileWriter: @unchecked Sendable {
         timestampPrecision: TimestampPrecision = .microsecond,
         interfaceName: String? = nil
     ) throws {
-        FileManager.default.createFile(atPath: url.path, contents: nil)
+        _ = FileManager.default.createFile(atPath: url.path, contents: nil)
         self.handle = try FileHandle(forWritingTo: url)
         self.linkType = linkType
         self.format = format

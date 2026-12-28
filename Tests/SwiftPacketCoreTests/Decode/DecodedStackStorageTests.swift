@@ -36,9 +36,10 @@ struct DecodedStackStorageTests {
         }
         #expect(copies.map { $0.tcp?.sourcePort } == [1, 2, 3, 4, 5])
         #expect(copies.map { $0.timestampNanoseconds } == [1, 2, 3, 4, 5])
-        #expect(copies.map { $0.vlan?.vlanID } == [nil, nil, 7, nil, nil])
+        #expect(copies.map { $0.vlan?.vlanID ?? 0 } == [0, 0, 7, 0, 0])
         #expect(copies[2].layerTypes == [.ethernet, .vlan, .ipv4, .tcp, .payload])
-        #expect(copies.allSatisfy { $0.isTransportChecksumValid == true && $0.isNetworkChecksumValid == true })
+        #expect(copies.allSatisfy { $0.isTransportChecksumValid == true })
+        #expect(copies.allSatisfy { $0.isNetworkChecksumValid == true })
     }
 
     @Test("changing one copy leaves the other alone")
@@ -85,7 +86,10 @@ struct DecodedStackStorageTests {
             for packet in packets {
                 decoder.decode(packet, into: &stack)
                 let copy = stack
-                group.addTask { Int(copy.tcp?.sourcePort ?? 0) + (copy.isTransportChecksumValid == true ? 0 : 1000) }
+                group.addTask {
+                    let port = Int(copy.tcp?.sourcePort ?? 0)
+                    return copy.isTransportChecksumValid == true ? port : -1000
+                }
             }
             return await group.reduce(0, +)
         }
