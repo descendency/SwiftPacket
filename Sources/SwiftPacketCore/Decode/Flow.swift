@@ -99,6 +99,16 @@ public struct Endpoint: Hashable, Sendable, CustomStringConvertible {
         return nil
     }
 
+    /// An IP address as two words, with an IPv4 address as the low half of the
+    /// second; `nil` for anything else.
+    package var ipWords: (high: UInt64, low: UInt64, isIPv6: Bool)? {
+        switch storage {
+        case let .ipv4(address): return (0, UInt64(address.rawValue), false)
+        case let .ipv6(address): return (address.high, address.low, true)
+        default: return nil
+        }
+    }
+
     /// Byte-lexicographic ordering (kind, then length, then bytes), used to
     /// canonicalize flows into a direction-insensitive form without allocating
     /// for standard inline endpoints.

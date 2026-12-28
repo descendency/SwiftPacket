@@ -4,7 +4,7 @@ import SwiftPacket
 // Times every stage of the packet pipeline on its own, then the whole pipeline
 // built up one stage at a time over a realistic mix of traffic.
 //
-//   swift run -c release stage-bench [filter] [--quick] [--json file]
+//   swift run -c release stage-bench [filter] [--quick] [--rounds n] [--json file]
 //
 // `filter` runs only the stages whose "group / name" contains it. `--quick`
 // only checks that everything runs; its timings mean nothing. It uses public
@@ -21,6 +21,10 @@ func run(arguments: [String]) async throws {
         harness.roundNanoseconds = 1
     }
     var jsonPath: String?
+    if let index = arguments.firstIndex(of: "--rounds"), index + 1 < arguments.count {
+        harness.rounds = max(1, Int(arguments[index + 1]) ?? harness.rounds)
+        arguments.removeSubrange(index...index + 1)
+    }
     if let index = arguments.firstIndex(of: "--json"), index + 1 < arguments.count {
         jsonPath = arguments[index + 1]
         arguments.removeSubrange(index...index + 1)

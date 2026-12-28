@@ -29,7 +29,9 @@ public struct SSHIdentification: Sendable, Equatable {
 
     /// Parses an SSH banner from `data`, skipping up to 32 RFC 4253 §4.2
     /// pre-banner lines before the `SSH-…` identification line (within the
-    /// first 4,096 bytes). Accepts LF or CRLF line endings.
+    /// first 4,096 bytes). Accepts LF or CRLF line endings. Pre-banner lines
+    /// may be UTF-8 and of any length; the identification line itself is
+    /// limited to 255 bytes.
     public static func parse(_ data: Data) -> SSHIdentification? {
         let limit = min(data.count, 4096)
         let base = data.startIndex
@@ -37,10 +39,9 @@ public struct SSHIdentification: Sendable, Equatable {
         var linesScanned = 0
 
         while offset < limit, linesScanned < 32 {
-            // Find next LF within the remaining window (each banner line ≤ 255 bytes).
-            let lineMax = min(limit, offset + 255)
+            // Find next LF within the remaining window.
             var lfOffset: Int?
-            for idx in offset..<lineMax {
+            for idx in offset..<limit {
                 if data[base + idx] == 0x0A {
                     lfOffset = idx
                     break
@@ -53,6 +54,7 @@ public struct SSHIdentification: Sendable, Equatable {
             linesScanned += 1
 
             if line.hasPrefix("SSH-") {
+                guard nextOffset - offset <= 255 else { return nil }
                 // SSH-<protoversion>-<softwareversion>[ <comments>]
                 let afterPrefix = line.dropFirst(4)
                 guard let dash = afterPrefix.firstIndex(of: "-") else { return nil }
@@ -73,10 +75,11 @@ public struct SSHIdentification: Sendable, Equatable {
                     comments: comments, bytesConsumed: nextOffset)
             }
 
-            // RFC 4253 §4.2: pre-banner lines must be printable text (not binary).
+            // Pre-banner lines are text, usually UTF-8 (RFC 4253 §4.2), so
+            // control characters mean this is some binary protocol.
             for idx in offset..<end {
                 let byte = data[base + idx]
-                if byte == 0 || (byte < 0x20 && byte != 0x09) || byte >= 0x7F {
+                if (byte < 0x20 && byte != 0x09) || byte == 0x7F {
                     return nil
                 }
             }

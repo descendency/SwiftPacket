@@ -80,7 +80,7 @@ public struct HTTPMessage: Sendable {
 
     /// The first header value with the given name (case-insensitive).
     public func header(_ name: String) -> String? {
-        headers.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.value
+        headers.first { $0.name.equalsIgnoringASCIICase(name) }?.value
     }
 
     /// All header values with the given name in wire order (case-insensitive),
@@ -88,24 +88,28 @@ public struct HTTPMessage: Sendable {
     /// `X-Forwarded-For`, and `Via`.
     public func headers(named name: String) -> [String] {
         headers.compactMap {
-            $0.name.caseInsensitiveCompare(name) == .orderedSame ? $0.value : nil
+            $0.name.equalsIgnoringASCIICase(name) ? $0.value : nil
         }
     }
 
     /// The `Content-Length`, if present and valid.
-    public var contentLength: Int? { header("Content-Length").flatMap { Int($0) } }
+    public var contentLength: Int? {
+        header("Content-Length").flatMap { $0.utf8.allSatisfy((0x30...0x39).contains) ? Int($0) : nil }
+    }
     /// The `Host` request header.
     public var host: String? { header("Host") }
     /// Whether the message is a request.
     public var isRequest: Bool { if case .request = kind { return true } else { return false } }
 
-    /// Computes RFC 7230 §3.3.3 body framing taking into account the correlated
-    /// `requestMethod` (e.g. responses to `HEAD` requests and 1xx/204/304
-    /// responses never carry a body regardless of `Content-Length` or
-    /// `Transfer-Encoding` headers).
+    /// Computes RFC 9112 §6.3 body framing taking into account the correlated
+    /// `requestMethod`: responses to `HEAD` requests, 1xx/204/304 responses,
+    /// and 2xx responses to `CONNECT` never carry a body regardless of
+    /// `Content-Length` or `Transfer-Encoding` headers. After a 2xx response to
+    /// `CONNECT` the connection is a tunnel, and what follows is not HTTP.
     public func bodyFraming(forRequestMethod requestMethod: String?) -> HTTPBodyFraming {
         if case let .response(_, status, _) = kind {
-            if requestMethod?.uppercased() == "HEAD" {
+            let method = requestMethod?.uppercased()
+            if method == "HEAD" || (method == "CONNECT" && (200..<300).contains(status)) {
                 return .none
             }
             if (100..<200).contains(status) || status == 204 || status == 304 {
@@ -177,6 +181,9 @@ public enum HTTPFramer {
         return data.withUnsafeBytes { parse($0, resuming: &progress) }
     }
 
+    /// Whether a message head can begin with `byte`.
+    package static func canBegin(with byte: UInt8) -> Bool { isTokenByte(byte) }
+
     private static func parse(
         _ bytes: UnsafeRawBufferPointer, resuming progress: inout HeadProgress
     ) -> HTTPParseResult {
@@ -191,10 +198,13 @@ public enum HTTPFramer {
             guard offset < scanLimit else {
                 // Check for obviously non-HTTP leading bytes (NUL or
                 // non-printable control chars other than CR/LF/HTAB) before
-                // the first LF.
-                for byte in bytes[0..<min(scanLimit, 256)]
-                where (byte < 0x20 && byte != 0x09 && byte != 0x0D) || byte >= 0x7F {
-                    return .notHTTP
+                // the first LF. Bytes from 0x80 are legal in a reason phrase,
+                // but not in the first word.
+                var inFirstWord = true
+                for byte in bytes[0..<min(scanLimit, 256)] {
+                    if byte == 0x20 { inFirstWord = false }
+                    let isControl = byte < 0x20 && byte != 0x09 && byte != 0x0D
+                    if isControl || byte == 0x7F || (byte >= 0x80 && inFirstWord) { return .notHTTP }
                 }
                 progress.searched = scanLimit
                 return incomplete
@@ -279,10 +289,9 @@ public enum HTTPFramer {
     ///
     /// Lines of ASCII, which is nearly all of them, are handled as bytes. Any
     /// other line goes through `String`, whose Unicode rules then decide what
-    /// is a separator and which names are equal.
+    /// is a separator.
     private struct FieldList {
         var headers: [HTTPHeader] = []
-        private var hasNonASCIINames = false
 
         init() { headers.reserveCapacity(16) }
 
@@ -311,7 +320,6 @@ public enum HTTPFramer {
             let name = String(line[line.startIndex..<colon]).trimmingCharacters(in: .whitespaces)
             let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
             guard !name.isEmpty else { return }
-            hasNonASCIINames = hasNonASCIINames || !name.utf8.allSatisfy { $0 < 0x80 }
             headers.append(HTTPHeader(name: name, value: value))
         }
 
@@ -335,9 +343,6 @@ public enum HTTPFramer {
 
         /// Whether `header` is called `name` (which is lowercase ASCII).
         private func isNamed(_ name: StaticString, _ header: HTTPHeader) -> Bool {
-            if hasNonASCIINames {
-                return header.name.caseInsensitiveCompare("\(name)") == .orderedSame
-            }
             guard header.name.utf8.count == name.utf8CodeUnitCount else { return false }
             var expected = name.utf8Start
             for byte in header.name.utf8 {
@@ -349,7 +354,7 @@ public enum HTTPFramer {
         }
 
         /// Works out how the body is delimited, noting anomalies in
-        /// Content-Length and Transfer-Encoding (RFC 7230).
+        /// Content-Length and Transfer-Encoding (RFC 9112 §6.3).
         func bodyFraming(
             kind: HTTPMessage.Kind, anomalies: inout HTTPFramingAnomalies
         ) -> HTTPBodyFraming {
@@ -359,7 +364,7 @@ public enum HTTPFramer {
             var contentLengthTokenCount = 0
             for header in headers {
                 if isNamed("transfer-encoding", header) {
-                    transferEncoding = transferEncoding ?? header.value
+                    transferEncoding = transferEncoding.map { $0 + "," + header.value } ?? header.value
                 } else if isNamed("content-length", header) {
                     contentLength = contentLength ?? header.value
                     let parts = header.value.split(separator: ",", omittingEmptySubsequences: false)
@@ -383,21 +388,30 @@ public enum HTTPFramer {
                 }
             }
 
-            if let transferEncoding, transferEncoding.lowercased().contains("chunked") {
-                return .chunked
-            }
-            if let length = contentLength.flatMap(decimal) { return .length(length) }
-            switch kind {
-            case .request:
-                // A request with neither header has no body.
-                return .none
-            case .response(_, let status, _):
-                // 1xx, 204, and 304 responses carry no body.
+            var withoutDelimiter = HTTPBodyFraming.none
+            if case .response(_, let status, _) = kind {
+                // 1xx, 204, and 304 responses carry no body, whatever the headers say.
                 if (100..<200).contains(status) || status == 204 || status == 304 {
                     return .none
                 }
-                return .untilClose
+                withoutDelimiter = .untilClose
             }
+
+            // The obsolete "identity" (RFC 2616) means no encoding.
+            let codings = (transferEncoding ?? "").split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                .filter { !$0.isEmpty && $0 != "identity" }
+            if let last = codings.last {
+                // Any encoding overrides Content-Length; only a final
+                // "chunked" delimits the body.
+                return last == "chunked" ? .chunked : withoutDelimiter
+            }
+            if let length = contentLength.flatMap(decimal) { return .length(length) }
+            // A list such as "5, 5" counts as its single value.
+            if contentLengthValues.count == contentLengthTokenCount, Set(contentLengthValues).count == 1 {
+                return .length(contentLengthValues[0])
+            }
+            return withoutDelimiter
         }
 
         /// The value of a string of nothing but ASCII digits.
@@ -602,7 +616,7 @@ public enum HTTPChunkFramer {
         // chunkSize == 0: parse zero or more trailer lines terminated by an empty `\r\n`.
         var cursor = bodyStartOffset
         var trailers: [HTTPHeader] = []
-        let trailerLimit = min(count, bodyStartOffset + maximumTrailerBytes)
+        let trailerLimit = bodyStartOffset + min(maximumTrailerBytes, count - bodyStartOffset)
         while true {
             guard cursor + 1 < count else {
                 return (count - bodyStartOffset) >= maximumTrailerBytes ? .malformed : .incomplete

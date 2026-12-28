@@ -4,6 +4,64 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.2] — 2026-12-27
+
+Fixes more than 30 bugs in TCP, HTTP, TLS, SSH and IP fragment reassembly, and makes following streams faster.
+
+### Fixed
+
+TCP:
+
+- `overlapPolicy: .firstWins`: a later segment could overwrite bytes that had arrived earlier.
+- A capture that starts on a keep-alive probe held back the stream, then reported a gap of one byte that did not exist.
+- Bytes missing right before a FIN were not reported. The end of the stream now has their number as its `gapLength`, also when the segment with the FIN was itself cut off by the snapshot length.
+- A half-closed connection started again as a new one after the stream timeout, although the other side was still sending.
+- A segment that repeats the end of a reset stream before going on delivered the old bytes twice.
+- Data past a FIN could leave streams behind that were never removed, beyond `maximumStreams`.
+- `TCPConnectionAssembler.flush` kept a connection seen in one direction only, such as an unanswered SYN, for a second timeout, and never said that it had closed.
+
+HTTP:
+
+- The answer to `CONNECT` counted as having a body, made of the bytes in the tunnel.
+- A `HEAD` request was remembered across connections, so that the first response on a new connection using the same ports lost its body.
+- `Transfer-Encoding` over two lines was misread. A response whose last coding is not `chunked` now runs until the connection closes, and one that has a `Content-Length` as well no longer goes by it.
+- `Content-Length: 5, 5` was read as no body, and `contentLength` returned negative numbers.
+- `bodyFraming` gave responses with status 1xx, 204 and 304 a body if they had a `Content-Length`.
+- Names of headers with letters of other scripts could match: `Tranſfer-Encoding` counted as `Transfer-Encoding`.
+- An empty line before a request or response lost the rest of the stream.
+- A chunk-size line longer than 256 bytes was accepted or not depending on how it was split into segments. The limit is now 4,096 bytes.
+- A body that runs until the connection closes was not reported if bytes were missing. It now is, with `bodyTruncated` set.
+- A start line with non-ASCII characters that was not complete yet was taken for something other than HTTP.
+- A chunk trailer limit of `.max` crashed.
+- `HTTPStreamAssembler.close` returned streams in random order.
+
+TLS and SSH:
+
+- After a HelloRetryRequest the real ServerHello was never reported.
+- SSH packets that may come at any time, such as `SSH_MSG_IGNORE`, hid a KEXINIT after them.
+- SSH banners after lines of UTF-8 text, or after a long line, were missed.
+- HTTP, TLS and SSH streams were given up when they paused for longer than the timeout, although ACKs or keep-alives showed that the connection was alive.
+
+IP fragments:
+
+- An IPv6 fragment that is a whole packet was mixed with the fragments of another one.
+- IPv6 fragments that name different next headers never completed.
+- IPv6 extension headers before the fragment header were missing from the result.
+- Fragments inside an IPv6 tunnel were rebuilt with the addresses of the tunnel.
+- `mayBeFragment` said no for tunnels, so `CapturedPacket` input missed fragments that `Packet` input found.
+- IPv6 fragments with an impossible length were accepted, and a last fragment cut off by the snapshot length produced a datagram that was too short.
+- A datagram reassembled from a `DecodedStack` had the current time, not that of the fragment that completed it.
+
+### Changed
+
+- `DefragmentationResult.passThrough` no longer claims to cover packets with Don't Fragment set. As before, they are reassembled.
+
+### Performance
+
+- `StreamAssembler`, `HTTPStreamAssembler`, `TLSStreamAssembler` and `SSHStreamAssembler` find the state of a stream without a second lookup, and no longer copy the start of streams that are not theirs. A segment of an HTTP response takes 27% less time, TLS bulk data 41% less, and a protocol that is none of the three 66% less.
+- `TCPConnectionAssembler` with 4,096 flows takes 30% less time per segment.
+- `IPDefragmenter` takes 28% less time per fragment, and 57% less for a packet that is not one.
+
 ## [0.5.1] — 2026-12-27
 
 Makes TCP reassembly three to five times faster and fixes 12 bugs in capture file reading and writing.

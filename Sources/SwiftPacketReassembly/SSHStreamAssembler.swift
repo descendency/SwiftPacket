@@ -108,15 +108,78 @@ extension SSHStreamAssembler {
         fileprivate struct StreamState: Sendable {
             var buffer = Data()
             var phase: Phase = .awaitingBanner
-            var lastActivity: Int64
+
+            var isDone: Bool { if case .done = phase { return true } else { return false } }
+
+            /// Stops looking at the stream.
+            mutating func giveUp() {
+                phase = .done
+                buffer = Data()
+            }
+
+            /// Takes in the next bytes of the stream.
+            mutating func receive(
+                _ delivery: TCPSegmentDelivery, maximumHandshakeBytes: Int, events: inout [SSHStreamEvent]
+            ) {
+                // Look at the delivery itself while nothing is buffered, so
+                // only what has to wait for more bytes is copied.
+                var window = delivery.data
+                var owned = false
+                if !buffer.isEmpty {
+                    buffer.append(window)
+                    window = buffer
+                    buffer = Data()  // `window` now holds the only reference
+                    owned = true
+                }
+                if window.count > maximumHandshakeBytes { return giveUp() }
+
+                if case .awaitingBanner = phase {
+                    if let banner = SSHIdentification.parse(window) {
+                        events.append(SSHStreamEvent(stream: delivery.stream, discovery: .identification(banner)))
+                        window = window.dropFirst(banner.bytesConsumed)
+                        owned = false
+                        phase = .awaitingKEXInit
+                    } else if Self.cannotBeSSH(window) {
+                        return giveUp()
+                    }
+                }
+
+                if case .awaitingKEXInit = phase {
+                    search: while true {
+                        switch SSHBinaryPacket.parse(window) {
+                        case .incomplete:
+                            break search
+                        case .packet(let code, _, let consumed) where SSHMessageCode.isIgnorable(code):
+                            window = window.dropFirst(consumed)
+                            owned = false
+                        case .packet, .malformed:
+                            // KEXINIT, or something that means it was missed.
+                            if let kex = SSHKEXInit.parse(window) {
+                                events.append(SSHStreamEvent(stream: delivery.stream, discovery: .kexInit(kex)))
+                            }
+                            return giveUp()
+                        }
+                    }
+                }
+
+                if !window.isEmpty { buffer = owned ? window : Data(window) }
+            }
+
+            private static func cannotBeSSH(_ data: Data) -> Bool {
+                if data.count > 4096 { return true }
+                // Reject leading binary bytes (control characters other than
+                // CR/LF/TAB). Lines before the banner may be UTF-8.
+                return data.prefix(256).contains { byte in
+                    (byte < 0x20 && byte != 0x09 && byte != 0x0D && byte != 0x0A) || byte == 0x7F
+                }
+            }
         }
 
         /// Handshake buffering limits.
         public let configuration: Configuration
-        private let timeoutNanoseconds: Int64
         private var tcp: TCPReassembler.Engine
         private var clock: ReassemblyClock
-        private var states: [TCPStreamKey: StreamState] = [:]
+        private var states = SlotTable<StreamState>()
         private var scratch: [TCPSegmentDelivery] = []
 
         public init(
@@ -124,8 +187,8 @@ extension SSHStreamAssembler {
             reassemblerConfiguration: TCPReassembler.Configuration = .init()
         ) {
             self.configuration = configuration
-            self.timeoutNanoseconds = ReassemblyClock.nanoseconds(reassemblerConfiguration.streamTimeout)
-            self.clock = ReassemblyClock(timeout: timeoutNanoseconds)
+            self.clock = ReassemblyClock(
+                timeout: ReassemblyClock.nanoseconds(reassemblerConfiguration.streamTimeout))
             self.tcp = TCPReassembler.Engine(configuration: reassemblerConfiguration)
             self.tcp.recordsEvictions = true
         }
@@ -139,15 +202,9 @@ extension SSHStreamAssembler {
         public mutating func process(
             _ packet: Packet, nowNanoseconds: Int64? = nil, into events: inout [SSHStreamEvent]
         ) {
-            guard let tcpLayer = packet.layer(TCP.self),
-                let network = packet.networkFlow,
-                let transport = packet.transportFlow
-            else { return }
+            guard let segment = TCPInput(packet) else { return }
             let now = resolve(nowNanoseconds, packet.timestampNanoseconds)
-            tcp.ingest(
-                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
-                copyRetained: false, into: &scratch)
-            consumeScratch(now: now, into: &events)
+            ingest(segment, now: now, copyRetained: false, into: &events)
         }
 
         /// Processes one packet and returns the handshake facts it completed.
@@ -165,15 +222,9 @@ extension SSHStreamAssembler {
             _ stack: DecodedStack, ownership: PacketBufferOwnership = .borrowed,
             nowNanoseconds: Int64? = nil, into events: inout [SSHStreamEvent]
         ) {
-            guard let tcpLayer = stack.tcp,
-                let network = stack.networkFlow,
-                let transport = stack.transportFlow
-            else { return }
+            guard let segment = TCPInput(stack) else { return }
             let now = resolve(nowNanoseconds, stack.timestampNanoseconds)
-            tcp.ingest(
-                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
-                copyRetained: ownership == .borrowed, into: &scratch)
-            consumeScratch(now: now, into: &events)
+            ingest(segment, now: now, copyRetained: ownership == .borrowed, into: &events)
         }
 
         /// Processes a stack filled by `StackDecoder` and returns the handshake
@@ -193,8 +244,7 @@ extension SSHStreamAssembler {
         ) {
             let now = resolve(nowNanoseconds, nil)
             tcp.flush(force: force, at: now, into: &scratch)
-            consumeScratch(now: now, into: &events)
-            dropIdle(now: now)
+            consumeScratch(into: &events)
         }
 
         /// Flushes reassembly and drops idle streams.
@@ -206,9 +256,9 @@ extension SSHStreamAssembler {
 
         /// Drains all streams at end-of-capture, appending any final facts.
         public mutating func close(nowNanoseconds: Int64? = nil, into events: inout [SSHStreamEvent]) {
-            let now = resolve(nowNanoseconds, nil)
+            _ = resolve(nowNanoseconds, nil)
             tcp.closeAll(into: &scratch)
-            consumeScratch(now: now, into: &events)
+            consumeScratch(into: &events)
             finish()
         }
 
@@ -226,14 +276,20 @@ extension SSHStreamAssembler {
             let (now, adjustment) = clock.advance(explicit: explicit, packet: packet)
             if adjustment != .none {
                 tcp.restamp(adjustment, now: now)
-                restamp(adjustment, now: now)
             }
             return now
         }
 
+        private mutating func ingest(
+            _ segment: TCPInput, now: Int64, copyRetained: Bool, into events: inout [SSHStreamEvent]
+        ) {
+            tcp.ingest(segment, now: now, copyRetained: copyRetained, into: &scratch)
+            consumeScratch(into: &events)
+        }
+
         /// Handles and then clears the TCP deliveries in `scratch`.
-        private mutating func consumeScratch(now: Int64, into events: inout [SSHStreamEvent]) {
-            consume(scratch, evicted: tcp.takeEvicted(), now: now, into: &events)
+        private mutating func consumeScratch(into events: inout [SSHStreamEvent]) {
+            consume(scratch, evicted: tcp.takeEvicted(), into: &events)
             scratch.removeAll(keepingCapacity: true)
         }
 
@@ -243,30 +299,15 @@ extension SSHStreamAssembler {
         /// Handles what one call on a TCP engine produced: its deliveries, and
         /// the streams its cap evicted.
         mutating func consume(
-            _ deliveries: [TCPSegmentDelivery], evicted: [TCPStreamKey], now: Int64,
+            _ deliveries: [TCPSegmentDelivery], evicted: [TCPReassembler.Engine.StreamPlace],
             into events: inout [SSHStreamEvent]
         ) {
             for delivery in deliveries {
-                handle(delivery, now: now, events: &events)
+                handle(delivery, events: &events)
             }
             // Keep only streams the TCP engine still tracks: it bounds them,
             // and a stream picked up again after eviction has bytes missing.
-            for stream in evicted { states[stream] = nil }
-        }
-
-        /// Adjusts every last-activity time after the owning clock jumped.
-        mutating func restamp(_ adjustment: ReassemblyClock.Adjustment, now: Int64) {
-            for index in states.values.indices {
-                adjustment.apply(to: &states.values[index].lastActivity, now: now)
-            }
-        }
-
-        /// Drops the state of streams idle at `now`.
-        mutating func dropIdle(now: Int64) {
-            let timeout = timeoutNanoseconds
-            states = states.filter {
-                !ReassemblyClock.isIdle(last: $0.value.lastActivity, now: now, timeout: timeout)
-            }
+            for stream in evicted { states.remove(at: stream.slot) }
         }
 
         /// Drops all state at end of capture.
@@ -274,89 +315,20 @@ extension SSHStreamAssembler {
             states.removeAll()
         }
 
-        private mutating func handle(_ delivery: TCPSegmentDelivery, now: Int64, events: inout [SSHStreamEvent]) {
-            if delivery.isEnd && delivery.data.isEmpty {
-                states[delivery.stream] = nil
+        private mutating func handle(_ delivery: TCPSegmentDelivery, events: inout [SSHStreamEvent]) {
+            let slot = delivery.slot
+            if delivery.isEnd && (delivery.data.isEmpty || delivery.hasGap) {
+                states.remove(at: slot)
                 return
             }
+            if !states.contains(slot) { states.insert(StreamState(), at: slot) }
             if delivery.hasGap {
-                if delivery.isEnd {
-                    states[delivery.stream] = nil
-                } else {
-                    var dropped = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
-                    dropped.phase = .done
-                    dropped.buffer = Data()
-                    dropped.lastActivity = now
-                    states[delivery.stream] = dropped
-                }
-                return
+                states.states[slot]!.giveUp()
+            } else if !states.states[slot]!.isDone {
+                states.states[slot]!.receive(
+                    delivery, maximumHandshakeBytes: configuration.maximumHandshakeBytes, events: &events)
             }
-
-            var state = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
-            state.lastActivity = now
-
-            if case .done = state.phase {
-                states[delivery.stream] = delivery.isEnd ? nil : state
-                return
-            }
-
-            if !delivery.data.isEmpty {
-                state.buffer.append(delivery.data)
-            }
-            if state.buffer.count > configuration.maximumHandshakeBytes {
-                state.phase = .done
-                state.buffer = Data()
-                states[delivery.stream] = delivery.isEnd ? nil : state
-                return
-            }
-
-            if case .awaitingBanner = state.phase {
-                if let banner = SSHIdentification.parse(state.buffer) {
-                    events.append(
-                        SSHStreamEvent(stream: delivery.stream, discovery: .identification(banner)))
-                    state.buffer.removeFirst(banner.bytesConsumed)
-                    state.phase = .awaitingKEXInit
-                } else if Self.cannotBeSSH(state.buffer) {
-                    state.phase = .done
-                    state.buffer = Data()
-                    states[delivery.stream] = delivery.isEnd ? nil : state
-                    return
-                }
-            }
-
-            if case .awaitingKEXInit = state.phase, state.buffer.count >= 5 {
-                if let kex = SSHKEXInit.parse(state.buffer) {
-                    events.append(SSHStreamEvent(stream: delivery.stream, discovery: .kexInit(kex)))
-                    state.phase = .done
-                    state.buffer = Data()
-                } else {
-                    // If the full declared binary packet is already present and
-                    // it wasn't KEXINIT (or its length is absurd), stop tracking.
-                    var reader = ByteReader(state.buffer)
-                    if let length = try? reader.readUInt32(),
-                        length > 35_000 || 4 + Int(length) <= state.buffer.count
-                    {
-                        state.phase = .done
-                        state.buffer = Data()
-                    }
-                }
-            }
-
-            states[delivery.stream] = delivery.isEnd ? nil : state
-        }
-
-        private static func cannotBeSSH(_ data: Data) -> Bool {
-            if data.count > 4096 { return true }
-            // Reject leading binary bytes (NUL / control chars other than
-            // CR/LF/TAB).
-            for byte in data.prefix(256) {
-                if byte == 0 || (byte < 0x20 && byte != 0x09 && byte != 0x0D && byte != 0x0A)
-                    || byte >= 0x7F
-                {
-                    return true
-                }
-            }
-            return false
+            if delivery.isEnd { states.remove(at: slot) }
         }
     }
 }

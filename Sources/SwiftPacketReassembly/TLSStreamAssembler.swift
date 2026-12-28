@@ -210,17 +210,86 @@ extension TLSStreamAssembler {
             var isTLS: Bool?
             var clientHelloReported = false
             var serverHelloReported = false
+            var retryReported = false
             var certificatesReported = false
             var scanner = BoundaryScanner()
-            var lastActivity: Int64
+
+            /// Stops looking at the stream.
+            mutating func giveUp() {
+                isTLS = false
+                buffer = Data()
+            }
+
+            /// Takes in the next bytes of the stream.
+            mutating func receive(
+                _ delivery: TCPSegmentDelivery, maximumHandshakeBytes: Int, events: inout [TLSHandshakeEvent]
+            ) {
+                // Decide whether this even looks like TLS once we have a
+                // record header, before copying anything that is not.
+                if isTLS == nil {
+                    if buffer.isEmpty, delivery.data.count >= 5 {
+                        isTLS = TLSDecoder.looksLikeTLSRecord(delivery.data)
+                    } else {
+                        buffer.append(delivery.data)
+                        guard buffer.count >= 5 else { return }
+                        isTLS = TLSDecoder.looksLikeTLSRecord(buffer)
+                    }
+                    guard isTLS == true else { return giveUp() }
+                    if buffer.isEmpty { buffer.append(delivery.data) }
+                } else {
+                    buffer.append(delivery.data)
+                }
+
+                // Bound accumulation.
+                if buffer.count > maximumHandshakeBytes { return giveUp() }
+
+                // Re-parse only when the new bytes completed a handshake
+                // message or revealed an application-data record; otherwise a
+                // parse would report exactly what the previous one did.
+                guard scanner.scan(buffer), let tls = try? TLSDecoder.parse(buffer) else { return }
+                func report(_ discovery: TLSHandshakeEvent.Discovery) {
+                    events.append(TLSHandshakeEvent(stream: delivery.stream, discovery: discovery, tls: tls))
+                }
+                if !clientHelloReported, tls.clientHello != nil {
+                    clientHelloReported = true
+                    report(.clientHello)
+                }
+                if !serverHelloReported, let hello = tls.serverHello {
+                    // A HelloRetryRequest looks like a ServerHello; the real
+                    // one follows the client's second attempt.
+                    if !hello.isHelloRetryRequest {
+                        serverHelloReported = true
+                        report(.serverHello)
+                    } else if !retryReported {
+                        retryReported = true
+                        report(.serverHello)
+                    }
+                }
+                if !certificatesReported, !tls.certificates.isEmpty {
+                    certificatesReported = true
+                    report(.certificates)
+                }
+
+                // Stop buffering once we have everything passively observable
+                // from this direction:
+                // - ClientHello on the client half-stream
+                // - Certificates on a TLS <= 1.2 server half-stream
+                // - ServerHello negotiating TLS 1.3 (certificates are encrypted)
+                // - Any ApplicationData record (handshake is over / encrypted)
+                let isTLS13Server = serverHelloReported && (tls.serverHello?.negotiatedVersion ?? 0) >= 0x0304
+                if clientHelloReported || certificatesReported || isTLS13Server
+                    || tls.records.contains(where: \.isApplicationData)
+                {
+                    giveUp()
+                }
+            }
         }
 
         /// Handshake buffering limits.
         public let configuration: Configuration
-        private let timeoutNanoseconds: Int64
         private var tcp: TCPReassembler.Engine
         private var clock: ReassemblyClock
-        private var states: [TCPStreamKey: StreamState] = [:]
+        private var states = SlotTable<StreamState>()
         private var scratch: [TCPSegmentDelivery] = []
 
         public init(
@@ -228,8 +297,8 @@ extension TLSStreamAssembler {
             reassemblerConfiguration: TCPReassembler.Configuration = .init()
         ) {
             self.configuration = configuration
-            self.timeoutNanoseconds = ReassemblyClock.nanoseconds(reassemblerConfiguration.streamTimeout)
-            self.clock = ReassemblyClock(timeout: timeoutNanoseconds)
+            self.clock = ReassemblyClock(
+                timeout: ReassemblyClock.nanoseconds(reassemblerConfiguration.streamTimeout))
             self.tcp = TCPReassembler.Engine(configuration: reassemblerConfiguration)
             self.tcp.recordsEvictions = true
         }
@@ -243,15 +312,9 @@ extension TLSStreamAssembler {
         public mutating func process(
             _ packet: Packet, nowNanoseconds: Int64? = nil, into events: inout [TLSHandshakeEvent]
         ) {
-            guard let tcpLayer = packet.layer(TCP.self),
-                let network = packet.networkFlow,
-                let transport = packet.transportFlow
-            else { return }
+            guard let segment = TCPInput(packet) else { return }
             let now = resolve(nowNanoseconds, packet.timestampNanoseconds)
-            tcp.ingest(
-                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
-                copyRetained: false, into: &scratch)
-            consumeScratch(now: now, into: &events)
+            ingest(segment, now: now, copyRetained: false, into: &events)
         }
 
         /// Processes one packet and returns the handshake facts it completed.
@@ -269,15 +332,9 @@ extension TLSStreamAssembler {
             _ stack: DecodedStack, ownership: PacketBufferOwnership = .borrowed,
             nowNanoseconds: Int64? = nil, into events: inout [TLSHandshakeEvent]
         ) {
-            guard let tcpLayer = stack.tcp,
-                let network = stack.networkFlow,
-                let transport = stack.transportFlow
-            else { return }
+            guard let segment = TCPInput(stack) else { return }
             let now = resolve(nowNanoseconds, stack.timestampNanoseconds)
-            tcp.ingest(
-                tcpLayer, key: TCPStreamKey(network: network, transport: transport), now: now,
-                copyRetained: ownership == .borrowed, into: &scratch)
-            consumeScratch(now: now, into: &events)
+            ingest(segment, now: now, copyRetained: ownership == .borrowed, into: &events)
         }
 
         /// Processes a stack filled by `StackDecoder` and returns the handshake
@@ -298,8 +355,7 @@ extension TLSStreamAssembler {
         ) {
             let now = resolve(nowNanoseconds, nil)
             tcp.flush(force: force, at: now, into: &scratch)
-            consumeScratch(now: now, into: &events)
-            dropIdle(now: now)
+            consumeScratch(into: &events)
         }
 
         /// Flushes reassembly and drops idle streams.
@@ -311,9 +367,9 @@ extension TLSStreamAssembler {
 
         /// Drains all streams at end-of-capture, appending any final facts.
         public mutating func close(nowNanoseconds: Int64? = nil, into events: inout [TLSHandshakeEvent]) {
-            let now = resolve(nowNanoseconds, nil)
+            _ = resolve(nowNanoseconds, nil)
             tcp.closeAll(into: &scratch)
-            consumeScratch(now: now, into: &events)
+            consumeScratch(into: &events)
             finish()
         }
 
@@ -331,14 +387,20 @@ extension TLSStreamAssembler {
             let (now, adjustment) = clock.advance(explicit: explicit, packet: packet)
             if adjustment != .none {
                 tcp.restamp(adjustment, now: now)
-                restamp(adjustment, now: now)
             }
             return now
         }
 
+        private mutating func ingest(
+            _ segment: TCPInput, now: Int64, copyRetained: Bool, into events: inout [TLSHandshakeEvent]
+        ) {
+            tcp.ingest(segment, now: now, copyRetained: copyRetained, into: &scratch)
+            consumeScratch(into: &events)
+        }
+
         /// Handles and then clears the TCP deliveries in `scratch`.
-        private mutating func consumeScratch(now: Int64, into events: inout [TLSHandshakeEvent]) {
-            consume(scratch, evicted: tcp.takeEvicted(), now: now, into: &events)
+        private mutating func consumeScratch(into events: inout [TLSHandshakeEvent]) {
+            consume(scratch, evicted: tcp.takeEvicted(), into: &events)
             scratch.removeAll(keepingCapacity: true)
         }
 
@@ -348,30 +410,15 @@ extension TLSStreamAssembler {
         /// Handles what one call on a TCP engine produced: its deliveries, and
         /// the streams its cap evicted.
         mutating func consume(
-            _ deliveries: [TCPSegmentDelivery], evicted: [TCPStreamKey], now: Int64,
+            _ deliveries: [TCPSegmentDelivery], evicted: [TCPReassembler.Engine.StreamPlace],
             into events: inout [TLSHandshakeEvent]
         ) {
             for delivery in deliveries {
-                handle(delivery, now: now, events: &events)
+                handle(delivery, events: &events)
             }
             // Keep only streams the TCP engine still tracks: it bounds them,
             // and a stream picked up again after eviction has bytes missing.
-            for stream in evicted { states[stream] = nil }
-        }
-
-        /// Adjusts every last-activity time after the owning clock jumped.
-        mutating func restamp(_ adjustment: ReassemblyClock.Adjustment, now: Int64) {
-            for index in states.values.indices {
-                adjustment.apply(to: &states.values[index].lastActivity, now: now)
-            }
-        }
-
-        /// Drops the state of streams idle at `now`.
-        mutating func dropIdle(now: Int64) {
-            let timeout = timeoutNanoseconds
-            states = states.filter {
-                !ReassemblyClock.isIdle(last: $0.value.lastActivity, now: now, timeout: timeout)
-            }
+            for stream in evicted { states.remove(at: stream.slot) }
         }
 
         /// Drops all state at end of capture.
@@ -379,105 +426,24 @@ extension TLSStreamAssembler {
             states.removeAll()
         }
 
-        private mutating func handle(_ delivery: TCPSegmentDelivery, now: Int64, events: inout [TLSHandshakeEvent]) {
-            // On stream teardown with no trailing payload, release state
-            // immediately so closed streams neither leak memory nor block
-            // reused 4-tuples.
-            if delivery.isEnd && delivery.data.isEmpty {
-                states[delivery.stream] = nil
+        private mutating func handle(_ delivery: TCPSegmentDelivery, events: inout [TLSHandshakeEvent]) {
+            let slot = delivery.slot
+            // Release state as soon as a stream ends, so closed streams
+            // neither leak memory nor leave it for the slot's next stream.
+            if delivery.isEnd && (delivery.data.isEmpty || delivery.hasGap) {
+                states.remove(at: slot)
                 return
             }
-
-            // A gap corrupts the byte stream; a handshake straddling it can't
-            // be trusted, so stop tracking this stream.
+            if !states.contains(slot) { states.insert(StreamState(), at: slot) }
             if delivery.hasGap {
-                if delivery.isEnd {
-                    states[delivery.stream] = nil
-                } else {
-                    var dropped = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
-                    dropped.isTLS = false
-                    dropped.buffer = Data()
-                    dropped.lastActivity = now
-                    states[delivery.stream] = dropped
-                }
-                return
+                // A gap corrupts the byte stream; a handshake straddling it
+                // can't be trusted, so stop tracking this stream.
+                states.states[slot]!.giveUp()
+            } else if states.states[slot]!.isTLS != false {
+                states.states[slot]!.receive(
+                    delivery, maximumHandshakeBytes: configuration.maximumHandshakeBytes, events: &events)
             }
-
-            var state = states.removeValue(forKey: delivery.stream) ?? StreamState(lastActivity: now)
-            state.lastActivity = now
-            if state.isTLS == false {
-                if !delivery.isEnd { states[delivery.stream] = state }
-                return
-            }
-
-            if !delivery.data.isEmpty {
-                state.buffer.append(delivery.data)
-            }
-
-            // Decide whether this even looks like TLS once we have a record
-            // header.
-            if state.isTLS == nil, state.buffer.count >= 5 {
-                state.isTLS = TLSDecoder.looksLikeTLSRecord(state.buffer)
-                if state.isTLS == false {
-                    state.buffer = Data()  // free it; not our traffic
-                    states[delivery.stream] = delivery.isEnd ? nil : state
-                    return
-                }
-            }
-
-            guard state.isTLS == true else {
-                states[delivery.stream] = delivery.isEnd ? nil : state
-                return
-            }
-
-            // Bound accumulation.
-            if state.buffer.count > configuration.maximumHandshakeBytes {
-                state.isTLS = false
-                state.buffer = Data()
-                states[delivery.stream] = delivery.isEnd ? nil : state
-                return
-            }
-
-            // Re-parse only when the new bytes completed a handshake message
-            // or revealed an application-data record; otherwise a parse would
-            // report exactly what the previous one did.
-            if state.scanner.scan(state.buffer), let tls = try? TLSDecoder.parse(state.buffer) {
-                if !state.clientHelloReported, tls.clientHello != nil {
-                    state.clientHelloReported = true
-                    events.append(
-                        TLSHandshakeEvent(stream: delivery.stream, discovery: .clientHello, tls: tls))
-                }
-                if !state.serverHelloReported, tls.serverHello != nil {
-                    state.serverHelloReported = true
-                    events.append(
-                        TLSHandshakeEvent(stream: delivery.stream, discovery: .serverHello, tls: tls))
-                }
-                if !state.certificatesReported, !tls.certificates.isEmpty {
-                    state.certificatesReported = true
-                    events.append(
-                        TLSHandshakeEvent(stream: delivery.stream, discovery: .certificates, tls: tls))
-                }
-
-                // Stop buffering once we have everything passively observable
-                // from this direction:
-                // - ClientHello on the client half-stream
-                // - Certificates on a TLS <= 1.2 server half-stream
-                // - ServerHello negotiating TLS 1.3 (certificates are encrypted)
-                // - Any ApplicationData record (handshake is over / encrypted)
-                let isTLS13Server =
-                    state.serverHelloReported
-                    && (tls.serverHello?.negotiatedVersion ?? 0) >= 0x0304
-                let sawApplicationData = tls.records.contains(where: \.isApplicationData)
-
-                if state.clientHelloReported || state.certificatesReported || isTLS13Server
-                    || sawApplicationData
-                {
-                    state.buffer = Data()
-                    state.isTLS = false
-                }
-            }
-
-            states[delivery.stream] = delivery.isEnd ? nil : state
+            if delivery.isEnd { states.remove(at: slot) }
         }
     }
 }

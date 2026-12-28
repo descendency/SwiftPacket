@@ -29,6 +29,183 @@ public enum PacketBufferOwnership: Sendable, Hashable {
     case borrowed
 }
 
+// MARK: - Input
+
+/// What the engines need of a packet that carries TCP. Holds the few fields
+/// they read, not the whole layer, which costs several times as much to copy.
+struct TCPInput {
+    let stream: TCPStreamKey
+    /// `stream`, as the tables' key.
+    let address: StreamAddress
+    let sequenceNumber: UInt32
+    let payload: Data
+    let syn: Bool
+    let ack: Bool
+    let fin: Bool
+    let rst: Bool
+    /// How many bytes at the end of the payload the capture cut off. Looked up
+    /// only for a FIN, whose place in the stream it moves: after any other
+    /// segment the next one shows what is missing.
+    let uncaptured: Int
+
+    /// `nil` when `packet` has no TCP layer.
+    init?(_ packet: Packet) {
+        guard let tcp = packet.layer(TCP.self), let network = packet.networkFlow,
+            let transport = packet.transportFlow,
+            let address = StreamAddress(network: network, transport: transport)
+        else { return nil }
+        self.init(tcp, network, transport, address, uncaptured: tcp.fin ? Self.uncaptured(in: packet) : 0)
+    }
+
+    /// `nil` when `stack` has no TCP layer.
+    @inline(__always)
+    init?(_ stack: DecodedStack) {
+        guard stack.tcp != nil else { return nil }
+        let ports = (source: stack.tcp!.sourcePort, destination: stack.tcp!.destinationPort)
+        let transport = Flow(source: Endpoint(port: ports.source), destination: Endpoint(port: ports.destination))
+        if stack.ipv4 != nil {
+            let addresses = (source: stack.ipv4!.sourceAddress, destination: stack.ipv4!.destinationAddress)
+            self.init(
+                stack.tcp!,
+                Flow(source: Endpoint(addresses.source), destination: Endpoint(addresses.destination)), transport,
+                StreamAddress(stack.ipv4!, sourcePort: ports.source, destinationPort: ports.destination),
+                uncaptured: stack.tcp!.fin ? stack.ipv4!.uncapturedBytes : 0)
+        } else if stack.ipv6 != nil {
+            let addresses = (source: stack.ipv6!.sourceAddress, destination: stack.ipv6!.destinationAddress)
+            self.init(
+                stack.tcp!,
+                Flow(source: Endpoint(addresses.source), destination: Endpoint(addresses.destination)), transport,
+                StreamAddress(stack.ipv6!, sourcePort: ports.source, destinationPort: ports.destination),
+                uncaptured: stack.tcp!.fin ? stack.ipv6!.uncapturedBytes : 0)
+        } else {
+            return nil
+        }
+    }
+
+    @inline(__always)
+    private init(
+        _ tcp: borrowing TCP, _ network: Flow, _ transport: Flow, _ address: StreamAddress, uncaptured: Int
+    ) {
+        self.stream = TCPStreamKey(network: network, transport: transport)
+        self.address = address
+        self.sequenceNumber = tcp.sequenceNumber
+        self.payload = tcp.payload
+        self.syn = tcp.syn
+        self.ack = tcp.ack
+        self.fin = tcp.fin
+        self.rst = tcp.rst
+        self.uncaptured = uncaptured
+    }
+
+    /// The same for the IP header right before the TCP layer.
+    private static func uncaptured(in packet: Packet) -> Int {
+        var missing = 0
+        for layer in packet.layers {
+            if let ip = layer as? IPv4 { missing = ip.uncapturedBytes }
+            if let ip = layer as? IPv6 { missing = ip.uncapturedBytes }
+            if layer is TCP { break }
+        }
+        return missing
+    }
+}
+
+/// The addresses and ports of one direction of a conversation as plain words:
+/// what tables that are searched for every packet use as their key. Comparing,
+/// hashing and copying one takes a few instructions, where a pair of ``Flow``s
+/// goes through four enums.
+struct StreamAddress: Hashable, Sendable {
+    /// An IPv4 address is the low half of `low`.
+    private let sourceHigh: UInt64
+    private let sourceLow: UInt64
+    private let destinationHigh: UInt64
+    private let destinationLow: UInt64
+    /// Source port first.
+    private let ports: UInt32
+    private let isIPv6: Bool
+
+    private init(
+        _ source: (high: UInt64, low: UInt64), _ destination: (high: UInt64, low: UInt64), ports: UInt32, isIPv6: Bool
+    ) {
+        sourceHigh = source.high
+        sourceLow = source.low
+        destinationHigh = destination.high
+        destinationLow = destination.low
+        self.ports = ports
+        self.isIPv6 = isIPv6
+    }
+
+    init(_ ip: borrowing IPv4, sourcePort: UInt16, destinationPort: UInt16) {
+        self.init(
+            (0, UInt64(ip.sourceAddress.rawValue)), (0, UInt64(ip.destinationAddress.rawValue)),
+            ports: UInt32(sourcePort) << 16 | UInt32(destinationPort), isIPv6: false)
+    }
+
+    init(_ ip: borrowing IPv6, sourcePort: UInt16, destinationPort: UInt16) {
+        self.init(
+            (ip.sourceAddress.high, ip.sourceAddress.low), (ip.destinationAddress.high, ip.destinationAddress.low),
+            ports: UInt32(sourcePort) << 16 | UInt32(destinationPort), isIPv6: true)
+    }
+
+    /// `nil` unless the flows are between IP addresses of one version, and
+    /// between ports.
+    init?(network: Flow, transport: Flow) {
+        guard let source = network.source.ipWords, let destination = network.destination.ipWords,
+            source.isIPv6 == destination.isIPv6,
+            let sourcePort = transport.source.port, let destinationPort = transport.destination.port
+        else { return nil }
+        self.init(
+            (source.high, source.low), (destination.high, destination.low),
+            ports: UInt32(sourcePort) << 16 | UInt32(destinationPort), isIPv6: source.isIPv6)
+    }
+
+    /// The other direction.
+    var reversed: StreamAddress {
+        StreamAddress(
+            (destinationHigh, destinationLow), (sourceHigh, sourceLow), ports: ports << 16 | ports >> 16,
+            isIPv6: isIPv6)
+    }
+
+    /// The same value for both directions.
+    var connection: StreamAddress {
+        let isOrdered =
+            (sourceHigh, sourceLow, ports >> 16) <= (destinationHigh, destinationLow, ports & 0xFFFF)
+        return isOrdered ? self : reversed
+    }
+
+    static func == (a: StreamAddress, b: StreamAddress) -> Bool {
+        let source = (a.sourceHigh ^ b.sourceHigh) | (a.sourceLow ^ b.sourceLow)
+        let destination = (a.destinationHigh ^ b.destinationHigh) | (a.destinationLow ^ b.destinationLow)
+        return source | destination | UInt64(a.ports ^ b.ports) == 0 && a.isIPv6 == b.isIPv6
+    }
+
+    func hash(into hasher: inout Hasher) {
+        if isIPv6 {
+            hasher.combine(sourceHigh)
+            hasher.combine(sourceLow)
+            hasher.combine(destinationHigh)
+            hasher.combine(destinationLow)
+        } else {
+            hasher.combine(sourceLow << 32 | destinationLow)
+        }
+        hasher.combine(ports)
+    }
+}
+
+extension TCPStreamKey {
+    /// This key as plain words; `nil` for one that no packet can have.
+    var address: StreamAddress? { StreamAddress(network: network, transport: transport) }
+}
+
+extension IPv4 {
+    /// How many bytes of the payload the header announces but the capture lacks.
+    var uncapturedBytes: Int { max(0, Int(totalLength) - layerContents.count - payload.count) }
+}
+
+extension IPv6 {
+    /// How many bytes of the payload the header announces but the capture lacks.
+    var uncapturedBytes: Int { max(0, Int(payloadLength) - payload.count) }
+}
+
 // MARK: - Time
 
 /// The time source shared by every reassembly engine.
@@ -195,12 +372,6 @@ struct LRUTable<Key: Hashable, Value> {
     var count: Int { slots.count }
     var isEmpty: Bool { slots.isEmpty }
 
-    /// The value for `key`, without changing its position.
-    func peek(_ key: Key) -> Value? {
-        guard let slot = slots[key] else { return nil }
-        return nodes[slot].value
-    }
-
     /// Where the entry for `key` is, valid until that entry is removed.
     @inline(__always)
     func slot(for key: Key) -> Int? { slots[key] }
@@ -245,11 +416,10 @@ struct LRUTable<Key: Hashable, Value> {
         return release(slot)!
     }
 
-    /// Removes `key` and returns its value (uniquely referenced, so it can be
-    /// mutated in place and appended back).
-    mutating func take(_ key: Key) -> Value? {
-        guard let slot = slots.removeValue(forKey: key) else { return nil }
-        return release(slot)
+    /// Removes the entry for `key`, if there is one.
+    mutating func remove(_ key: Key) {
+        guard !slots.isEmpty, let slot = slots.removeValue(forKey: key) else { return }
+        _ = release(slot)
     }
 
     /// Inserts `value` as the newest entry, replacing (and moving) any
@@ -262,12 +432,9 @@ struct LRUTable<Key: Hashable, Value> {
     /// Where the oldest entry is.
     var oldest: Int? { oldestSlot >= 0 ? oldestSlot : nil }
 
-    /// Removes and returns the oldest entry.
-    @discardableResult
-    mutating func removeOldest() -> (key: Key, value: Value)? {
-        guard oldestSlot >= 0, let key = nodes[oldestSlot].key else { return nil }
-        let slot = slots.removeValue(forKey: key)!
-        return (key, release(slot)!)
+    /// Removes the oldest entry, if there is one.
+    mutating func removeOldest() {
+        if oldestSlot >= 0 { remove(at: oldestSlot) }
     }
 
     /// Every occupied slot, oldest first.
@@ -326,3 +493,45 @@ struct LRUTable<Key: Hashable, Value> {
 
 extension LRUTable: Sendable where Key: Sendable, Value: Sendable {}
 extension LRUTable.Node: Sendable where Key: Sendable, Value: Sendable {}
+
+// MARK: - State beside a table
+
+/// What an engine built on ``TCPReassembler/Engine`` knows about each stream,
+/// kept at the slot the TCP engine keeps the stream in
+/// (`TCPSegmentDelivery.slot`), so finding it takes no hashing.
+///
+/// The TCP engine reports every slot it gives up, as a delivery with `isEnd`
+/// or as an eviction, before the slot can hold another stream.
+struct SlotTable<State> {
+    /// By slot, to be changed in place.
+    var states: [State?] = []
+    /// How many slots hold state.
+    private(set) var count = 0
+
+    /// Whether `slot` holds state.
+    @inline(__always)
+    func contains(_ slot: Int) -> Bool { slot < states.count && states[slot] != nil }
+
+    /// Puts `state` in `slot`, in place of what is there.
+    mutating func insert(_ state: State, at slot: Int) {
+        while slot >= states.count { states.append(nil) }
+        if states[slot] == nil { count += 1 }
+        states[slot] = state
+    }
+
+    /// Empties `slot`.
+    @discardableResult
+    mutating func remove(at slot: Int) -> State? {
+        guard contains(slot) else { return nil }
+        count -= 1
+        defer { states[slot] = nil }
+        return states[slot]
+    }
+
+    mutating func removeAll() {
+        states.removeAll()
+        count = 0
+    }
+}
+
+extension SlotTable: Sendable where State: Sendable {}
