@@ -734,7 +734,7 @@ extension TCPReassembler.Engine.HalfStream {
                 // straight from the payload (a retransmit has none).
                 let end = dataSequence &+ UInt32(payload.count)
                 if Self.lt(next, end) {
-                    let fresh = payload.dropFirst(Int(next &- dataSequence))
+                    let fresh = next == dataSequence ? payload : payload.dropFirst(Int(next &- dataSequence))
                     out.append(
                         TCPSegmentDelivery(
                             stream: key, data: fresh, sequenceNumber: next, gapLength: 0, isEnd: false, slot: slot))

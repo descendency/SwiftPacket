@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Timestamp precision for a capture file or live capture.
 public enum TimestampPrecision: Sendable, Hashable {
@@ -82,6 +87,40 @@ public final class CaptureFileWriter: @unchecked Sendable {
     /// what did not reach the file stays, so a retry does not repeat bytes.
     private func writePending() throws {
         guard !pending.isEmpty else { return }
+        #if canImport(Darwin) || canImport(Glibc)
+        let fd = handle.fileDescriptor
+        let total = pending.count
+        var written = 0
+        var writeErrno: Int32 = 0
+        pending.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            while written < total {
+                #if canImport(Darwin)
+                let n = Darwin.write(fd, base.advanced(by: written), total - written)
+                #else
+                let n = Glibc.write(fd, base.advanced(by: written), total - written)
+                #endif
+                if n > 0 {
+                    written += n
+                } else if n < 0 {
+                    let err = errno
+                    if err == EINTR { continue }
+                    writeErrno = err
+                    break
+                } else {
+                    writeErrno = EIO
+                    break
+                }
+            }
+        }
+        fileLength += UInt64(written)
+        if written == total {
+            pending.removeAll(keepingCapacity: true)
+            return
+        }
+        if written > 0 { pending.removeFirst(written) }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(writeErrno))
+        #else
         do {
             try handle.write(contentsOf: pending)
         } catch {
@@ -93,6 +132,7 @@ public final class CaptureFileWriter: @unchecked Sendable {
         }
         fileLength += UInt64(pending.count)
         pending.removeAll(keepingCapacity: true)
+        #endif
     }
 
     /// Runs `encode`, which appends one record, with the lock held. The buffer
@@ -320,8 +360,8 @@ public final class CaptureFileWriter: @unchecked Sendable {
             UInt32(truncatingIfNeeded: bytes.count).littleEndian,
             UInt32(truncatingIfNeeded: max(bytes.count, info.originalLength)).littleEndian
         )
-        withUnsafeBytes(of: header) { out.append(contentsOf: $0) }
-        out.append(contentsOf: bytes)
+        withUnsafeBytes(of: header) { out.appendRawBytes($0) }
+        out.appendRawBytes(bytes)
     }
 
     // MARK: pcapng
@@ -397,9 +437,9 @@ public final class CaptureFileWriter: @unchecked Sendable {
                 UInt32(truncatingIfNeeded: bytes.count).littleEndian,
                 UInt32(truncatingIfNeeded: max(bytes.count, info.originalLength)).littleEndian
             )
-            withUnsafeBytes(of: header) { out.append(contentsOf: $0) }
+            withUnsafeBytes(of: header) { out.appendRawBytes($0) }
             let start = out.count
-            out.append(contentsOf: bytes)
+            out.appendRawBytes(bytes)
             out.appendPadding(since: start)
 
             let options = out.count
@@ -489,13 +529,19 @@ public final class CaptureFileWriter: @unchecked Sendable {
 
 extension [UInt8] {
     @inline(__always)
+    fileprivate mutating func appendRawBytes(_ raw: UnsafeRawBufferPointer) {
+        guard let base = raw.baseAddress, raw.count > 0 else { return }
+        append(contentsOf: UnsafeBufferPointer(start: base.assumingMemoryBound(to: UInt8.self), count: raw.count))
+    }
+
+    @inline(__always)
     fileprivate mutating func appendLittleEndian<T: FixedWidthInteger>(_ value: T) {
-        Swift.withUnsafeBytes(of: value.littleEndian) { append(contentsOf: $0) }
+        Swift.withUnsafeBytes(of: value.littleEndian) { appendRawBytes($0) }
     }
 
     @inline(__always)
     fileprivate mutating func appendBytes(of data: Data) {
-        data.withUnsafeBytes { append(contentsOf: $0) }
+        data.withUnsafeBytes { appendRawBytes($0) }
     }
 
     /// Appends zeros until the bytes from `start` on fill whole 32-bit words.

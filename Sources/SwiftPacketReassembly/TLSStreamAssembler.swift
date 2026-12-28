@@ -407,6 +407,32 @@ extension TLSStreamAssembler {
         // MARK: Composition (used by `StreamAssembler.Engine`, which has its
         // own clock and TCP engine, and leaves the ones here unused)
 
+        /// Handles a single delivery for ``StreamAssembler/Engine``, removing
+        /// finished or non-TLS slots immediately and returning whether TLS
+        /// still needs future segments on `delivery.slot`.
+        mutating func handleForComposite(
+            _ delivery: TCPSegmentDelivery, into events: inout [TLSHandshakeEvent]
+        ) -> Bool {
+            let slot = delivery.slot
+            if delivery.hasGap || (delivery.isEnd && delivery.data.isEmpty) {
+                states.remove(at: slot)
+                return false
+            }
+            if !states.contains(slot) { states.insert(StreamState(), at: slot) }
+            states.states[slot]!.receive(
+                delivery, maximumHandshakeBytes: configuration.maximumHandshakeBytes, events: &events)
+            if delivery.isEnd || states.states[slot]!.isTLS == false {
+                states.remove(at: slot)
+                return false
+            }
+            return true
+        }
+
+        /// Handles streams evicted by the shared TCP engine's cap.
+        mutating func evict(_ evicted: [TCPReassembler.Engine.StreamPlace]) {
+            for stream in evicted { states.remove(at: stream.slot) }
+        }
+
         /// Handles what one call on a TCP engine produced: its deliveries, and
         /// the streams its cap evicted.
         mutating func consume(

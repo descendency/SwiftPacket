@@ -395,6 +395,7 @@ public struct DNSDecoder: LayerDecoder {
                 guard rdlength <= bytes.count - offset else {
                     throw DecodingError.insufficientBytes(needed: rdlength, available: bytes.count - offset)
                 }
+                let rdataOffset = offset
                 let rdataStart = base + offset
                 let rdataEnd = rdataStart + rdlength
                 let rdata = data[rdataStart..<rdataEnd]
@@ -407,8 +408,18 @@ public struct DNSDecoder: LayerDecoder {
                         recordClass: recordClass,
                         ttl: ttl,
                         rdata: rdata,
-                        ipv4: type == 1 ? IPv4Address(rdata) : nil,
-                        ipv6: type == 28 ? IPv6Address(rdata) : nil,
+                        ipv4: type == 1 && rdlength == 4
+                            ? IPv4Address(
+                                rawValue: UInt32(
+                                    bigEndian: bytes.loadUnaligned(fromByteOffset: rdataOffset, as: UInt32.self)))
+                            : nil,
+                        ipv6: type == 28 && rdlength == 16
+                            ? IPv6Address(
+                                high: UInt64(
+                                    bigEndian: bytes.loadUnaligned(fromByteOffset: rdataOffset, as: UInt64.self)),
+                                low: UInt64(
+                                    bigEndian: bytes.loadUnaligned(fromByteOffset: rdataOffset + 8, as: UInt64.self)))
+                            : nil,
                         targetName: (type == 5 || type == 2 || type == 12)
                             ? parseBoundedName(data, start: rdataStart, end: rdataEnd) : nil,
                         txtStrings: type == 16 ? parseTXT(rdata) : nil,
@@ -642,9 +653,10 @@ public struct DNSDecoder: LayerDecoder {
                         text[textLength] = UInt8(ascii: ".")
                         textLength += 1
                     }
-                    for index in start..<labelEnd {
-                        text[textLength] = bytes[index]
-                        textLength += 1
+                    if length > 0 {
+                        text.baseAddress!.advanced(by: textLength)
+                            .copyMemory(from: bytes.baseAddress!.advanced(by: start), byteCount: length)
+                        textLength += length
                     }
                     offset = labelEnd
                 } else {

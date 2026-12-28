@@ -195,6 +195,8 @@ public enum HTTPFramer {
 
         // Reject binary protocols (TLS, SSH binary, etc.) eagerly rather than
         // returning `.incomplete` forever when a blank line never appears.
+        var parsedKind: HTTPMessage.Kind?
+        var parsedStartEnd = -1
         if progress.firstLineFeed == nil {
             guard let offset = bytes.firstOffset(of: 0x0A, in: progress.searched..<scanLimit) else {
                 // Check for obviously non-HTTP leading bytes (NUL or
@@ -210,7 +212,10 @@ public enum HTTPFramer {
                 progress.searched = scanLimit
                 return incomplete
             }
-            guard parseStartLine(bytes, 0..<trimmingCR(bytes, 0..<offset)) != nil else { return .notHTTP }
+            let firstLineEnd = trimmingCR(bytes, 0..<offset)
+            guard let kind = parseStartLine(bytes, 0..<firstLineEnd) else { return .notHTTP }
+            parsedKind = kind
+            parsedStartEnd = firstLineEnd
             progress.firstLineFeed = offset
             progress.searched = offset
         }
@@ -245,8 +250,14 @@ public enum HTTPFramer {
         func isBare(_ lineFeed: Int) -> Bool { lineFeed == 0 || bytes[lineFeed - 1] != 0x0D }
         if isBare(firstLineFeed) || isBare(lineFeed) || isBare(headLength - 1) { anomalies.insert(.bareLineFeed) }
 
-        guard let kind = parseStartLine(bytes, 0..<trimmingCR(bytes, 0..<min(firstLineFeed, headerEnd)))
-        else { return .notHTTP }
+        let startEnd = trimmingCR(bytes, 0..<min(firstLineFeed, headerEnd))
+        let kind: HTTPMessage.Kind
+        if let cached = parsedKind, parsedStartEnd == startEnd {
+            kind = cached
+        } else {
+            guard let reparsed = parseStartLine(bytes, 0..<startEnd) else { return .notHTTP }
+            kind = reparsed
+        }
 
         // Split the rest on LF, trimming a single trailing CR per line.
         var fields = FieldList()
@@ -354,21 +365,42 @@ public enum HTTPFramer {
             kind: HTTPMessage.Kind, anomalies: inout HTTPFramingAnomalies
         ) -> HTTPBodyFraming {
             var transferEncoding: String?
-            var contentLength: String?
-            var contentLengthValues: [Int] = []
+            var firstContentLength: Int?
+            var hasDistinctContentLength = false
+            var validContentLengthCount = 0
             var contentLengthTokenCount = 0
+            var firstRawContentLength: String?
             for header in headers {
                 if isNamed("transfer-encoding", header) {
                     transferEncoding = transferEncoding.map { $0 + "," + header.value } ?? header.value
                 } else if isNamed("content-length", header) {
-                    contentLength = contentLength ?? header.value
-                    let parts = header.value.split(separator: ",", omittingEmptySubsequences: false)
-                    for part in parts {
+                    if firstRawContentLength == nil { firstRawContentLength = header.value }
+                    if !header.value.utf8.contains(0x2C) {
                         contentLengthTokenCount += 1
-                        if let parsed = decimal(part.trimmingCharacters(in: .whitespaces)) {
-                            contentLengthValues.append(parsed)
+                        if let parsed = decimal(header.value) {
+                            validContentLengthCount += 1
+                            if let first = firstContentLength {
+                                if parsed != first { hasDistinctContentLength = true }
+                            } else {
+                                firstContentLength = parsed
+                            }
                         } else {
                             anomalies.insert(.invalidContentLength)
+                        }
+                    } else {
+                        let parts = header.value.split(separator: ",", omittingEmptySubsequences: false)
+                        for part in parts {
+                            contentLengthTokenCount += 1
+                            if let parsed = decimal(part.trimmingCharacters(in: .whitespaces)) {
+                                validContentLengthCount += 1
+                                if let first = firstContentLength {
+                                    if parsed != first { hasDistinctContentLength = true }
+                                } else {
+                                    firstContentLength = parsed
+                                }
+                            } else {
+                                anomalies.insert(.invalidContentLength)
+                            }
                         }
                     }
                 }
@@ -378,7 +410,7 @@ public enum HTTPFramer {
             }
             if contentLengthTokenCount > 1 {
                 anomalies.insert(.duplicateContentLength)
-                if Set(contentLengthValues).count > 1 {
+                if hasDistinctContentLength {
                     anomalies.insert(.multipleDifferentContentLengths)
                 }
             }
@@ -395,26 +427,40 @@ public enum HTTPFramer {
             if transferEncoding == nil, contentLengthTokenCount == 0 { return withoutDelimiter }
 
             // The obsolete "identity" (RFC 2616) means no encoding.
-            let codings = (transferEncoding ?? "").split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-                .filter { !$0.isEmpty && $0 != "identity" }
-            if let last = codings.last {
-                // Any encoding overrides Content-Length; only a final
-                // "chunked" delimits the body.
-                return last == "chunked" ? .chunked : withoutDelimiter
+            if let transferEncoding {
+                let codings = transferEncoding.split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                    .filter { !$0.isEmpty && $0 != "identity" }
+                if let last = codings.last {
+                    // Any encoding overrides Content-Length; only a final
+                    // "chunked" delimits the body.
+                    return last == "chunked" ? .chunked : withoutDelimiter
+                }
             }
-            if let length = contentLength.flatMap(decimal) { return .length(length) }
+            if contentLengthTokenCount == 1, let firstContentLength {
+                return .length(firstContentLength)
+            }
+            if let length = firstRawContentLength.flatMap(decimal) { return .length(length) }
             // A list such as "5, 5" counts as its single value.
-            if contentLengthValues.count == contentLengthTokenCount, Set(contentLengthValues).count == 1 {
-                return .length(contentLengthValues[0])
+            if validContentLengthCount == contentLengthTokenCount, let firstContentLength, !hasDistinctContentLength {
+                return .length(firstContentLength)
             }
             return withoutDelimiter
         }
 
-        /// The value of a string of nothing but ASCII digits.
+        /// The value of a string of nothing but ASCII digits (zero-copy UTF-8 parse).
         private func decimal(_ text: String) -> Int? {
-            guard !text.isEmpty, text.utf8.allSatisfy({ (0x30...0x39).contains($0) }) else { return nil }
-            return Int(text)
+            let utf8 = text.utf8
+            guard !utf8.isEmpty else { return nil }
+            var value = 0
+            for byte in utf8 {
+                guard byte >= 0x30 && byte <= 0x39 else { return nil }
+                let (mul, o1) = value.multipliedReportingOverflow(by: 10)
+                let (add, o2) = mul.addingReportingOverflow(Int(byte - 0x30))
+                if o1 || o2 { return nil }
+                value = add
+            }
+            return value
         }
     }
 

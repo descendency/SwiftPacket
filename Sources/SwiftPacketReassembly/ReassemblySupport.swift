@@ -34,8 +34,7 @@ public enum PacketBufferOwnership: Sendable, Hashable {
 /// What the engines need of a packet that carries TCP. Holds the few fields
 /// they read, not the whole layer, which costs several times as much to copy.
 struct TCPInput {
-    let stream: TCPStreamKey
-    /// `stream`, as the tables' key.
+    /// The half-stream as flat words, used directly for table lookups.
     let address: StreamAddress
     let sequenceNumber: UInt32
     let payload: Data
@@ -48,13 +47,19 @@ struct TCPInput {
     /// segment the next one shows what is missing.
     let uncaptured: Int
 
+    /// Reconstructed on demand (only when inserting a new half-stream or
+    /// tearing down a reused connection), avoiding four `Endpoint` enum
+    /// constructions on every segment of an already-tracked stream.
+    @inline(__always)
+    var stream: TCPStreamKey { address.streamKey }
+
     /// `nil` when `packet` has no TCP layer.
     init?(_ packet: Packet) {
         // In a tunnel the ports belong to the addresses of the inner packet.
         guard let tcp = packet.layer(TCP.self), let flow = packet.pairedFlow, let transport = flow.transport,
             let address = StreamAddress(network: flow.network, transport: transport)
         else { return nil }
-        self.init(tcp, flow.network, transport, address, uncaptured: tcp.fin ? Self.uncaptured(in: packet) : 0)
+        self.init(tcp, address, uncaptured: tcp.fin ? Self.uncaptured(in: packet) : 0)
     }
 
     /// `nil` when `stack` has no TCP layer.
@@ -64,16 +69,6 @@ struct TCPInput {
         address = StreamAddress(
             segment.source, segment.destination,
             ports: UInt32(segment.sourcePort) << 16 | UInt32(segment.destinationPort), isIPv6: segment.isIPv6)
-        stream = TCPStreamKey(
-            network: segment.isIPv6
-                ? Flow(
-                    source: Endpoint(IPv6Address(high: segment.source.high, low: segment.source.low)),
-                    destination: Endpoint(IPv6Address(high: segment.destination.high, low: segment.destination.low)))
-                : Flow(
-                    source: Endpoint(IPv4Address(rawValue: UInt32(truncatingIfNeeded: segment.source.low))),
-                    destination: Endpoint(IPv4Address(rawValue: UInt32(truncatingIfNeeded: segment.destination.low)))),
-            transport: Flow(
-                source: Endpoint(port: segment.sourcePort), destination: Endpoint(port: segment.destinationPort)))
         sequenceNumber = segment.sequenceNumber
         payload = segment.payload
         syn = segment.flags.contains(.syn)
@@ -85,9 +80,8 @@ struct TCPInput {
 
     @inline(__always)
     private init(
-        _ tcp: borrowing TCP, _ network: Flow, _ transport: Flow, _ address: StreamAddress, uncaptured: Int
+        _ tcp: borrowing TCP, _ address: StreamAddress, uncaptured: Int
     ) {
-        self.stream = TCPStreamKey(network: network, transport: transport)
         self.address = address
         self.sequenceNumber = tcp.sequenceNumber
         self.payload = tcp.payload
@@ -159,6 +153,21 @@ struct StreamAddress: Hashable, Sendable {
         let isOrdered =
             (sourceHigh, sourceLow, ports >> 16) <= (destinationHigh, destinationLow, ports & 0xFFFF)
         return isOrdered ? self : reversed
+    }
+
+    /// Reconstructs the public ``TCPStreamKey`` when needed for a new stream.
+    var streamKey: TCPStreamKey {
+        TCPStreamKey(
+            network: isIPv6
+                ? Flow(
+                    source: Endpoint(IPv6Address(high: sourceHigh, low: sourceLow)),
+                    destination: Endpoint(IPv6Address(high: destinationHigh, low: destinationLow)))
+                : Flow(
+                    source: Endpoint(IPv4Address(rawValue: UInt32(truncatingIfNeeded: sourceLow))),
+                    destination: Endpoint(IPv4Address(rawValue: UInt32(truncatingIfNeeded: destinationLow)))),
+            transport: Flow(
+                source: Endpoint(port: UInt16(truncatingIfNeeded: ports >> 16)),
+                destination: Endpoint(port: UInt16(truncatingIfNeeded: ports))))
     }
 
     static func == (a: StreamAddress, b: StreamAddress) -> Bool {

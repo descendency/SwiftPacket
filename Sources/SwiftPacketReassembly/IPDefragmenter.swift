@@ -457,6 +457,7 @@ extension IPDefragmenter {
         ) -> StackReassemblyResult {
             let now = resolve(nowNanoseconds, stack.timestampNanoseconds)
             evictStale(now: now)
+            guard stack.mayHaveFragment else { return .passThrough }
             switch core(Self.fragment(in: stack), now: now, copy: ownership == .borrowed) {
             case .notFragment:
                 return .passThrough
