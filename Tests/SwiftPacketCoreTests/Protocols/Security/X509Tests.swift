@@ -182,4 +182,43 @@ struct X509Tests {
         #expect(cert.subjectKeyIdentifier == Data([0xAA, 0xBB, 0xCC, 0xDD]))
         #expect(cert.authorityKeyIdentifier == Data([0x11, 0x22, 0x33, 0x44]))
     }
+
+    @Test("a certificate version too large for Int throws, also inside a TLS packet")
+    func hugeVersion() throws {
+        let certificate = X509Fixtures.certificate(version: [UInt8](repeating: 0xFF, count: 8))
+        #expect(throws: DecodingError.self) { _ = try X509Certificate(der: certificate) }
+
+        let message = TLSFixtures.handshake(type: 11, TLSFixtures.certificateBody(certificate))
+        let tls = try TLSDecoder.parse(Data(TLSFixtures.record(type: 22, message)))
+        #expect(tls.certificateDERs == [certificate])
+        #expect(tls.certificates.isEmpty)
+    }
+
+    @Test("the RSA key size is the modulus's bit length, not whole bytes", arguments: [
+        (UInt8(0x7F), 1023), (0x80, 1024), (0x01, 1017),
+    ])
+    func rsaKeyBits(topByte: UInt8, bits: Int) throws {
+        let der = X509Fixtures.der
+        let modulus = [0, topByte] + [UInt8](repeating: 0xFF, count: 127)
+        let key = der(0x30, der(0x02, modulus) + der(0x02, [1, 0, 1]))
+        let rsaOID = der(0x06, [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01])
+        let info = der(0x30, der(0x30, rsaOID + der(0x05, [])) + der(0x03, [0] + key))
+        let cert = try X509Certificate(der: X509Fixtures.certificate(publicKeyInfo: info))
+        #expect(cert.publicKeyBits == bits)
+    }
+
+    @Test("name attributes of every string type decode, and none are dropped")
+    func nameValueTypes() throws {
+        func issuer(_ tag: UInt8, _ content: [UInt8]) throws -> X509DistinguishedName {
+            let value = X509Fixtures.der(tag, content)
+            return try X509Certificate(der: X509Fixtures.certificate(issuerCommonName: value)).issuer
+        }
+        #expect(try issuer(0x12, Array("12345".utf8)).commonName == "12345")  // NumericString
+        #expect(try issuer(0x1A, Array("visible".utf8)).commonName == "visible")  // VisibleString
+        let universal: [UInt8] = [0, 0, 0, 0x63, 0, 0x01, 0xF5, 0x12]  // "c", U+1F512
+        #expect(try issuer(0x1C, universal).commonName == "c\u{1F512}")
+        // Not text (a BIT STRING, and a UniversalString of the wrong length).
+        #expect(try issuer(0x03, [0, 0xAB]).commonName == "#030200ab")
+        #expect(try issuer(0x1C, [0, 0, 1]).commonName == "#1c03000001")
+    }
 }

@@ -4,6 +4,36 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.3] — 2026-12-27
+
+Fixes 20 bugs in TLS, DTLS, QUIC and certificates and in their fingerprints, and parses certificates nine times faster.
+
+### Fixed
+
+- Absurd version numbers in certificates, Kerberos and LDAP messages crashed. So did serializing an `AH` with an integrity check value longer than 1,020 bytes.
+- `DTLSDecoder` reserved as much memory as a handshake message claimed to need. It now keeps only what has arrived.
+- JA4 and JA4S use the first and last byte of the ALPN value, also when it is not UTF-8.
+- JA4 left GREASE values among the signature algorithms, and said that there was no server name when the extension was there but empty.
+- JA4T and JA4TS left out the End of Option List and the padding after it.
+- `TLSClientHello.versionName` named the lowest version that a DTLS client offers, not the highest.
+- `TLS.isTruncated` was `true` for complete handshakes followed by encrypted messages, and `DTLS.isTruncated` for datagrams that also hold DTLS 1.3 encrypted records.
+- `TLS.consumedBytes` and `layerContents` counted the start of a record that was cut off in its header.
+- X.509 name attributes of uncommon string types were dropped. Values that are not text are now given as `#` and hexadecimal DER, and JA4X includes them.
+- X.509 object identifiers with parts up to 128 bits long, such as `2.25.…`, are read.
+- `X509Certificate.publicKeyBits` rounded the size of RSA keys up to whole bytes.
+- X.509 dates before October 1582 were off by several days.
+- QUIC Version Negotiation packets with connection IDs longer than 20 bytes were rejected.
+
+### Changed
+
+- JA4 and JA4S of DTLS write the version as `d1`, `d2` or `d3`, as the specification says. Stored fingerprints of DTLS traffic change: what was `d13…` is now `dd3…`.
+
+### Performance
+
+- Parsing a certificate takes 1.5 µs instead of 13.4 µs and 16 memory allocations instead of 163. A TLS 1.2 server handshake in a stream takes 76% less time, JA4X 70% less.
+- A QUIC Initial takes 42% less time, a DNS response 36% less and a DNS query 11% less.
+- `stage-bench` now times TLS 1.2 certificates in a stream. Its server flight selected TLS 1.3, so they were never read.
+
 ## [0.5.2] — 2026-12-27
 
 Fixes more than 30 bugs in TCP, HTTP, TLS, SSH and IP fragment reassembly, and makes following streams faster.

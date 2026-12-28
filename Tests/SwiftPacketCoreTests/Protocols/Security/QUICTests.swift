@@ -53,11 +53,41 @@ struct QUICTests: TLSHelloBuilding {
         var packet = header
         packet.append(ciphertext)
         let sampleStart = pnOffset + 4
-        let sample = Array(packet[sampleStart..<(sampleStart + 16)])
-        let mask = AES128Block.encrypt(block: sample, key: Array(keys.hp))
+        let sample = SIMD16(packet[sampleStart..<(sampleStart + 16)])
+        let mask = AES128Block.encrypt(sample, key: SIMD16(keys.hp))
         packet[0] ^= (mask[0] & 0x0F)
         packet[pnOffset] ^= mask[1]
         return packet
+    }
+
+    @Test("Initial keys match HKDF for connection IDs of any length")
+    func initialKeysMatchHKDF() {
+        func label(_ name: String, length: Int) -> Data {
+            Data([0, UInt8(length), UInt8(6 + name.utf8.count)]) + Data("tls13 \(name)".utf8) + [0]
+        }
+        func expand(_ secret: SymmetricKey, _ name: String, length: Int) -> SymmetricKey {
+            HKDF<SHA256>.expand(
+                pseudoRandomKey: secret, info: label(name, length: length), outputByteCount: length)
+        }
+        func bytes(_ key: SymmetricKey) -> Data { key.withUnsafeBytes { Data($0) } }
+
+        let versions: [(UInt32, salt: Data, prefix: String)] = [
+            (QUICDecoder.version1, QUICDecoder.v1InitialSalt, "quic"),
+            (QUICDecoder.version2, QUICDecoder.v2InitialSalt, "quicv2"),
+        ]
+        for (version, salt, prefix) in versions {
+            for length in [0, 1, 8, 20, 63, 64, 65, 200] {
+                let dcid = Data((0..<length).map { UInt8(truncatingIfNeeded: $0 * 7 + 3) })
+                for isClient in [true, false] {
+                    let initial = HKDF<SHA256>.extract(inputKeyMaterial: SymmetricKey(data: dcid), salt: salt)
+                    let secret = expand(SymmetricKey(data: initial), isClient ? "client in" : "server in", length: 32)
+                    let keys = QUICDecoder.deriveInitialKeys(dcid: dcid, version: version, isClient: isClient)
+                    #expect(keys.key == bytes(expand(secret, "\(prefix) key", length: 16)))
+                    #expect(keys.iv == bytes(expand(secret, "\(prefix) iv", length: 12)))
+                    #expect(keys.hp == bytes(expand(secret, "\(prefix) hp", length: 16)))
+                }
+            }
+        }
     }
 
     @Test("AES128Block matches FIPS 197 vector and QUIC key derivation matches RFC 9001 Appendix A.1")
@@ -75,7 +105,7 @@ struct QUICTests: TLSHelloBuilding {
             0x39, 0x25, 0x84, 0x1D, 0x02, 0xDC, 0x09, 0xFB,
             0xDC, 0x11, 0x85, 0x97, 0x19, 0x6A, 0x0B, 0x32,
         ]
-        #expect(AES128Block.encrypt(block: pt, key: key) == expectedCT)
+        #expect(AES128Block.encrypt(SIMD16(pt), key: SIMD16(key)) == SIMD16(expectedCT))
 
         // RFC 9001 Appendix A.1: DCID = 0x8394c8f03e515708
         let dcid = Data([0x83, 0x94, 0xC8, 0xF0, 0x3E, 0x51, 0x57, 0x08])
@@ -126,8 +156,8 @@ struct QUICTests: TLSHelloBuilding {
         let ctAndTag = sealed.ciphertext + sealed.tag
 
         // Apply header protection.
-        let sample = Array(ctAndTag.prefix(16))  // sample starts 4 bytes after pnOffset = start of ciphertext
-        let mask = AES128Block.encrypt(block: sample, key: Array(hp))
+        let sample = SIMD16(ctAndTag.prefix(16))  // sample starts 4 bytes after pnOffset = start of ciphertext
+        let mask = AES128Block.encrypt(sample, key: SIMD16(hp))
         var protectedHeader = Array(header)
         protectedHeader[0] ^= (mask[0] & 0x0F)
         for i in 0..<4 { protectedHeader[pnOffset + i] ^= mask[1 + i] }
@@ -261,5 +291,21 @@ struct QUICTests: TLSHelloBuilding {
         #expect(decrypted.serverHello?.cipherSuite == 0x1301)
         #expect(decrypted.ja4s?.hasPrefix("q13") == true)
         #expect(decrypted.cryptoFragments.count == 1)
+    }
+
+    @Test("Version Negotiation may carry connection IDs over 20 bytes; v1 may not")
+    func longConnectionIDs() throws {
+        let id = [UInt8](repeating: 7, count: 24)
+        var negotiation: [UInt8] = [0xC0, 0, 0, 0, 0]
+        negotiation += [24] + id
+        negotiation += [24] + id
+        negotiation += [0, 0, 0, 1]
+        let quic = try #require(try QUICDecoder().decode(Data(negotiation)).layer as? QUIC)
+        #expect(quic.packetType == .versionNegotiation)
+        #expect(quic.destinationConnectionID == Data(id))
+        #expect(quic.sourceConnectionID == Data(id))
+
+        let initial: [UInt8] = [0xC0, 0, 0, 0, 1, 24] + id + [0, 0, 0]
+        #expect(throws: DecodingError.self) { _ = try QUICDecoder().decode(Data(initial)) }
     }
 }

@@ -280,6 +280,9 @@ public struct TLSClientHello: Sendable {
     public let serverName: String?
     /// Offered ALPN protocols, e.g. `["h2", "http/1.1"]`.
     public let alpnProtocols: [String]
+    /// The bytes of the first of ``alpnProtocols``. They need not be UTF-8,
+    /// and JA4 is defined on the bytes.
+    let firstALPNValue: Data?
     /// Supported groups (curves) from extension 10.
     public let supportedGroups: [UInt16]
     /// EC point formats from extension 11.
@@ -319,7 +322,10 @@ public struct TLSClientHello: Sendable {
 
     /// Human-readable name of the highest offered version (or ``legacyVersion``).
     public var versionName: String {
-        let best = supportedVersions.filter { !isGREASE($0) }.max() ?? legacyVersion
+        let offered = supportedVersions.filter { !isGREASE($0) }
+        // DTLS wire versions count downward (0xFEFD = 1.2, 0xFEFC = 1.3).
+        let isDTLS = legacyVersion >> 8 == 0xFE
+        let best = (isDTLS ? offered.min() : offered.max()) ?? legacyVersion
         return TLS.versionName(for: best)
     }
 }
@@ -343,6 +349,8 @@ public struct TLSServerHello: Sendable {
     public let extensionTypes: [UInt16]
     /// The ALPN protocol the server selected.
     public let alpnProtocol: String?
+    /// The bytes of ``alpnProtocol`` (see ``TLSClientHello/firstALPNValue``).
+    let alpnValue: Data?
     /// The negotiated version from extension 43, when present (TLS 1.3).
     public let supportedVersion: UInt16?
     /// The selected key_share group (extension 51), when present (TLS 1.3).
@@ -457,9 +465,15 @@ public struct TLSDecoder: LayerDecoder {
 
     /// Decodes `data` as a concrete ``TLS`` value (no boxing, no cast).
     func decodeValue(_ data: Data) throws -> TLS {
-        var reader = ByteReader(data)
+        try data.withByteReader { try Self.decode(&$0, of: data) }
+    }
+
+    private static func decode(_ reader: inout RawByteReader, of data: Data) throws -> TLS {
         var records: [TLSRecord] = []
         var handshakeData = Data()
+        var handshakeDataAfterCCS = Data()
+        var sawChangeCipherSpec = false
+        var consumed = 0
         var alerts: [TLSAlert] = []
         var truncated = false
 
@@ -476,13 +490,8 @@ public struct TLSDecoder: LayerDecoder {
                 break
             }
 
-            let fragment: Data
-            if declaredLength <= reader.remaining {
-                fragment = try reader.readBytes(declaredLength)
-            } else {
-                fragment = reader.readRemaining()
-                truncated = true
-            }
+            if declaredLength > reader.remaining { truncated = true }
+            let fragment = try reader.readBytes(of: data, min(declaredLength, reader.remaining))
             records.append(
                 TLSRecord(
                     contentType: contentType,
@@ -490,9 +499,18 @@ public struct TLSDecoder: LayerDecoder {
                     declaredLength: declaredLength,
                     fragment: fragment
                 ))
+            consumed = reader.bytesRead
             // Handshake messages may span records; coalesce their fragments.
+            // Even a single one is copied, so that a hello taken from borrowed
+            // bytes can be kept.
             if contentType == 22 {
-                handshakeData.append(fragment)
+                if sawChangeCipherSpec {
+                    handshakeDataAfterCCS.append(fragment)
+                } else {
+                    handshakeData.append(fragment)
+                }
+            } else if contentType == 20 {
+                sawChangeCipherSpec = true
             } else if contentType == 21, fragment.count == 2 {
                 let b = fragment.startIndex
                 let level = fragment[b]
@@ -504,52 +522,63 @@ public struct TLSDecoder: LayerDecoder {
         if records.isEmpty {
             throw DecodingError.insufficientBytes(needed: 5, available: reader.remaining)
         }
-        if !reader.isAtEnd { truncated = true }
+        if reader.remaining > 0 { truncated = true }
 
-        // Handshake messages: type(1) length(3) body.
+        var messages = HandshakeMessages()
+        if !handshakeData.isEmpty, !messages.parse(handshakeData) { truncated = true }
+        // After a ChangeCipherSpec, handshake records are normally encrypted
+        // (RFC 5246 §7.1), so bytes that do not frame as messages are no sign
+        // of truncation. They are still worth a look: in TLS 1.3's
+        // compatibility mode a plaintext hello can follow a HelloRetryRequest
+        // and a ChangeCipherSpec (RFC 8446 Appendix D.4).
+        if !handshakeDataAfterCCS.isEmpty { _ = messages.parse(handshakeDataAfterCCS) }
+
+        return TLS(
+            records: records,
+            clientHello: messages.clientHello,
+            serverHello: messages.serverHello,
+            certificateDERs: messages.certificateDERs,
+            certificates: messages.certificateDERs.compactMap { try? X509Certificate(der: $0) },
+            alerts: alerts,
+            isTruncated: truncated,
+            bytes: data.headSlice(consumed)
+        )
+    }
+
+    /// The plaintext handshake messages that are parsed.
+    private struct HandshakeMessages {
         var clientHello: TLSClientHello?
         var serverHello: TLSServerHello?
         var certificateDERs: [Data] = []
-        var handshake = ByteReader(handshakeData)
-        while handshake.remaining >= 4 {
-            let messageType = try handshake.readUInt8()
-            let length = Int(try handshake.readUInt24())
-            guard length <= handshake.remaining else {
-                truncated = true
-                break
-            }
-            let body = try handshake.readBytes(length)
-            switch messageType {
-            case 1: clientHello = clientHello ?? Self.parseClientHello(body)
-            case 2:
-                // Prefer a real ServerHello over an earlier HelloRetryRequest
-                // when both appear in the same stream buffer.
-                if serverHello == nil || serverHello?.isHelloRetryRequest == true {
-                    if let parsed = Self.parseServerHello(body) {
-                        serverHello = parsed
+
+        /// Parses messages: type(1) length(3) body. Returns whether `bytes`
+        /// ended at the end of one.
+        mutating func parse(_ bytes: Data) -> Bool {
+            bytes.withByteReader { reader in
+                while let messageType = reader.nextUInt8() {
+                    guard let length = reader.nextUInt24(),
+                        let body = try? reader.readBytes(of: bytes, length)
+                    else { return false }
+                    switch messageType {
+                    case 1: if clientHello == nil { clientHello = TLSDecoder.parseClientHello(body) }
+                    case 2:
+                        // Prefer a real ServerHello over an earlier HelloRetryRequest
+                        // when both appear in the same stream buffer.
+                        if serverHello == nil || serverHello?.isHelloRetryRequest == true {
+                            if let parsed = TLSDecoder.parseServerHello(body) {
+                                serverHello = parsed
+                            }
+                        }
+                    case 11:
+                        if certificateDERs.isEmpty {
+                            certificateDERs = TLSDecoder.parseCertificateMessage(body)
+                        }
+                    default: break
                     }
                 }
-            case 11:
-                if certificateDERs.isEmpty {
-                    certificateDERs = Self.parseCertificateMessage(body)
-                }
-            default: break
+                return true
             }
         }
-        if handshake.remaining > 0 && handshake.remaining < 4 { truncated = true }
-
-        let consumed = data.count - reader.remaining
-        let layer = TLS(
-            records: records,
-            clientHello: clientHello,
-            serverHello: serverHello,
-            certificateDERs: certificateDERs,
-            certificates: certificateDERs.compactMap { try? X509Certificate(der: $0) },
-            alerts: alerts,
-            isTruncated: truncated,
-            bytes: data.prefix(consumed)
-        )
-        return layer
     }
 
     // MARK: - Handshake bodies
@@ -597,6 +626,7 @@ public struct TLSDecoder: LayerDecoder {
         var extensionTypes: [UInt16] = []
         var serverName: String?
         var alpnProtocols: [String] = []
+        var firstALPNValue: Data?
         var supportedGroups: [UInt16] = []
         var ecPointFormats: [UInt8] = []
         var supportedVersions: [UInt16] = []
@@ -604,7 +634,7 @@ public struct TLSDecoder: LayerDecoder {
         var keyShareGroups: [UInt16] = []
         var quicTransportParams: QUICTransportParameters?
 
-        extensionTypes.reserveCapacity(20)
+        extensionTypes.reserveCapacity(24)
         var extensions = extensionsReader(&reader)
         while let (type, content) = nextExtension(&extensions) {
             extensionTypes.append(type)
@@ -632,12 +662,14 @@ public struct TLSDecoder: LayerDecoder {
             case 16:  // ALPN: list length(2), then length(1)-prefixed names
                 if let listLen = ext.nextUInt16(), var list = ext.nextReader(Int(listLen)) {
                     while let length = list.nextUInt8(), let name = list.nextReader(Int(length)) {
+                        if alpnProtocols.isEmpty { firstALPNValue = Data(name.rest) }
                         alpnProtocols.append(String(decoding: name.rest, as: UTF8.self))
                     }
                 }
             case 43:  // supported_versions (client form): length(1), UInt16s
                 if let listLen = ext.nextUInt8(), var list = ext.nextReader(Int(listLen)) {
-                    supportedVersions += readUInt16s(&list)
+                    let versions = readUInt16s(&list)
+                    supportedVersions = supportedVersions.isEmpty ? versions : supportedVersions + versions
                 }
             case 51:  // key_share (client form): client_shares length(2), then (group(2), key_exchange_len(2), bytes)
                 if let listLen = ext.nextUInt16(), var list = ext.nextReader(Int(listLen)) {
@@ -664,6 +696,7 @@ public struct TLSDecoder: LayerDecoder {
             extensionTypes: extensionTypes,
             serverName: serverName,
             alpnProtocols: alpnProtocols,
+            firstALPNValue: firstALPNValue,
             supportedGroups: supportedGroups,
             ecPointFormats: ecPointFormats,
             supportedVersions: supportedVersions,
@@ -687,6 +720,7 @@ public struct TLSDecoder: LayerDecoder {
 
         var extensionTypes: [UInt16] = []
         var alpnProtocol: String?
+        var alpnValue: Data?
         var supportedVersion: UInt16?
         var keyShareGroup: UInt16?
         var quicTransportParams: QUICTransportParameters?
@@ -701,6 +735,7 @@ public struct TLSDecoder: LayerDecoder {
                     let length = list.nextUInt8(), let name = list.nextReader(Int(length))
                 {
                     alpnProtocol = String(decoding: name.rest, as: UTF8.self)
+                    alpnValue = Data(name.rest)
                 }
             case 43:  // supported_versions (server form): a single UInt16
                 supportedVersion = ext.nextUInt16()
@@ -721,6 +756,7 @@ public struct TLSDecoder: LayerDecoder {
             compressionMethod: compressionMethod,
             extensionTypes: extensionTypes,
             alpnProtocol: alpnProtocol,
+            alpnValue: alpnValue,
             supportedVersion: supportedVersion,
             keyShareGroup: keyShareGroup,
             quicTransportParameters: quicTransportParams
@@ -747,18 +783,20 @@ public struct TLSDecoder: LayerDecoder {
     }
 
     /// A reader over the extensions block (total length(2), then entries);
-    /// `nil` when absent or malformed.
-    private static func extensionsReader(_ reader: inout RawByteReader) -> RawByteReader? {
+    /// empty when absent or malformed.
+    private static func extensionsReader(_ reader: inout RawByteReader) -> RawByteReader {
         reader.nextUInt16().flatMap { reader.nextReader(Int($0)) }
+            ?? RawByteReader(bytes: UnsafeRawBufferPointer(start: nil, count: 0))
     }
 
     /// The next extension of a block: type(2) length(2) value.
+    @inline(__always)
     private static func nextExtension(
-        _ extensions: inout RawByteReader?
+        _ extensions: inout RawByteReader
     ) -> (type: UInt16, content: RawByteReader)? {
-        guard let type = extensions?.nextUInt16(),
-            let length = extensions?.nextUInt16(),
-            let content = extensions?.nextReader(Int(length))
+        guard let type = extensions.nextUInt16(),
+            let length = extensions.nextUInt16(),
+            let content = extensions.nextReader(Int(length))
         else { return nil }
         return (type, content)
     }

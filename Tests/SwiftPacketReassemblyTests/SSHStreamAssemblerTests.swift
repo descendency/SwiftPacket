@@ -47,4 +47,19 @@ struct SSHStreamAssemblerTests {
             Issue.record("expected SSH KEXINIT event")
         }
     }
+
+    @Test("a UTF-8 line in a segment before the banner does not end tracking")
+    func utf8PreBannerLine() async {
+        let bytes = Array("Willkommen in Zürich\r\nSSH-2.0-OpenSSH_9.6\r\n".utf8)
+        let assembler = SSHStreamAssembler()
+        var events: [SSHStreamEvent] = []
+        for packet in TCPFixtures.segments(bytes, chunk: 22, start: 1) {
+            events += await assembler.process(packet)
+        }
+        guard case .identification(let id)? = events.first?.discovery else {
+            Issue.record("expected SSH identification event")
+            return
+        }
+        #expect(id.softwareVersion == "OpenSSH_9.6")
+    }
 }

@@ -23,4 +23,10 @@ struct AHTests: RawIPv4Building {
         #expect(layer?.icv.count == 12)
         #expect(packet.layer(DNS.self)?.questions.first?.name == "example.com")
     }
+
+    @Test("an ICV too long for the length field does not trap the serializer")
+    func oversizeICV() throws {
+        let ah = AH(nextHeader: .tcp, spi: 1, sequenceNumber: 1, icv: Data(count: 1100))
+        #expect(try serializeLayers([ah]).count == 1112)
+    }
 }

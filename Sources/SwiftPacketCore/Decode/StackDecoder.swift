@@ -118,8 +118,9 @@ public struct DecodedStack: Sendable {
         if icmpv6 != nil { icmpv6 = nil }
         if payload != nil { payload = nil }
         if decodeFailure != nil { decodeFailure = nil }
-        if !overflow.isEmpty { overflow.removeAll(keepingCapacity: true) }
-        layerTypes.removeAll(keepingCapacity: true)
+        // Keep their capacity, like `removeAll(keepingCapacity:)`, in less time.
+        if !overflow.isEmpty { overflow.removeLast(overflow.count) }
+        if !layerTypes.isEmpty { layerTypes.removeLast(layerTypes.count) }
         lastIPVersion = 0
         resolvedIPv6Protocol = nil
     }
@@ -128,7 +129,7 @@ public struct DecodedStack: Sendable {
         layerTypes.append(type)
     }
 
-    mutating func noteVLAN(_ tag: Dot1Q) {
+    mutating func noteVLAN(_ tag: consuming Dot1Q) {
         if vlan == nil {
             vlan = tag
         } else if innerVLAN == nil {
@@ -138,7 +139,7 @@ public struct DecodedStack: Sendable {
         }
     }
 
-    mutating func noteIPv4(_ layer: IPv4) {
+    mutating func noteIPv4(_ layer: consuming IPv4) {
         if lastIPVersion != 0 {
             // Entering an encapsulated inner IP packet (VXLAN, Geneve, GRE,
             // L2TP, GTPv1, IP-in-IP, 4in6): preserve the outermost tunnel IP
@@ -165,7 +166,7 @@ public struct DecodedStack: Sendable {
         lastIPVersion = 4
     }
 
-    mutating func noteIPv6(_ layer: IPv6) {
+    mutating func noteIPv6(_ layer: consuming IPv6) {
         if lastIPVersion != 0 {
             if outerIPv4 == nil && outerIPv6 == nil {
                 if lastIPVersion == 4 {
@@ -182,9 +183,9 @@ public struct DecodedStack: Sendable {
             icmpv4 = nil
             icmpv6 = nil
         }
-        ipv6 = layer
         lastIPVersion = 6
         resolvedIPv6Protocol = layer.nextHeader
+        ipv6 = layer
     }
 
     mutating func noteExtensionNextHeader(_ nextHeader: IPProtocol) {

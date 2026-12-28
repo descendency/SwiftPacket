@@ -70,4 +70,20 @@ struct SSHTests {
         #expect(reply.sha256Fingerprint.hasPrefix("SHA256:"))
         #expect(reply.md5Fingerprint.split(separator: ":").count == 16)
     }
+
+    @Test("the banner is found after UTF-8 and long pre-banner lines")
+    func preBannerLines() {
+        let banner = "SSH-2.0-OpenSSH_9.6\r\n"
+        for line in ["Willkommen in Zürich", String(repeating: "*", count: 300)] {
+            let data = Data((line + "\r\n" + banner).utf8)
+            let id = SSHIdentification.parse(data)
+            #expect(id?.softwareVersion == "OpenSSH_9.6")
+            #expect(id?.bytesConsumed == data.count)
+        }
+        // Binary data before it, or an identification line over 255 bytes, is not SSH.
+        #expect(SSHIdentification.parse(Data([0x01, 0x0A]) + Data(banner.utf8)) == nil)
+        let long = "SSH-2.0-" + String(repeating: "x", count: 246)
+        #expect(SSHIdentification.parse(Data((long + "\n").utf8)) != nil)
+        #expect(SSHIdentification.parse(Data((long + "x\n").utf8)) == nil)
+    }
 }

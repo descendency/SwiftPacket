@@ -263,4 +263,86 @@ struct FingerprintTests: PrivateAddresses {
         // Mismatched address families return nil.
         #expect(CommunityID.compute(proto: .tcp, sourceIP: Self.ipA.octets, destinationIP: v6A, sourcePort: 1, destinationPort: 2) == nil)
     }
+
+    @Test("JA4 and JA4S take the ALPN characters from the raw bytes", arguments: [
+        ([], "00"), ([0x68], "hh"), ([0x68, 0x32], "h2"), ([0xAB], "ab"), ([0xAB, 0xCD], "ad"),
+        ([0x30, 0xAB], "3b"), ([0x30, 0x31, 0xAB, 0xCD], "3d"), ([0x30, 0xAB, 0xCD, 0x31], "01"),
+    ] as [([UInt8], String)])
+    func ja4ALPNBytes(value: [UInt8], expected: String) throws {
+        let list = [UInt8(value.count)] + value
+        let alpn = TLSFixtures.ext(16, TLSFixtures.u16(UInt16(list.count)) + list)
+        let client = try #require(TLSClientHello.parse(TLSFixtures.clientHello(extensions: alpn)))
+        #expect(client.ja4.hasPrefix("t12i0101\(expected)_"))
+
+        var server = TLSFixtures.u16(0x0303) + [UInt8](repeating: 0, count: 32) + [0]
+        server += TLSFixtures.u16(0x00FF) + [0]
+        server += TLSFixtures.u16(UInt16(alpn.count)) + alpn
+        let hello = try #require(TLSServerHello.parse(Data(server)))
+        #expect(hello.ja4s.hasPrefix("t1201\(expected)_"))
+    }
+
+    @Test("JA4 writes DTLS versions as d1, d2 and d3", arguments: [
+        (UInt16(0xFEFF), "d1"), (0xFEFD, "d2"), (0xFEFC, "d3"),
+    ])
+    func ja4DTLSVersions(version: UInt16, expected: String) throws {
+        let versions = TLSFixtures.ext(43, [2] + TLSFixtures.u16(version))
+        let body = TLSFixtures.clientHello(version: 0xFEFD, isDTLS: true, extensions: versions)
+        let client = try #require(TLSClientHello.parse(body, isDTLS: true))
+        #expect(client.ja4(transport: .dtls).hasPrefix("d\(expected)i0101"))
+
+        var server = TLSFixtures.u16(version) + [UInt8](repeating: 0, count: 32) + [0]
+        server += TLSFixtures.u16(0x1301) + [0]
+        let hello = try #require(TLSServerHello.parse(Data(server)))
+        #expect(hello.ja4s(transport: .dtls).hasPrefix("d\(expected)0000_"))
+    }
+
+    @Test("JA4 marks a domain whenever the SNI extension is present")
+    func ja4EmptySNIExtension() throws {
+        let body = TLSFixtures.clientHello(extensions: TLSFixtures.ext(0, []))
+        let hello = try #require(TLSClientHello.parse(body))
+        #expect(hello.serverName == nil)
+        #expect(hello.ja4.hasPrefix("t12d010100_"))
+    }
+
+    @Test("JA4 ignores GREASE signature algorithms")
+    func ja4GREASESignatureAlgorithms() throws {
+        func ja4(_ algorithms: [UInt16]) throws -> String {
+            let list = algorithms.flatMap(TLSFixtures.u16)
+            let content = TLSFixtures.u16(UInt16(list.count)) + list
+            let body = TLSFixtures.clientHello(extensions: TLSFixtures.ext(13, content))
+            return try #require(TLSClientHello.parse(body)).ja4
+        }
+        #expect(try ja4([0x2A2A, 0x0403, 0x0804]) == ja4([0x0403, 0x0804]))
+        #expect(try ja4([0x2A2A]) == ja4([]))
+    }
+
+    @Test("JA4T lists the End of Option List and its padding")
+    func ja4tEndOfOptionList() {
+        // The options of a macOS / iOS SYN.
+        var options: [UInt8] = [2, 4, 0x05, 0xB4, 1, 3, 3, 6, 1, 1]
+        options += [8, 10, 0, 0, 0, 1, 0, 0, 0, 0]
+        options += [4, 2, 0, 0]
+        let syn = TCP(
+            sourcePort: 50000, destinationPort: 443, window: 65535, options: Data(options), flags: [.syn])
+        #expect(syn.ja4t == "65535_2-1-3-1-1-8-4-0-0_1460_6")
+        #expect(syn.parsedOptions.map(\.kind) == [2, 1, 3, 1, 1, 8, 4])
+    }
+
+    @Test("JA4X covers names that are not text and OIDs with 128-bit components")
+    func ja4xUnusualEntries() throws {
+        func hash(_ text: String) -> String {
+            SHA256.hash(data: Data(text.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        }
+        let der = X509Fixtures.der
+        let uuidOID: [UInt8] = [0x69, 0x82] + [UInt8](repeating: 0x80, count: 17) + [0x00]
+        let uuidExtension = der(0x30, der(0x06, uuidOID) + der(0x04, [5, 0]))
+        let constraints = der(0x30, der(0x06, [0x55, 0x1D, 0x13]) + der(0x04, [0x30, 0]))
+        let cert = try X509Certificate(
+            der: X509Fixtures.certificate(
+                issuerCommonName: der(0x03, [0, 0xAB]), extensions: uuidExtension + constraints))
+
+        let uuidHex = "6982" + String(repeating: "80", count: 17) + "00"
+        #expect(cert.ja4x == "\(hash("550403"))_\(hash("550403"))_\(hash(uuidHex + ",551d13"))")
+        #expect(cert.extensionOIDs == ["2.25.170141183460469231731687303715884105728", "2.5.29.19"])
+    }
 }

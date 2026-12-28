@@ -81,7 +81,7 @@ public struct KerberosMessage: Sendable, Equatable {
             for f in fields where f.elementClass == .contextSpecific {
                 switch f.tagNumber {
                 case 1:
-                    if let v = try? f.children().first?.integerValue { version = Int(v) }
+                    if let v = try? f.children().first?.integerValue { version = Int(exactly: v) }
                 case 4:
                     if let bodySeq = try? f.children().first,
                         let bodyFields = try? bodySeq.children()
@@ -111,7 +111,7 @@ public struct KerberosMessage: Sendable, Equatable {
             for f in fields where f.elementClass == .contextSpecific {
                 switch f.tagNumber {
                 case 0:
-                    if let v = try? f.children().first?.integerValue { version = Int(v) }
+                    if let v = try? f.children().first?.integerValue { version = Int(exactly: v) }
                 case 3:
                     realm = try? f.children().first?.stringValue
                 case 4:
@@ -142,7 +142,7 @@ public struct KerberosMessage: Sendable, Equatable {
             for f in fields where f.elementClass == .contextSpecific {
                 switch f.tagNumber {
                 case 0:
-                    if let v = try? f.children().first?.integerValue { version = Int(v) }
+                    if let v = try? f.children().first?.integerValue { version = Int(exactly: v) }
                 case 6:
                     if let code = try? f.children().first?.signedIntValue {
                         errorCode = Int32(exactly: code)
@@ -163,7 +163,7 @@ public struct KerberosMessage: Sendable, Equatable {
 
         default:
             for f in fields where f.elementClass == .contextSpecific && f.tagNumber == 0 {
-                if let v = try? f.children().first?.integerValue { version = Int(v) }
+                if let v = try? f.children().first?.integerValue { version = Int(exactly: v) }
             }
         }
 

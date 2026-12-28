@@ -185,4 +185,46 @@ struct TLSTests: TLSHelloBuilding {
         #expect(TLSVersion.name(for: 0x0304) == "TLS 1.3")
         #expect(TLSVersion.name(for: 0xFEFD) == "DTLS 1.2")
     }
+
+    @Test("an encrypted Finished after ChangeCipherSpec is not a truncated message")
+    func encryptedFinished() throws {
+        let keyExchange = TLSFixtures.handshake(type: 16, [UInt8](repeating: 4, count: 66))
+        let changeCipherSpec = TLSFixtures.record(type: 20, [1])
+        let finished = TLSFixtures.record(type: 22, [UInt8](repeating: 0x9C, count: 40))
+        let flight = TLSFixtures.record(type: 22, keyExchange) + changeCipherSpec + finished
+        let tls = try TLSDecoder.parse(Data(flight))
+        #expect(tls.records.count == 3)
+        #expect(!tls.isTruncated)
+
+        // A cut-off record still counts, and so does a message that the
+        // ChangeCipherSpec interrupts.
+        #expect(try TLSDecoder.parse(Data(flight.dropLast())).isTruncated)
+        let interrupted = TLSFixtures.record(type: 22, Array(keyExchange.dropLast(9)))
+        #expect(try TLSDecoder.parse(Data(interrupted + changeCipherSpec + finished)).isTruncated)
+    }
+
+    @Test("a plaintext ServerHello after HelloRetryRequest and ChangeCipherSpec is parsed")
+    func serverHelloAfterChangeCipherSpec() throws {
+        var retry = [UInt8](Self.buildTLSServerHelloBody())
+        retry.replaceSubrange(2..<34, with: TLSServerHello.helloRetryRequestRandom)
+        let hello = [UInt8](Self.buildTLSServerHelloBody(cipher: 0x1302))
+        let flight =
+            TLSFixtures.record(type: 22, TLSFixtures.handshake(type: 2, retry))
+            + TLSFixtures.record(type: 20, [1])
+            + TLSFixtures.record(type: 22, TLSFixtures.handshake(type: 2, hello))
+        let tls = try TLSDecoder.parse(Data(flight))
+        #expect(tls.serverHello?.isHelloRetryRequest == false)
+        #expect(tls.serverHello?.cipherSuite == 0x1302)
+        #expect(!tls.isTruncated)
+    }
+
+    @Test("consumedBytes stops at the last record, before bytes that are not one")
+    func consumedBytesBeforeGarbage() throws {
+        let alert = TLSFixtures.record(type: 21, [1, 0])
+        let tls = try TLSDecoder.parse(Data(alert + Array("GET / HTTP/1.1".utf8)))
+        #expect(tls.records.count == 1)
+        #expect(tls.consumedBytes == alert.count)
+        #expect(tls.layerContents == Data(alert))
+        #expect(tls.isTruncated)
+    }
 }

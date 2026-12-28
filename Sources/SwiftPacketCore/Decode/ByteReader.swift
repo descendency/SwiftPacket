@@ -131,6 +131,17 @@ public struct ByteReader: Sendable {
         cursor += n
     }
 
+    /// Advances the cursor past any zero bytes that come next.
+    mutating func skipZeros() {
+        let offset = cursor - start
+        cursor += data.withUnsafeBytes { bytes in
+            var end = offset
+            while end + 8 <= bytes.count, bytes.loadUnaligned(fromByteOffset: end, as: UInt64.self) == 0 { end += 8 }
+            while end < bytes.count, bytes[end] == 0 { end += 1 }
+            return end - offset
+        }
+    }
+
     // MARK: - Non-consuming peeks
 
     /// Reads the next byte without advancing the cursor.
@@ -157,7 +168,8 @@ struct RawByteReader {
     private let bytes: UnsafeRawBufferPointer
     private var cursor: Int = 0
 
-    fileprivate init(bytes: UnsafeRawBufferPointer) {
+    /// Valid only as long as `bytes` is.
+    init(bytes: UnsafeRawBufferPointer) {
         self.bytes = bytes
     }
 
@@ -235,6 +247,15 @@ struct RawByteReader {
         guard n >= 0, remaining >= n else { return nil }
         defer { cursor += n }
         return RawByteReader(bytes: UnsafeRawBufferPointer(rebasing: bytes[cursor..<(cursor + n)]))
+    }
+
+    /// A big-endian integer of three bytes, or `nil` (consuming nothing) if it
+    /// is cut off.
+    @inline(__always)
+    mutating func nextUInt24() -> Int? {
+        guard remaining >= 3 else { return nil }
+        defer { cursor += 3 }
+        return Int(byte(0)) << 16 | Int(byte(1)) << 8 | Int(byte(2))
     }
 
     /// The bytes not yet consumed. Valid only as long as the reader is.

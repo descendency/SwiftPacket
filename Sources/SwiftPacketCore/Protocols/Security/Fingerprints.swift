@@ -15,11 +15,14 @@ private func sha256Prefix12(_ string: String) -> String {
 
 private func ja4Version(_ version: UInt16) -> String {
     switch version {
-    case 0x0304, 0xFEFC: return "13"
-    case 0x0303, 0xFEFD: return "12"
+    case 0x0304: return "13"
+    case 0x0303: return "12"
     case 0x0302: return "11"
-    case 0x0301, 0xFEFF: return "10"
+    case 0x0301: return "10"
     case 0x0300: return "s3"
+    case 0xFEFC: return "d3"
+    case 0xFEFD: return "d2"
+    case 0xFEFF: return "d1"
     default: return "00"
     }
 }
@@ -39,8 +42,8 @@ public enum JA4Transport: String, Sendable {
     case dtls = "d"
 }
 
-private func ja4ALPN(_ value: String?) -> String {
-    guard let value, let firstByte = value.utf8.first, let lastByte = value.utf8.last else {
+private func ja4ALPN(_ value: Data?) -> String {
+    guard let value, let firstByte = value.first, let lastByte = value.last else {
         return "00"
     }
     let isAlnum: (UInt8) -> Bool = { b in
@@ -65,11 +68,14 @@ extension TLSClientHello {
     ///
     /// GREASE values are excluded, the cipher list is sorted for the `b` hash,
     /// and the extension list for the `c` hash excludes SNI (`0x0000`) and
-    /// ALPN (`0x0010`). When `signatureAlgorithms` is empty, no trailing `_`
-    /// is appended to the `c` hash input (per FoxIO JA4 specification).
+    /// ALPN (`0x0010`). DTLS versions are written `d1`, `d2` and `d3`, so a
+    /// DTLS 1.3 fingerprint starts with `dd3`. When `signatureAlgorithms` is
+    /// empty, no trailing `_` is appended to the `c` hash input (per FoxIO JA4
+    /// specification).
     public func ja4(transport: JA4Transport) -> String {
         let ciphers = cipherSuites.filter { !isGREASE($0) }
         let extensions = extensionTypes.filter { !isGREASE($0) }
+        let algorithms = signatureAlgorithms.filter { !isGREASE($0) }
 
         // Section a: DTLS wire versions count downward (0xFEFF=1.0, 0xFEFD=1.2, 0xFEFC=1.3).
         let cleanVersions = supportedVersions.filter { !isGREASE($0) }
@@ -79,10 +85,10 @@ extension TLSClientHello {
         } else {
             version = cleanVersions.max() ?? legacyVersion
         }
-        let sni = serverName != nil ? "d" : "i"
+        let sni = extensionTypes.contains(0x0000) ? "d" : "i"
         let cipherCount = ja4Count(ciphers.count)
         let extCount = ja4Count(extensions.count)
-        let alpn = ja4ALPN(alpnProtocols.first)
+        let alpn = ja4ALPN(firstALPNValue)
         let a = "\(transport.rawValue)\(ja4Version(version))\(sni)\(cipherCount)\(extCount)\(alpn)"
 
         // Section b: sorted ciphers.
@@ -94,14 +100,14 @@ extension TLSClientHello {
         // Section c: sorted extensions (minus SNI/ALPN) [+ "_" + sig algs in order].
         let hashedExtensions = extensions.filter { $0 != 0x0000 && $0 != 0x0010 }.sorted()
         let c: String
-        if hashedExtensions.isEmpty && signatureAlgorithms.isEmpty {
+        if hashedExtensions.isEmpty && algorithms.isEmpty {
             c = "000000000000"
         } else {
             let extString = LowercaseHex.commaSeparated(hashedExtensions)
-            if signatureAlgorithms.isEmpty {
+            if algorithms.isEmpty {
                 c = sha256Prefix12(extString)
             } else {
-                let sigString = LowercaseHex.commaSeparated(signatureAlgorithms)
+                let sigString = LowercaseHex.commaSeparated(algorithms)
                 c = sha256Prefix12("\(extString)_\(sigString)")
             }
         }
@@ -121,7 +127,7 @@ extension TLSServerHello {
     public func ja4s(transport: JA4Transport) -> String {
         let version = supportedVersion ?? legacyVersion
         let extCount = ja4Count(extensionTypes.count)
-        let alpn = ja4ALPN(alpnProtocol)
+        let alpn = ja4ALPN(alpnValue)
         let a = "\(transport.rawValue)\(ja4Version(version))\(extCount)\(alpn)"
         let b = LowercaseHex.commaSeparated(CollectionOfOne(cipherSuite))
         let c =
@@ -385,10 +391,14 @@ extension TCP {
     /// FoxIO JA4T TCP SYN fingerprint: `<window>_<option_kinds>_<mss>_<wscale>`.
     ///
     /// Pure function of the TCP header (intended for SYN segments). Missing
-    /// options, MSS, or window scale render as `"00"`.
+    /// options, MSS, or window scale render as `"00"`. The End of Option List
+    /// and the zero padding after it count as one option `0` per byte.
     public var ja4t: String {
         let opts = parsedOptions
-        let optStr = opts.isEmpty ? "00" : opts.map { String($0.kind) }.joined(separator: "-")
+        let parsedLength = opts.reduce(0) { $0 + ($1.kind == 1 ? 1 : 2 + $1.data.count) }
+        let endOfListCount = options.dropFirst(parsedLength).prefix { $0 == 0 }.count
+        let kinds = opts.map { String($0.kind) } + Array(repeating: "0", count: endOfListCount)
+        let optStr = kinds.isEmpty ? "00" : kinds.joined(separator: "-")
         let mssStr = mss.map(String.init) ?? "00"
         let wsStr = windowScale.map(String.init) ?? "00"
         return "\(window)_\(optStr)_\(mssStr)_\(wsStr)"
@@ -404,31 +414,9 @@ extension TCP {
 
 // MARK: - JA4X (X.509 Certificate Fingerprint — SP-21)
 
-private func derOIDHex(_ dottedOID: String) -> String? {
-    let arcs = dottedOID.split(separator: ".").compactMap { UInt64($0) }
-    guard arcs.count >= 2, arcs[0] <= 2 else { return nil }
-    guard arcs[0] == 2 || arcs[1] < 40 else { return nil }
-    var bytes: [UInt8] = []
-    func appendVLQ(_ value: UInt64) {
-        var chunks: [UInt8] = [UInt8(value & 0x7F)]
-        var v = value >> 7
-        while v > 0 {
-            chunks.append(UInt8((v & 0x7F) | 0x80))
-            v >>= 7
-        }
-        bytes.append(contentsOf: chunks.reversed())
-    }
-    appendVLQ(arcs[0] * 40 + arcs[1])
-    for arc in arcs.dropFirst(2) {
-        appendVLQ(arc)
-    }
-    return LowercaseHex.string(bytes)
-}
-
-private func ja4xHashOIDs(_ oids: [String]) -> String {
-    let hexList = oids.compactMap(derOIDHex)
-    guard !hexList.isEmpty else { return "000000000000" }
-    return sha256Prefix12(hexList.joined(separator: ","))
+private func ja4xHashOIDs(_ encodedOIDs: [Data]) -> String {
+    guard !encodedOIDs.isEmpty else { return "000000000000" }
+    return sha256Prefix12(encodedOIDs.map { LowercaseHex.string($0) }.joined(separator: ","))
 }
 
 extension X509Certificate {
@@ -439,9 +427,9 @@ extension X509Certificate {
     /// comma-joined DER-encoded OID hex strings (in wire order), or
     /// `"000000000000"` when that list is empty.
     public var ja4x: String {
-        let issuerHash = ja4xHashOIDs(issuer.attributes.map(\.oid))
-        let subjectHash = ja4xHashOIDs(subject.attributes.map(\.oid))
-        let extHash = ja4xHashOIDs(extensionOIDs)
+        let issuerHash = ja4xHashOIDs(issuer.attributes.map(\.encodedOID))
+        let subjectHash = ja4xHashOIDs(subject.attributes.map(\.encodedOID))
+        let extHash = ja4xHashOIDs(encodedExtensionOIDs)
         return "\(issuerHash)_\(subjectHash)_\(extHash)"
     }
 }

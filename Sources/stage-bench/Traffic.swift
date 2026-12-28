@@ -104,7 +104,10 @@ enum Wire {
         let leaf = [UInt8](leafCertificate)
         let issuer = [UInt8](issuerCertificate)
         let chain = join(be24(leaf.count), leaf, be24(issuer.count), issuer)
-        return record(22, serverHello(&random)) + record(22, handshake(11, be24(chain.count) + chain))
+        // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, renegotiation_info. Without
+        // supported_versions, or the certificates would be encrypted.
+        let hello = join([3, 3], random.bytes(32), [32], random.bytes(32), [0xC0, 0x2F, 0], [0, 5, 0xFF, 1, 0, 1, 0])
+        return record(22, handshake(2, hello)) + record(22, handshake(11, be24(chain.count) + chain))
     }
 
     static func dns(_ random: inout Random, _ name: String, answers: Int) -> (query: [UInt8], response: [UInt8]) {
