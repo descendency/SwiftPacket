@@ -4,6 +4,49 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.5] — 2026-12-27
+
+Fixes over 30 bugs in application protocols, 802.11 and Linux capture. HPACK, HTTP heads and SSH key exchanges are parsed 1.5 to 6 times faster.
+
+### Fixed
+
+Application protocols:
+
+- HTTP/2: the HPACK table counted the size of names and values that are not UTF-8 wrongly, and so lost track of the sender's table.
+- DNS: names inside a record are written out when a message is serialized; they were copied with pointers into the old message. Names of 256 bytes are rejected.
+- DHCPv4: options continued in the `file` and `sname` fields are read, options split into several parts are joined, and options over 255 bytes are split when serialized.
+- IPFIX headers were read with the layout of NetFlow v9.
+- SMB2 async messages had their async ID read as process and tree ID.
+- MySQL handshake responses with over 250 bytes of authentication data were misread.
+- PostgreSQL `Execute` messages were taken for error responses.
+- SIP: bodies that are not text, folded headers and `Content-Length` are handled.
+- FTP passive replies without parentheses are read, and numbers out of range rejected.
+- IMAP continuation lines keep their text, and syslog priorities over 191 are rejected.
+- `MIMESniffer` took Java classes for Mach-O programs, and HEIC, HEIF and AVIF images for video.
+
+Wireless and routing:
+
+- 802.11 frames with an HT Control field, A-MSDUs, later fragments, padded headers and frame check sequences were decoded in the wrong place.
+- 802.11 Trigger, Block Ack request and NDP Announcement frames have their transmitter address.
+- OSPF keeps the authentication digest after a packet, and VRRP reads more than 64 addresses.
+
+Capture:
+
+- `statistics()`, `send(_:)`, `setFilter(_:)` and similar calls on a live capture waited until the next packet arrived, if another task was reading.
+- Linux `AFPacketCapture`: filters with `vlan` never matched; packets received before a filter was installed were delivered anyway; `snapshotLength` was ignored without a filter; packets on `lo` arrived twice; `sit`, `ipip` and raw IP devices were labelled Ethernet; and a read kept a processor busy after the interface went down, where it now throws.
+- Linux `AFPacketCapture` without a ring lost VLAN tags, and the original length of packets that were cut. Closing a capture from inside a borrowed read crashed.
+
+### Added
+
+- `CaptureFileWriter.write(_:)` takes a `BorrowedPacketView`, which saves two allocations and a copy per packet.
+- `messageLength` and `observationDomainID` for IPFIX, `asyncID` for SMB2, and `Radiotap.headerLength`.
+
+### Performance
+
+- HPACK decodes Huffman strings through a table and takes about 65% less time.
+- SSH key exchange messages take 83% less, HTTP message heads 30% less.
+- `AFPacketCapture` ends a read at once when it is closed or cancelled.
+
 ## [0.5.4] — 2026-12-27
 
 Fixes 25 bugs in tunnels, checksums, serialization and the link and network protocols. Fingerprints, flow tables and serialization take about half the time.

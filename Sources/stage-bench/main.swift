@@ -367,7 +367,7 @@ func pipeline(_ harness: inout Harness, _ traffic: [CapturedPacket], _ directory
                     total &+= events.count
                 }
                 if last >= 6 { for event in events { total &+= fingerprint(event) } }
-                if let writer { try? writer.write(view.toCapturedPacket()) }
+                if let writer { try? writer.write(borrowed: view) }
             }
             try writer?.flush()
             writer?.close()

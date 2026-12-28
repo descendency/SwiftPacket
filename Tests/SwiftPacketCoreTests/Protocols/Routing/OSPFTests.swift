@@ -104,4 +104,19 @@ struct OSPFTests {
         #expect(lldp.organizationTLVs.first?.oui == 0x0080C2)
         #expect(lldp.typedTLVs.count == 6)
     }
+
+    @Test("the digest after a packet with cryptographic authentication survives serialization")
+    func cryptographicDigest() throws {
+        var ospf = hexBytes("02010030 01010101 00000000 0000 0002 0000 01 10 00000001")
+        ospf += hexBytes("ffffff00 000a0001 00000028 0a000001 0a000002 02020202")
+        ospf += Data(repeating: 0xAB, count: 16)
+        var ip = ProtocolFixtures.ipv4Header
+        ip[9] = 89
+        ip[3] = UInt8(20 + ospf.count)
+        let packet = Packet.decode(Data(ip) + ospf, startingAt: .ipv4, using: .standard)
+        #expect(packet.layer(OSPF.self)?.hello?.neighbors.count == 1)
+        let serialized = try packet.serializedData()
+        #expect(serialized.dropFirst(20) == ospf)
+        #expect(serialized[3] == UInt8(20 + ospf.count))
+    }
 }

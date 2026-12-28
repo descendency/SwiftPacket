@@ -167,6 +167,7 @@ enum StandardDecoders {
         // Wireless.
         register(.radiotap, RadiotapDecoder())
         register(.dot11, Dot11Decoder())
+        register(.dot11Padded, Dot11Decoder(isPadded: true))
         register(.esp, ESPDecoder())
         register(.ah, AHDecoder())
         register(.sctp, SCTPDecoder())

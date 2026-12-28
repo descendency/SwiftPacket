@@ -54,6 +54,8 @@ public struct Radiotap: Layer {
     public let rxFlags: UInt16?
     /// 802.11n MCS information (bit 19).
     public let mcs: RadiotapMCS?
+    /// Everything after the header, including the frame check sequence if
+    /// ``hasFCS`` is `true`. The 802.11 layer does not see those four bytes.
     public let payload: Data
 
     fileprivate let header: Data
@@ -82,8 +84,14 @@ public struct Radiotap: Layer {
         if channelFrequency != nil || channelFlags != nil { present |= 1 << 3 }
         if antennaSignal != nil { present |= 1 << 5 }
 
+        var headerLength = 8
+        if flags != nil { headerLength += 1 }
+        if rate != nil { headerLength += 1 }
+        if present & (1 << 3) != 0 { headerLength += headerLength % 2 + 4 }  // aligned to 2
+        if antennaSignal != nil { headerLength += 1 }
+
         self.version = version
-        self.headerLength = 8
+        self.headerLength = headerLength
         self.present = present
         self.tsft = nil
         self.flags = flags
@@ -233,16 +241,28 @@ public struct RadiotapDecoder: LayerDecoder {
             rxFlags: rxFlags, mcs: mcs,
             payload: payload, header: data.prefix(headerLength))
 
-        return DecodeResult(
-            layer: layer, next: payload.isEmpty ? .done : .next(.dot11, payload))
+        if payload.isEmpty {
+            return DecodeResult(layer: layer, next: .done)
+        }
+        let frame = layer.payloadHasFCS ? payload.dropLast(4) : payload
+        let isPadded = (flags ?? 0) & 0x20 != 0
+        return DecodeResult(layer: layer, next: .next(isPadded ? .dot11Padded : .dot11, frame))
     }
 }
 
 // MARK: - Serialization
 
+extension Radiotap {
+    fileprivate var payloadHasFCS: Bool { hasFCS && payload.count > 4 }
+}
+
 extension Radiotap: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
         if !layerContents.isEmpty {
+            // No inner layer holds the FCS. It is not recomputed if they changed.
+            if payloadHasFCS, !buffer.isEmpty, buffer.bytes != payload {
+                buffer.append(payload.suffix(4))
+            }
             buffer.prepend(layerContents)
             return
         }

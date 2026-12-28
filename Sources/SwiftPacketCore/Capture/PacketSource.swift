@@ -396,6 +396,11 @@ package enum BorrowedBatch {
             var local = box.take()
             let outcome = Result { try work(&local) }
             box.put(local)
+            if case .failure(let error) = outcome, error is CaptureQueue.TurnGivenUp {
+                // Nothing was lent yet; wait again behind the other work.
+                enqueue(on: queue, box: box, work, continuation)
+                return
+            }
             continuation.resume(returning: outcome)
         }
     }

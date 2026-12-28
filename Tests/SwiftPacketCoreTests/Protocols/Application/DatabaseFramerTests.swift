@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import SwiftPacketCore
+import SwiftPacketTestSupport
 
 @Suite("PostgreSQL, MySQL, and Redis RESP framers")
 struct DatabaseFramerTests {
@@ -34,5 +35,42 @@ struct DatabaseFramerTests {
         #expect(val.commandArguments == ["GET", "mykey"])
         #expect(RESPFramer.parse(Data("#t\r\n".utf8)) == .value(.boolean(true), consumed: 4))
         #expect(RESPFramer.parse(Data("_\r\n".utf8)) == .value(.null, consumed: 3))
+    }
+
+    @Test("MySQL auth data of any length is skipped", arguments: [("14", 20), ("fc2c01", 300), ("fd2c0100", 300), ("fe2c01000000000000", 300)])
+    func mysqlAuthDataLength(prefix: String, length: Int) throws {
+        // PROTOCOL_41, CONNECT_WITH_DB, SECURE_CONNECTION, PLUGIN_AUTH, PLUGIN_AUTH_LENENC_CLIENT_DATA
+        var payload = hexBytes("08822800 00000001 21") + Data(count: 23) + Data("bob\0".utf8)
+        payload += hexBytes(prefix) + Data(repeating: 0x41, count: length)
+        payload += Data("prod\0mysql_clear_password\0".utf8)
+        let packet = MySQLPacket(sequenceID: 1, payload: payload, bytesConsumed: 4 + payload.count)
+        let response = try #require(packet.parseHandshakeResponse())
+        #expect(response.username == "bob")
+        #expect(response.database == "prod")
+        #expect(response.authPluginName == "mysql_clear_password")
+    }
+
+    @Test("a MySQL auth data length past the end leaves the rest unset", arguments: ["fc", "fcffff", "feffffffffffffffff", "fe"])
+    func mysqlAuthDataTooLong(prefix: String) throws {
+        let payload = hexBytes("08822800 00000001 21") + Data(count: 23) + Data("bob\0".utf8) + hexBytes(prefix)
+        let packet = MySQLPacket(sequenceID: 1, payload: payload, bytesConsumed: 4 + payload.count)
+        let response = try #require(packet.parseHandshakeResponse())
+        #expect(response.username == "bob")
+        #expect(response.database == nil)
+    }
+
+    @Test("a PostgreSQL Execute is not an ErrorResponse")
+    func postgresExecute() {
+        for body in ["00 00000000", "435f3100 00000000"] {  // unnamed portal, portal "C_1"
+            let payload = hexBytes(body)
+            let message = Data([0x45, 0, 0, 0, UInt8(4 + payload.count)]) + payload
+            #expect(
+                PostgreSQLFramer.parseMessage(message)
+                    == .other(type: 0x45, payload: payload, consumed: message.count))
+        }
+        let error = Data([0x45, 0, 0, 0, 22]) + Data("SERROR\0C42601\0M!\0\0".utf8)
+        #expect(
+            PostgreSQLFramer.parseMessage(error)
+                == .errorResponse(fields: ["S": "ERROR", "C": "42601", "M": "!"], consumed: 23))
     }
 }

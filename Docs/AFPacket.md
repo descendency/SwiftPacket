@@ -78,11 +78,12 @@ this original design:
 - The shim is a C target with `include/` headers (not `static-inline`);
   the block/frame walk and cmsg handling live in `clinuxpacket.c` so the
   system compiler type-checks them. Item 3's `SO_TIMESTAMPNS` fallback to the
-  wall clock is implemented; `PACKET_AUXDATA` VLAN reinsertion is **not** (a
-  reasonable future addition).
-- Cancellation is a stop flag checked between poll timeouts, not
-  `shutdown(2)` — AF_PACKET sockets don't support `shutdown`, so the poll
-  interval (`CaptureConfig.timeoutMilliseconds`) bounds cancellation latency.
+  wall clock is implemented, and so is putting back VLAN tags, from the ring
+  frame or from `PACKET_AUXDATA`.
+- Cancellation is a stop flag and a pipe that wakes the `poll(2)`, not
+  `shutdown(2)`, which AF_PACKET sockets don't support. Sending, counters and
+  filters use the same pipe to interrupt a read that is waiting
+  (`CaptureQueue`).
 - The ring is the **default**; the plain socket is the fallback. It is a fresh
   socket: one whose ring setup failed halfway delivers nothing to `recvmsg`.
 - `AFPacketLoopbackTests` runs both paths, and a filter, on `lo` in CI.
@@ -101,8 +102,7 @@ recvmsg(...)  // cmsg: SCM_TIMESTAMPNS → CaptureInfo.timestampNanoseconds
 ```
 
 Concurrency mirrors `PcapEngine` exactly: the socket is read on one private
-serial `DispatchQueue`, one `recvmsg` per `next()`, cancellation via
-`shutdown(fd, SHUT_RD)` (the AF_PACKET analogue of `pcap_breakloop`). The
+serial `DispatchQueue`, one `recvmsg` per `next()`. The
 `CapturedPacket.linkType` is `.ethernet` for ordinary NICs (`sll_hatype`
 maps ARPHRD → LinkType, same table `LinuxSLL` uses).
 
@@ -136,7 +136,12 @@ bpf_program.bf_insns  ≅  sock_filter[]        // identical layout
 setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, sock_fprog{...})
 ```
 
-Filter semantics stay byte-identical with the libpcap backend, and
+Two things are done in this process instead. The kernel takes the 802.1Q tag out
+of a packet before the filter runs, so expressions with `vlan` are evaluated
+once the tag is back. And packets that were already in the ring when a filter
+is installed are held to it as they are read.
+
+Other than that, filter semantics are those of the libpcap backend, and
 `BPFProgram` (userspace matching) keeps working unchanged. `SO_ATTACH_BPF`
 (eBPF) can come later behind the same `setFilter` API.
 

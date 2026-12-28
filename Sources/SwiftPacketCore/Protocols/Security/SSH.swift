@@ -131,24 +131,39 @@ public struct SSHKEXInit: Sendable {
     }
 
     private static func parsePayload(_ payload: Data, bytesConsumed: Int) -> SSHKEXInit? {
-        var reader = ByteReader(payload)
-        guard let messageCode = try? reader.readUInt8(), messageCode == 20,  // SSH_MSG_KEXINIT
-            let cookie = try? reader.readBytes(16)
+        payload.withUnsafeBytes { bytes in
+            var reader = RawByteReader(bytes: bytes)
+            return parsePayload(&reader, bytesConsumed: bytesConsumed)
+        }
+    }
+
+    /// Reads a list of names separated by commas (RFC 4251 §5).
+    private static func nameList(_ reader: inout RawByteReader) -> [String]? {
+        guard let length = reader.nextUInt32(), let bytes = reader.nextReader(Int(length))?.rest else { return nil }
+        guard !bytes.isEmpty else { return [] }
+        var names: [String] = []
+        names.reserveCapacity(bytes.reduce(1) { $0 + ($1 == 0x2C ? 1 : 0) })
+        var start = 0
+        while start < bytes.count {
+            let end = bytes.firstOffset(of: 0x2C, in: start..<bytes.count) ?? bytes.count
+            if end > start {
+                names.append(String(decoding: UnsafeRawBufferPointer(rebasing: bytes[start..<end]), as: UTF8.self))
+            }
+            start = end + 1
+        }
+        return names
+    }
+
+    private static func parsePayload(_ reader: inout RawByteReader, bytesConsumed: Int) -> SSHKEXInit? {
+        guard reader.nextUInt8() == 20,  // SSH_MSG_KEXINIT
+            let cookie = reader.nextReader(16)?.rest
         else { return nil }
 
-        func nameList() -> [String]? {
-            guard let length = try? reader.readUInt32(),
-                let bytes = try? reader.readBytes(Int(length))
-            else { return nil }
-            let text = String(decoding: bytes, as: UTF8.self)
-            return text.isEmpty ? [] : text.split(separator: ",").map(String.init)
-        }
-
-        guard let kex = nameList(), let hostKey = nameList(),
-            let encC2S = nameList(), let encS2C = nameList(),
-            let macC2S = nameList(), let macS2C = nameList(),
-            let compC2S = nameList(), let compS2C = nameList(),
-            let langC2S = nameList(), let langS2C = nameList()
+        guard let kex = nameList(&reader), let hostKey = nameList(&reader),
+            let encC2S = nameList(&reader), let encS2C = nameList(&reader),
+            let macC2S = nameList(&reader), let macS2C = nameList(&reader),
+            let compC2S = nameList(&reader), let compS2C = nameList(&reader),
+            let langC2S = nameList(&reader), let langS2C = nameList(&reader)
         else { return nil }
 
         return SSHKEXInit(

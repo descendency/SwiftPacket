@@ -60,4 +60,26 @@ struct CaptureFileWriterBufferTests {
         #expect(try Data(contentsOf: url) == encoded)
         #expect(try CaptureFile.read(encoded).map(\.data) == packets.map(\.data))
     }
+
+    @Test("borrowed packets are written like owned ones", arguments: [CaptureFileFormat.pcap, .pcapng])
+    func borrowedPackets(format: CaptureFileFormat) throws {
+        let packets = (0..<9).map { size in
+            CapturedPacket(
+                data: Data(repeating: UInt8(size), count: size),
+                info: CaptureInfo(
+                    timestampNanoseconds: Int64(size) * 1_000_001_000, captureLength: size,
+                    originalLength: size * 2, comment: size == 3 ? "three" : nil,
+                    direction: size == 4 ? .outbound : nil),
+                linkType: .ethernet)
+        }
+        let expected = CaptureFileWriter.encode(packets: packets, linkType: .ethernet, format: format)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try CaptureFileWriter(url: url, linkType: .ethernet, format: format)
+        for packet in packets {
+            try packet.withBorrowedView { try writer.write($0) }
+        }
+        writer.close()
+        #expect(try Data(contentsOf: url) == expected)
+    }
 }

@@ -193,9 +193,7 @@ public enum HTTPFramer {
         // Reject binary protocols (TLS, SSH binary, etc.) eagerly rather than
         // returning `.incomplete` forever when a blank line never appears.
         if progress.firstLineFeed == nil {
-            var offset = progress.searched
-            while offset < scanLimit, bytes[offset] != 0x0A { offset += 1 }
-            guard offset < scanLimit else {
+            guard let offset = bytes.firstOffset(of: 0x0A, in: progress.searched..<scanLimit) else {
                 // Check for obviously non-HTTP leading bytes (NUL or
                 // non-printable control chars other than CR/LF/HTAB) before
                 // the first LF. Bytes from 0x80 are legal in a reason phrase,
@@ -217,19 +215,18 @@ public enum HTTPFramer {
         // The blank line ending the head: `\r\n\r\n`, `\n\n`, `\r\n\n`, or `\n\r\n`.
         var lineFeed = progress.searched
         var headLength: Int?
-        while lineFeed < scanLimit {
-            if bytes[lineFeed] == 0x0A {
-                let next = lineFeed + 1
-                if next < scanLimit, bytes[next] == 0x0A {
-                    headLength = next + 1
-                    break
-                }
-                if next + 1 < scanLimit, bytes[next] == 0x0D, bytes[next + 1] == 0x0A {
-                    headLength = next + 2
-                    break
-                }
+        while let found = bytes.firstOffset(of: 0x0A, in: lineFeed..<scanLimit) {
+            lineFeed = found
+            let next = lineFeed + 1
+            if next < scanLimit, bytes[next] == 0x0A {
+                headLength = next + 1
+                break
             }
-            lineFeed += 1
+            if next + 1 < scanLimit, bytes[next] == 0x0D, bytes[next + 1] == 0x0A {
+                headLength = next + 2
+                break
+            }
+            lineFeed = next
         }
         guard let headLength, let firstLineFeed = progress.firstLineFeed else {
             // A line feed among the last two bytes may still turn out to be it.
@@ -239,13 +236,11 @@ public enum HTTPFramer {
         // Without the last line's own line ending.
         let headerEnd = trimmingCR(bytes, 0..<lineFeed)
 
+        // The line feeds of the start line and around the blank line; the loop
+        // below looks at those in between.
         var anomalies: HTTPFramingAnomalies = []
-        for offset in 0..<headLength where bytes[offset] == 0x0A {
-            if offset == 0 || bytes[offset - 1] != 0x0D {
-                anomalies.insert(.bareLineFeed)
-                break
-            }
-        }
+        func isBare(_ lineFeed: Int) -> Bool { lineFeed == 0 || bytes[lineFeed - 1] != 0x0D }
+        if isBare(firstLineFeed) || isBare(lineFeed) || isBare(headLength - 1) { anomalies.insert(.bareLineFeed) }
 
         guard let kind = parseStartLine(bytes, 0..<trimmingCR(bytes, 0..<min(firstLineFeed, headerEnd)))
         else { return .notHTTP }
@@ -254,14 +249,11 @@ public enum HTTPFramer {
         var fields = FieldList()
         var lineStart = firstLineFeed + 1
         while lineStart < headerEnd {
-            var end = lineStart
-            var allBits: UInt8 = 0
-            while end < headerEnd, bytes[end] != 0x0A {
-                allBits |= bytes[end]
-                end += 1
-            }
+            let lineFeed = bytes.firstOffset(of: 0x0A, in: lineStart..<headerEnd)
+            let end = lineFeed ?? headerEnd
             let line = lineStart..<trimmingCR(bytes, lineStart..<end)
-            if allBits < 0x80 {
+            if lineFeed != nil, line.upperBound == end { anomalies.insert(.bareLineFeed) }
+            if bytes.isASCII(in: line) {
                 fields.append(bytes, asciiLine: line, anomalies: &anomalies)
             } else {
                 fields.append(
@@ -304,7 +296,7 @@ public enum HTTPFramer {
                 fold(Self.text(bytes, line), anomalies: &anomalies)
                 return
             }
-            guard let colon = line.first(where: { bytes[$0] == 0x3A }) else { return }
+            guard let colon = bytes.firstOffset(of: 0x3A, in: line) else { return }
             let name = Self.text(bytes, line.lowerBound..<colon)
             guard !name.isEmpty else { return }
             headers.append(HTTPHeader(name: name, value: Self.text(bytes, (colon + 1)..<line.upperBound)))
@@ -397,6 +389,8 @@ public enum HTTPFramer {
                 withoutDelimiter = .untilClose
             }
 
+            if transferEncoding == nil, contentLengthTokenCount == 0 { return withoutDelimiter }
+
             // The obsolete "identity" (RFC 2616) means no encoding.
             let codings = (transferEncoding ?? "").split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
@@ -440,18 +434,18 @@ public enum HTTPFramer {
     private static func parseStartLine(
         _ bytes: UnsafeRawBufferPointer, _ line: Range<Int>
     ) -> HTTPMessage.Kind? {
-        guard bytes[line].allSatisfy({ $0 < 0x80 }) else {
+        guard bytes.isASCII(in: line) else {
             return parseStartLine(String(decoding: bytes[line], as: UTF8.self))
         }
-        guard let space1 = line.first(where: { bytes[$0] == 0x20 }),
-            let space2 = ((space1 + 1)..<line.upperBound).first(where: { bytes[$0] == 0x20 })
+        guard let space1 = bytes.firstOffset(of: 0x20, in: line),
+            let space2 = bytes.firstOffset(of: 0x20, in: (space1 + 1)..<line.upperBound)
         else { return nil }
         let first = line.lowerBound..<space1
         let second = (space1 + 1)..<space2
         let third = (space2 + 1)..<line.upperBound
         func text(_ range: Range<Int>) -> String { String(decoding: bytes[range], as: UTF8.self) }
 
-        if bytes[first].starts(with: "HTTP/".utf8) {
+        if isHTTPVersion(bytes, first) {
             // Response: VERSION STATUS REASON
             guard second.count == 3, bytes[second].allSatisfy({ (0x30...0x39).contains($0) }) else {
                 return nil
@@ -461,10 +455,17 @@ public enum HTTPFramer {
             return .response(version: text(first), statusCode: status, reason: text(third))
         }
         // Request: METHOD TARGET VERSION
-        guard bytes[third].starts(with: "HTTP/".utf8), !first.isEmpty, !second.isEmpty,
+        guard isHTTPVersion(bytes, third), !first.isEmpty, !second.isEmpty,
             bytes[first].allSatisfy(isTokenByte)
         else { return nil }
         return .request(method: text(first), target: text(second), version: text(third))
+    }
+
+    /// Whether the text in `range` begins with "HTTP/".
+    private static func isHTTPVersion(_ bytes: UnsafeRawBufferPointer, _ range: Range<Int>) -> Bool {
+        range.count >= 5
+            && bytes.loadUnaligned(fromByteOffset: range.lowerBound, as: UInt32.self).bigEndian == 0x4854_5450
+            && bytes[range.lowerBound + 4] == 0x2F
     }
 
     /// The same for a line that is not all ASCII.

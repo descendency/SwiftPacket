@@ -72,6 +72,9 @@ public final class BPFProgram: @unchecked Sendable {
         return matches(packet.data, originalLength: packet.info.originalLength)
     }
 
+    /// The compiled instructions, valid as long as this object is.
+    var instructions: bpf_program { program }
+
     /// Returns whether `data` (a packet of `originalLength` bytes on the wire)
     /// matches the filter.
     public func matches(_ data: Data, originalLength: Int? = nil) -> Bool {
@@ -84,6 +87,11 @@ public final class BPFProgram: @unchecked Sendable {
 
 /// Runs a compiled program over one packet with `pcap_offline_filter`.
 func bpfMatches(_ compiled: bpf_program, _ data: Data, originalLength: Int?) -> Bool {
+    data.withUnsafeBytes { bpfMatches(compiled, $0, originalLength: originalLength) }
+}
+
+/// Runs a compiled program over one packet with `pcap_offline_filter`.
+func bpfMatches(_ compiled: bpf_program, _ data: UnsafeRawBufferPointer, originalLength: Int?) -> Bool {
     var header = pcap_pkthdr()
     let caplen = data.count
     let wirelen = max(caplen, originalLength ?? caplen)
@@ -94,15 +102,12 @@ func bpfMatches(_ compiled: bpf_program, _ data: Data, originalLength: Int?) -> 
 
     return withUnsafePointer(to: compiled) { (programPtr: UnsafePointer<bpf_program>) -> Bool in
         withUnsafePointer(to: header) { (headerPtr: UnsafePointer<pcap_pkthdr>) -> Bool in
-            if data.isEmpty {
+            guard let base = data.baseAddress, !data.isEmpty else {
                 return withUnsafePointer(to: &emptySentinel) { sentinel in
                     pcap_offline_filter(programPtr, headerPtr, sentinel) != 0
                 }
             }
-            return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
-                let base = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                return pcap_offline_filter(programPtr, headerPtr, base) != 0
-            }
+            return pcap_offline_filter(programPtr, headerPtr, base.assumingMemoryBound(to: UInt8.self)) != 0
         }
     }
 }

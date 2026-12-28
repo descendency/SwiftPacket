@@ -206,7 +206,23 @@ public struct HPACKDynamicTable: Sendable, Equatable {
     public static let entryOverhead = 32
 
     /// Current entries, newest first (index 0 corresponds to HPACK index 62).
-    public private(set) var entries: [HTTPHeader] = []
+    public var entries: [HTTPHeader] { storage[firstUsed...].reversed().compactMap { $0?.header } }
+
+    struct Entry: Sendable, Equatable {
+        let header: HTTPHeader
+        /// The lengths on the wire. The `String`s can be longer: bytes that
+        /// are not UTF-8 were replaced.
+        let nameLength: Int
+        let valueLength: Int
+
+        /// The entry's size as defined by RFC 7541 §4.1.
+        var size: Int { nameLength + valueLength + HPACKDynamicTable.entryOverhead }
+    }
+
+    /// The entries, oldest first, from `firstUsed` on. Entries are added at one
+    /// end and evicted at the other, and nothing has to move for either.
+    private var storage: [Entry?] = []
+    private var firstUsed = 0
     /// Current total size in octets (RFC 7541 §4.1).
     public private(set) var currentSize: Int = 0
     /// Current active maximum size in octets (may be lowered by dynamic table
@@ -230,23 +246,40 @@ public struct HPACKDynamicTable: Sendable, Equatable {
     /// Inserts `header` at the front of the table (index 0), evicting oldest
     /// entries as necessary per RFC 7541 §4.4.
     public mutating func insert(_ header: HTTPHeader) {
-        let entrySize = header.name.utf8.count + header.value.utf8.count + Self.entryOverhead
-        if entrySize > maxSize {
-            entries.removeAll(keepingCapacity: true)
-            currentSize = 0
-            return
-        }
-        while currentSize + entrySize > maxSize, let oldest = entries.popLast() {
-            currentSize -= oldest.name.utf8.count + oldest.value.utf8.count + Self.entryOverhead
-        }
-        entries.insert(header, at: 0)
-        currentSize += entrySize
+        insert(Entry(header: header, nameLength: header.name.utf8.count, valueLength: header.value.utf8.count))
+    }
+
+    mutating func insert(_ entry: Entry) {
+        while currentSize > 0, currentSize + entry.size > maxSize { evictOldest() }
+        guard entry.size <= maxSize else { return }
+        storage.append(entry)
+        currentSize += entry.size
     }
 
     private mutating func evictToFit() {
-        while currentSize > maxSize, let oldest = entries.popLast() {
-            currentSize -= oldest.name.utf8.count + oldest.value.utf8.count + Self.entryOverhead
+        while currentSize > maxSize { evictOldest() }
+    }
+
+    private mutating func evictOldest() {
+        guard let oldest = storage[firstUsed] else { return }
+        currentSize -= oldest.size
+        storage[firstUsed] = nil
+        firstUsed += 1
+        // Drop the unused part once it is the larger one.
+        if firstUsed * 2 > storage.count {
+            storage.removeFirst(firstUsed)
+            firstUsed = 0
         }
+    }
+
+    /// The entry at `index`, counted from the newest.
+    func entry(at index: Int) -> Entry? {
+        index >= 0 && index < storage.count - firstUsed ? storage[storage.count - 1 - index] : nil
+    }
+
+    public static func == (lhs: HPACKDynamicTable, rhs: HPACKDynamicTable) -> Bool {
+        lhs.maxSize == rhs.maxSize && lhs.protocolMaxSize == rhs.protocolMaxSize
+            && lhs.storage[lhs.firstUsed...] == rhs.storage[rhs.firstUsed...]
     }
 }
 
@@ -258,8 +291,17 @@ public enum HPACKDecoder {
         dynamicTable: inout HPACKDynamicTable,
         maximumHeaderCount: Int = 512
     ) throws -> [HTTPHeader] {
+        try block.withUnsafeBytes { bytes in
+            try decode(bytes, dynamicTable: &dynamicTable, maximumHeaderCount: maximumHeaderCount)
+        }
+    }
+
+    private static func decode(
+        _ block: UnsafeRawBufferPointer, dynamicTable: inout HPACKDynamicTable, maximumHeaderCount: Int
+    ) throws -> [HTTPHeader] {
         var cursor = Cursor(block)
         var headers: [HTTPHeader] = []
+        headers.reserveCapacity(min(block.count, 16))
         var allowSizeUpdate = true
 
         while !cursor.isAtEnd {
@@ -278,8 +320,8 @@ public enum HPACKDecoder {
                 let nameIndex = try cursor.readInteger(prefixBits: 6)
                 let name = try resolveName(nameIndex: nameIndex, cursor: &cursor, dynamicTable: dynamicTable)
                 let value = try cursor.readString()
-                let header = HTTPHeader(name: name, value: value)
-                dynamicTable.insert(header)
+                let header = HTTPHeader(name: name.text, value: value.text)
+                dynamicTable.insert(.init(header: header, nameLength: name.length, valueLength: value.length))
                 headers.append(header)
             } else if (first & 0xE0) == 0x20 {
                 // §6.3 Dynamic Table Size Update (001xxxxx)
@@ -297,7 +339,7 @@ public enum HPACKDecoder {
                 let nameIndex = try cursor.readInteger(prefixBits: 4)
                 let name = try resolveName(nameIndex: nameIndex, cursor: &cursor, dynamicTable: dynamicTable)
                 let value = try cursor.readString()
-                headers.append(HTTPHeader(name: name, value: value))
+                headers.append(HTTPHeader(name: name.text, value: value.text))
             }
             if headers.count > maximumHeaderCount {
                 throw DecodingError.malformed("HPACK header count exceeded limit")
@@ -306,55 +348,48 @@ public enum HPACKDecoder {
         return headers
     }
 
+    /// The name and its length on the wire.
     private static func resolveName(
         nameIndex: Int,
         cursor: inout Cursor,
         dynamicTable: HPACKDynamicTable
-    ) throws -> String {
+    ) throws -> (text: String, length: Int) {
         if nameIndex == 0 {
             return try cursor.readString()
+        }
+        if let entry = dynamicTable.entry(at: nameIndex - staticTable.count - 1) {
+            return (entry.header.name, entry.nameLength)
         }
         guard let existing = lookup(index: nameIndex, dynamicTable: dynamicTable) else {
             throw DecodingError.malformed("HPACK invalid name index \(nameIndex)")
         }
-        return existing.name
+        return (existing.name, existing.name.utf8.count)
     }
 
     private static func lookup(index: Int, dynamicTable: HPACKDynamicTable) -> HTTPHeader? {
-        if index >= 1 && index <= staticTable.count {
-            let entry = staticTable[index - 1]
-            return HTTPHeader(name: entry.0, value: entry.1)
-        }
-        let dynIdx = index - staticTable.count - 1
-        guard dynIdx >= 0 && dynIdx < dynamicTable.entries.count else { return nil }
-        return dynamicTable.entries[dynIdx]
+        if index >= 1 && index <= staticTable.count { return staticTable[index - 1] }
+        return dynamicTable.entry(at: index - staticTable.count - 1)?.header
     }
 
     private struct Cursor {
-        let data: Data
-        var index: Data.Index
+        let data: UnsafeRawBufferPointer
+        var index = 0
 
-        init(_ data: Data) {
-            self.data = data
-            self.index = data.startIndex
-        }
+        init(_ data: UnsafeRawBufferPointer) { self.data = data }
 
-        var isAtEnd: Bool { index >= data.endIndex }
+        var isAtEnd: Bool { index >= data.count }
 
         func peek() throws -> UInt8 {
-            guard index < data.endIndex else {
+            guard index < data.count else {
                 throw DecodingError.insufficientBytes(needed: 1, available: 0)
             }
             return data[index]
         }
 
         mutating func readByte() throws -> UInt8 {
-            guard index < data.endIndex else {
-                throw DecodingError.insufficientBytes(needed: 1, available: 0)
-            }
-            let b = data[index]
-            index = data.index(after: index)
-            return b
+            let byte = try peek()
+            index += 1
+            return byte
         }
 
         /// RFC 7541 §5.1 variable-length prefix integer.
@@ -383,30 +418,26 @@ public enum HPACKDecoder {
             }
         }
 
-        /// RFC 7541 §5.2 string literal (raw or Huffman-encoded).
-        mutating func readString() throws -> String {
+        /// RFC 7541 §5.2 string literal (raw or Huffman-encoded), and its
+        /// length without Huffman encoding.
+        mutating func readString() throws -> (text: String, length: Int) {
             let first = try peek()
             let isHuffman = (first & 0x80) != 0
             let length = try readInteger(prefixBits: 7)
-            guard length >= 0, length <= data.distance(from: index, to: data.endIndex) else {
-                throw DecodingError.insufficientBytes(
-                    needed: length,
-                    available: data.distance(from: index, to: data.endIndex))
+            guard length >= 0, length <= data.count - index else {
+                throw DecodingError.insufficientBytes(needed: length, available: data.count - index)
             }
-            let end = data.index(index, offsetBy: length)
-            let slice = data[index..<end]
-            index = end
-            if isHuffman {
-                let decoded = try HPACKHuffman.decode(slice)
-                return String(decoding: decoded, as: UTF8.self)
-            } else {
-                return String(decoding: slice, as: UTF8.self)
-            }
+            let string = UnsafeRawBufferPointer(rebasing: data[index..<(index + length)])
+            index += length
+            return isHuffman
+                ? try HPACKHuffman.decodeString(string) : (String(decoding: string, as: UTF8.self), length)
         }
     }
 
     // RFC 7541 Appendix A: Static Table (indices 1..61).
-    private static let staticTable: [(String, String)] = [
+    private static let staticTable: [HTTPHeader] = staticEntries.map { HTTPHeader(name: $0.0, value: $0.1) }
+
+    private static let staticEntries: [(String, String)] = [
         (":authority", ""),
         (":method", "GET"),
         (":method", "POST"),
@@ -473,79 +504,128 @@ public enum HPACKDecoder {
 
 // MARK: - RFC 7541 Appendix B Huffman Decoder
 
-/// Canonical RFC 7541 Appendix B HPACK Huffman decoder built as a compact
-/// static binary trie.
+/// Decoder for the canonical Huffman code of RFC 7541 Appendix B: codes of the
+/// same length are consecutive numbers, and any longer code is greater than
+/// they are when both are aligned to the left.
 enum HPACKHuffman {
-    private struct Node {
-        var zero: Int32 = -1
-        var one: Int32 = -1
-        var symbol: Int16 = -1  // 0..255 = byte, 256 = EOS, -1 = internal
+    private struct Tables: Sendable {
+        /// What the next ``indexBits`` bits decode to: the symbol, and in the
+        /// low four bits the length of its code. Zero if the code is longer.
+        var short = [UInt16](repeating: 0, count: 1 << HPACKHuffman.indexBits)
+        /// Symbols in the order of their codes.
+        var symbols: [UInt16] = []
+        /// The codes of each length, longer than ``indexBits``.
+        var long: [LongCodes] = []
+
+        struct LongCodes: Sendable {
+            let length: Int
+            /// The first code, and the first that is longer, aligned to the
+            /// left of 32 bits.
+            let first: UInt32
+            var end: UInt64
+            /// Where the symbol of the first code is in ``symbols``.
+            let index: Int
+        }
     }
 
-    private static let trie: [Node] = {
-        var nodes: [Node] = [Node()]
-        for (sym, entry) in codes.enumerated() {
-            let (code, bitLen) = entry
-            var curr = 0
-            for shift in stride(from: bitLen - 1, through: 0, by: -1) {
-                let bit = (code >> shift) & 1
-                if bit == 0 {
-                    if nodes[curr].zero == -1 {
-                        nodes[curr].zero = Int32(nodes.count)
-                        nodes.append(Node())
-                    }
-                    curr = Int(nodes[curr].zero)
-                } else {
-                    if nodes[curr].one == -1 {
-                        nodes[curr].one = Int32(nodes.count)
-                        nodes.append(Node())
-                    }
-                    curr = Int(nodes[curr].one)
+    /// Enough for all letters and digits, and most punctuation.
+    private static let indexBits = 9
+    private static let endOfString: UInt16 = 256
+
+    private static let tables: Tables = {
+        var tables = Tables()
+        let ordered = codes.enumerated().sorted { ($0.element.1, $0.element.0) < ($1.element.1, $1.element.0) }
+        for (symbol, (code, length)) in ordered {
+            let aligned = code << UInt32(32 - length)
+            if length <= indexBits {
+                let first = Int(aligned >> UInt32(32 - indexBits))
+                for index in first..<(first + 1 << (indexBits - length)) {
+                    tables.short[index] = UInt16(symbol) << 4 | UInt16(length)
                 }
+            } else {
+                if tables.long.last?.length != length {
+                    tables.long.append(
+                        .init(length: length, first: aligned, end: 0, index: tables.symbols.count))
+                }
+                tables.long[tables.long.count - 1].end = UInt64(aligned) + 1 << UInt64(32 - length)
             }
-            nodes[curr].symbol = Int16(sym)
+            tables.symbols.append(UInt16(symbol))
         }
-        return nodes
+        return tables
     }()
 
     static func decode(_ input: Data) throws -> [UInt8] {
-        var output: [UInt8] = []
-        output.reserveCapacity(input.count * 2)
-        var nodeIndex = 0
-        var bitsInCurrent = 0
-        var allOnesSoFar = true
-
-        for byte in input {
-            for shift in stride(from: 7, through: 0, by: -1) {
-                let bit = (byte >> shift) & 1
-                bitsInCurrent += 1
-                if bit == 0 { allOnesSoFar = false }
-                let next = bit == 0 ? trie[nodeIndex].zero : trie[nodeIndex].one
-                guard next != -1 else {
-                    throw DecodingError.malformed("HPACK invalid Huffman code")
-                }
-                nodeIndex = Int(next)
-                let sym = trie[nodeIndex].symbol
-                if sym >= 0 {
-                    if sym == 256 {
-                        throw DecodingError.malformed("HPACK unexpected EOS symbol")
-                    }
-                    output.append(UInt8(sym))
-                    nodeIndex = 0
-                    bitsInCurrent = 0
-                    allOnesSoFar = true
-                }
+        try input.withUnsafeBytes { bytes in
+            try [UInt8](unsafeUninitializedCapacity: maximumLength(of: bytes)) { output, count in
+                count = try decode(bytes, into: output)
             }
         }
-        // RFC 7541 §5.2: trailing padding must be at most 7 bits and all 1s (EOS prefix).
-        if bitsInCurrent > 0 && (bitsInCurrent > 7 || !allOnesSoFar) {
-            throw DecodingError.malformed("HPACK invalid Huffman padding")
+    }
+
+    /// The decoded text, and how many bytes it was decoded from.
+    static func decodeString(_ input: UnsafeRawBufferPointer) throws -> (text: String, length: Int) {
+        try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: maximumLength(of: input)) { output in
+            let count = try decode(input, into: output)
+            return (String(decoding: UnsafeBufferPointer(rebasing: output[..<count]), as: UTF8.self), count)
         }
-        return output
+    }
+
+    /// The shortest codes have five bits.
+    private static func maximumLength(of input: UnsafeRawBufferPointer) -> Int { input.count * 8 / 5 }
+
+    private static func decode(
+        _ input: UnsafeRawBufferPointer, into output: UnsafeMutableBufferPointer<UInt8>
+    ) throws -> Int {
+        let tables = self.tables
+        return try tables.short.withUnsafeBufferPointer { short in
+            var count = 0
+            // The next bits, aligned to the left, with ones after the last.
+            var bits: UInt64 = .max
+            var available = 0
+            var next = 0
+            while true {
+                while available <= 56, next < input.count {
+                    let shift = UInt64(56 - available)
+                    bits &= UInt64(input[next]) << shift | ~(0xFF << shift)
+                    available += 8
+                    next += 1
+                }
+                if available == 0 { return count }
+
+                var (symbol, length) = (UInt16(0), 0)
+                let entry = short[Int(bits >> UInt64(64 - indexBits))]
+                if entry != 0 {
+                    symbol = entry >> 4
+                    length = Int(entry & 15)
+                } else {
+                    let code = UInt32(truncatingIfNeeded: bits >> 32)
+                    guard let codes = tables.long.first(where: { UInt64(code) < $0.end }) else {
+                        throw DecodingError.malformed("HPACK invalid Huffman code")
+                    }
+                    length = codes.length
+                    symbol = tables.symbols[codes.index + Int((code - codes.first) >> UInt32(32 - length))]
+                }
+                guard length <= available else {
+                    // RFC 7541 §5.2: what remains must be padding of at most
+                    // seven bits, all ones.
+                    guard available <= 7, bits == .max else {
+                        throw DecodingError.malformed("HPACK invalid Huffman padding")
+                    }
+                    return count
+                }
+                guard symbol != endOfString else {
+                    throw DecodingError.malformed("HPACK unexpected EOS symbol")
+                }
+                output[count] = UInt8(truncatingIfNeeded: symbol)
+                count += 1
+                bits = bits << UInt64(length) | (1 << UInt64(length) - 1)
+                available -= length
+            }
+        }
     }
 
     // RFC 7541 Appendix B: (code, bitLength) for symbols 0..256 (256 = EOS).
-    private static let codes: [(UInt32, Int)] = [
+    static let codes: [(UInt32, Int)] = [
         (0x1ff8, 13), (0x7fffd8, 23), (0xfffffe2, 28), (0xfffffe3, 28),
         (0xfffffe4, 28), (0xfffffe5, 28), (0xfffffe6, 28), (0xfffffe7, 28),
         (0xfffffe8, 28), (0xffffea, 24), (0x3ffffffc, 30), (0xfffffe9, 28),

@@ -32,17 +32,18 @@ public enum FTPMessage: Sendable, Equatable {
         case let .command("PORT", arg, _): text = arg
         default: return nil
         }
-        // Extract digits inside parentheses if present (227), otherwise the whole argument (PORT).
+        // The numbers are inside parentheses, or start at the first digit: not
+        // every server writes the parentheses in a 227 (RFC 1123 §4.1.2.6).
         let target: Substring
         if let open = text.firstIndex(of: "("), let close = text.lastIndex(of: ")"), open < close {
             target = text[text.index(after: open)..<close]
         } else {
-            target = text[...]
+            func isDigit(_ character: Character) -> Bool { character.isASCII && character.isNumber }
+            target = text.drop { !isDigit($0) }.prefix { isDigit($0) || $0 == "," || $0 == " " }
         }
-        let nums = target.split(separator: ",").compactMap {
-            UInt8($0.trimmingCharacters(in: .whitespaces))
-        }
-        guard nums.count == 6 else { return nil }
+        let fields = target.split(separator: ",", omittingEmptySubsequences: false)
+        let nums = fields.compactMap { UInt8($0.trimmingCharacters(in: .whitespaces)) }
+        guard fields.count == 6, nums.count == 6 else { return nil }
         let ip = IPv4Address(nums[0], nums[1], nums[2], nums[3])
         let port = UInt16(nums[4]) << 8 | UInt16(nums[5])
         return (ip, port)

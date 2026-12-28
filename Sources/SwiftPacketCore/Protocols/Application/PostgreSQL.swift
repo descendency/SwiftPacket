@@ -115,17 +115,26 @@ public enum PostgreSQLFramer {
 
         case UInt8(ascii: "E"):  // ErrorResponse
             var fields: [String: String] = [:]
+            var isTerminated = false
             let bb = body.startIndex
             var pos = 0
             while pos < body.count {
                 let code = body[bb + pos]
                 pos += 1
-                if code == 0 { break }
+                if code == 0 {
+                    isTerminated = pos == body.count
+                    break
+                }
                 let start = pos
                 while pos < body.count && body[bb + pos] != 0 { pos += 1 }
                 let val = String(decoding: body[(bb + start)..<(bb + pos)], as: UTF8.self)
                 fields[String(UnicodeScalar(code))] = val
                 if pos < body.count { pos += 1 }  // skip NUL
+            }
+            // A frontend Execute has the same type byte: a portal name and a
+            // row limit, which do not read as fields up to a final zero byte.
+            guard isTerminated, !fields.isEmpty else {
+                return .other(type: msgType, payload: Data(body), consumed: total)
             }
             return .errorResponse(fields: fields, consumed: total)
 

@@ -31,4 +31,27 @@ struct MailAndFileFramerTests {
         #expect(POP3Framer.looksLikePOP3Greeting(Data("+OK POP3 ready\r\n".utf8)))
         #expect(POP3Framer.parse(Data("STLS\r\n".utf8))?.isSTLS == true)
     }
+
+    @Test("FTP passive endpoints need exactly six numbers, with or without parentheses")
+    func ftpEndpoints() throws {
+        func endpoint(_ line: String) -> String? {
+            FTPFramer.parse(Data((line + "\r\n").utf8))?.passiveEndpoint.map { "\($0.address):\($0.port)" }
+        }
+        #expect(endpoint("227 Entering Passive Mode (192,0,2,10,195,80).") == "192.0.2.10:50000")
+        #expect(endpoint("227 Entering Passive Mode 192,0,2,10,195,80.") == "192.0.2.10:50000")
+        #expect(endpoint("227 =192,0,2,10,195,80") == "192.0.2.10:50000")
+        #expect(endpoint("PORT 192,0,2,10,195,80") == "192.0.2.10:50000")
+        #expect(endpoint("PORT 192,0,2,10,999,195,80") == nil)
+        #expect(endpoint("PORT 192,0,2,10,195") == nil)
+    }
+
+    @Test("the text of an IMAP continuation is kept as sent")
+    func imapContinuation() throws {
+        let challenge = try #require(IMAPFramer.parse(Data("+ VXNlcm5hbWU6\r\n".utf8)))
+        #expect(challenge.isContinuation)
+        #expect(challenge.commandOrStatus == "")
+        #expect(challenge.arguments == "VXNlcm5hbWU6")
+        let text = try #require(IMAPFramer.parse(Data("+ Ready for more text\r\n".utf8)))
+        #expect(text.arguments == "Ready for more text")
+    }
 }

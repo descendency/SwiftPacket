@@ -284,7 +284,7 @@ d1f8c9b50188d8ca 127 DecodeFailure @ !Radiotap
 f4fa51a01781a371 12 IPv6|Payload
 96ac1212e3df950f 12 DecodeFailure @ !RawIP
 3bb0e588489dee61 113 LinuxSLL|Payload
-b0506ff8a995e7a5 105 802.11|LLC|Payload
+b0506ff8a995e7a5 105 802.11|Payload
 b05ac30b7b6e673d 276 LinuxSLL2|Payload
 700ea472462e3ae5 113 LinuxSLL|Payload
 a1c3c030212944dc 117 DecodeFailure @ !PFLog
@@ -453,7 +453,7 @@ edbf8eedc580e85e 0 Loopback|Payload
 7570e5f1b3fba338 108 Loopback|Payload
 29f7f5f5451cbac6 0 Loopback|Payload
 d46c7b5b55b5df7a 0 Loopback|Payload
-d2a77db4a0ac9f4f 105 802.11|LLC|Payload
+d2a77db4a0ac9f4f 105 802.11|Payload
 ce8ac3bbaeb8e8fa 0 Loopback|Payload
 61e79a9192c750e6 108 Loopback|Payload
 80a44ac0f28386aa 0 Loopback|Payload
@@ -522,7 +522,7 @@ f31a02197ed75ff4 276 LinuxSLL2|Payload
 0ca1f3dd7b2e7101 113 LinuxSLL|Payload
 7cdb917b05482741 108 Loopback|Payload
 1655f0ef6f202ada 108 Loopback|Payload
-1422c2751a8e5310 105 802.11|LLC|Payload
+1422c2751a8e5310 105 802.11|Payload
 36601429a5b07df6 105 802.11|Payload
 d0b9c1b41085e37a 276 LinuxSLL2|Payload
 baaa9c528e7ee5c4 108 Loopback|Payload
@@ -670,7 +670,7 @@ c3ad9adeb0ace03f 1 Ethernet|Payload
 d8510920c82abb86 113 LinuxSLL|Payload
 622b12971bfdf77d 127 DecodeFailure @ !Radiotap
 f573e6f2a8d86a0e 117 PFLog|Payload
-d3c6467a76c1ef0b 105 802.11|DecodeFailure @ 802.11|!LLC
+d3c6467a76c1ef0b 105 802.11|Payload
 278b5a4f43a55924 0 Loopback|Payload
 1a81104537d280d6 108 Loopback|Payload
 712de4d17e0895aa 0 Loopback|Payload
@@ -773,7 +773,7 @@ a1ce98bb213f734c 127 DecodeFailure @ !Radiotap
 1051b5c6bb2aeaff 105 802.11|Payload
 d06ae7c0790b8944 0 Loopback|Payload
 9378fd052c202ea5 1 Ethernet|Payload
-5cd3274e140724a8 105 802.11|DecodeFailure @ 802.11|!LLC
+5cd3274e140724a8 105 802.11|Payload
 50f081fdba606c84 113 LinuxSLL|Payload
 8c9ae30e8895852a 108 Loopback|Payload
 27ae660ea46b6377 1 Ethernet|Payload
@@ -967,7 +967,7 @@ c49a243029e51026 117 DecodeFailure @ !PFLog
 05bd4c0cbf065fd2 117 DecodeFailure @ !PFLog
 f8f928e390236990 1 Ethernet|Payload
 17decfe06cf8186c 0 Loopback|Payload
-96f93b8cc1a65dce 105 802.11|LLC|Payload
+96f93b8cc1a65dce 105 802.11|Payload
 74c4f806eb21adf6 276 LinuxSLL2|Payload
 3a11babb8357bfad 117 DecodeFailure @ !PFLog
 13938314c7769cbc 113 LinuxSLL|Payload
@@ -1045,7 +1045,7 @@ c2d76b39a527693d 117 DecodeFailure @ !PFLog
 9db3a7b507a01100 105 802.11|Payload
 0c2955e3ee469c33 12 DecodeFailure @ !RawIP
 9cf13fc7556d1f39 105 802.11
-b944df5cc48bd821 105 802.11|LLC|Payload
+b944df5cc48bd821 105 802.11|Payload
 cd0ea55e014d37ed 12 DecodeFailure @ !RawIP
 53d7dceb723ef2ad 0 Loopback|Payload
 105769498bbbccd3 1 Ethernet|Payload
@@ -1291,7 +1291,7 @@ fb2aef33f1961976 1 Ethernet|Payload
 089c4407b545986a 105 DecodeFailure @ !802.11
 a055093105be6491 12 DecodeFailure @ !RawIP
 4b8ab88a09082754 276 DecodeFailure @ !LinuxSLL2
-030a2dc9f093f36e 105 802.11|LLC|Payload
+030a2dc9f093f36e 105 802.11|Payload
 2de2278c500e2e69 127 DecodeFailure @ !Radiotap
 5f11d6f9709db814 276 DecodeFailure @ !LinuxSLL2
 8d2ebf284ae73ebb 276 LinuxSLL2|Payload
@@ -1375,7 +1375,7 @@ a6d821016dd8232a 117 DecodeFailure @ !PFLog
 64e25d0760ff724b 127 DecodeFailure @ !Radiotap
 0fc33cdb8350ed4a 127 DecodeFailure @ !Radiotap
 d4cdef6adb17eead 0 Loopback|Payload
-6cfbab2d601f149c 105 802.11|LLC|Payload
+6cfbab2d601f149c 105 802.11|Payload
 b455252b44058216 1 Ethernet|Payload
 7c1f53fe765fe882 105 802.11|Payload
 77a83964a7faf3f2 1 DecodeFailure @ !Ethernet

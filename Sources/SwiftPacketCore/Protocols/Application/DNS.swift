@@ -629,7 +629,8 @@ public struct DNSDecoder: LayerDecoder {
                     offset = pointer
                 } else if kind == 0 {
                     totalWireLength += 1 + length
-                    guard totalWireLength <= 255 else {
+                    // The root label, not counted here, takes the last octet.
+                    guard totalWireLength <= 254 else {
                         throw DecodingError.malformed("DNS name exceeds 255 octets")
                     }
                     let start = offset + 1
@@ -705,7 +706,7 @@ extension DNS: SerializableLayer {
         writer.writeUInt16(UInt16(truncatingIfNeeded: authorities.count))
         writer.writeUInt16(UInt16(truncatingIfNeeded: additionals.count))
 
-        func writeName(_ name: String) {
+        func writeName(_ name: String, to writer: inout ByteWriter) {
             if !name.isEmpty {
                 for label in name.split(separator: ".") {
                     let bytes = Data(label.utf8.prefix(63))
@@ -716,19 +717,56 @@ extension DNS: SerializableLayer {
             writer.writeUInt8(0)
         }
 
+        /// The record's RDATA with compressed names written out: a pointer is
+        /// an offset into the message the record was decoded from.
+        func uncompressedRDATA(of record: DNSResourceRecord) -> Data {
+            let rdata = record.rdata
+            var names: [String] = []
+            var offset = rdata.startIndex
+            if let name = record.targetName {
+                names = [name]
+            } else if let mx = record.mx {
+                names = [mx.exchange]
+                offset += 2
+            } else if let srv = record.srv {
+                names = [srv.target]
+                offset += 6
+            } else if let soa = record.soa {
+                names = [soa.primaryNameServer, soa.responsibleMailbox]
+            }
+            guard !names.isEmpty else { return rdata }
+
+            var result = ByteWriter(capacity: 64)
+            result.writeBytes(rdata[..<offset])
+            for name in names {
+                let start = offset
+                while (1..<0x40).contains(rdata[offset]) { offset += 1 + Int(rdata[offset]) }
+                if rdata[offset] == 0 {
+                    offset += 1
+                    result.writeBytes(rdata[start..<offset])
+                } else {
+                    offset += 2
+                    writeName(name, to: &result)
+                }
+            }
+            result.writeBytes(rdata[offset...])
+            return result.data
+        }
+
         for q in questions {
-            writeName(q.name)
+            writeName(q.name, to: &writer)
             writer.writeUInt16(q.type)
             writer.writeUInt16(q.recordClass)
         }
         for section in [answers, authorities, additionals] {
             for rr in section {
-                writeName(rr.name)
+                let rdata = uncompressedRDATA(of: rr)
+                writeName(rr.name, to: &writer)
                 writer.writeUInt16(rr.type)
                 writer.writeUInt16(rr.recordClass)
                 writer.writeUInt32(rr.ttl)
-                writer.writeUInt16(UInt16(truncatingIfNeeded: rr.rdata.count))
-                writer.writeBytes(rr.rdata)
+                writer.writeUInt16(UInt16(truncatingIfNeeded: rdata.count))
+                writer.writeBytes(rdata)
             }
         }
         buffer.prepend(writer.data)

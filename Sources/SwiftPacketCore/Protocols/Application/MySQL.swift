@@ -87,8 +87,17 @@ public struct MySQLPacket: Sendable, Equatable {
                     capabilities: capabilities, maxPacketSize: maxPacketSize,
                     username: username, database: nil, authPluginName: nil)
             }
-            let first = Int(payload[b + pos])
-            pos += 1 + (first < 251 ? first : 0)
+            // Length-encoded integer: up to 250 in one byte, or a marker
+            // followed by 2, 3, or 8 little-endian bytes.
+            let first = payload[b + pos]
+            pos += 1
+            var authLen = first < 251 ? UInt64(first) : 0
+            let extraBytes = [0xFC: 2, 0xFD: 3, 0xFE: 8][first] ?? 0
+            for i in 0..<min(extraBytes, payload.count - pos) {
+                authLen |= UInt64(payload[b + pos + i]) << UInt64(8 * i)
+            }
+            pos += extraBytes
+            pos = authLen > UInt64(max(0, payload.count - pos)) ? payload.count : pos + Int(authLen)
         } else if (capabilities & 0x0000_8000) != 0 {  // CLIENT_SECURE_CONNECTION
             guard pos < payload.count else {
                 return MySQLHandshakeResponse(

@@ -145,11 +145,11 @@ public struct VRRPDecoder: LayerDecoder {
         var ipv6Addresses: [IPv6Address] = []
         switch family {
         case .ipv4:
-            for _ in 0..<min(addressCount, 64) {
+            for _ in 0..<addressCount {
                 addresses.append(try reader.readIPv4Address())
             }
         case .ipv6:
-            for _ in 0..<min(addressCount, 64) {
+            for _ in 0..<addressCount {
                 ipv6Addresses.append(try reader.readIPv6Address())
             }
         }

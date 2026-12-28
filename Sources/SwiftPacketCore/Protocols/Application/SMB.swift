@@ -55,7 +55,10 @@ public struct SMB2Message: Sendable, Equatable {
     public let flags: UInt32
     public let nextCommandOffset: UInt32
     public let messageID: UInt64
+    /// Zero for asynchronous messages, which carry an ``asyncID`` instead.
     public let treeID: UInt32
+    /// The AsyncId, if `SMB2_FLAGS_ASYNC_COMMAND` (bit 1) is set.
+    public let asyncID: UInt64?
     public let sessionID: UInt64
     public let signature: Data
     public let body: SMB2Body
@@ -125,6 +128,7 @@ public struct SMB2Message: Sendable, Equatable {
             let flags = u32LE(16),
             let nextCmd = u32LE(20),
             let msgID = u64LE(24),
+            let asyncID = u64LE(32),
             let treeID = u32LE(36),
             let sessionID = u64LE(40)
         else { return nil }
@@ -132,6 +136,7 @@ public struct SMB2Message: Sendable, Equatable {
         let sig = Data(smb[(base + 48)..<(base + 64)])
         let command = SMB2Command(rawValue: cmdRaw)
         let isResponse = (flags & 0x0000_0001) != 0
+        let isAsync = (flags & 0x0000_0002) != 0
         let msgEnd: Int
         if nextCmd > 0 && Int(nextCmd) >= 64 && Int(nextCmd) <= smb.count {
             msgEnd = Int(nextCmd)
@@ -154,7 +159,8 @@ public struct SMB2Message: Sendable, Equatable {
             flags: flags,
             nextCommandOffset: nextCmd,
             messageID: msgID,
-            treeID: treeID,
+            treeID: isAsync ? 0 : treeID,
+            asyncID: isAsync ? asyncID : nil,
             sessionID: sessionID,
             signature: sig,
             body: body)

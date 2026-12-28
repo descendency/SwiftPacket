@@ -24,13 +24,15 @@ import SwiftPacketCore
 ///   microseconds instead of waiting out libpcap's read timeout, in addition to
 ///   calling `pcap_breakloop`. The handle is put in non-blocking mode, so reads
 ///   drain libpcap's buffer directly and `poll` runs only once it is empty.
+/// - Other calls on the handle run on the same queue. They wake a read that is
+///   waiting for traffic, which lines up again behind them (``CaptureQueue``).
 /// - Closing happens once, either after the read loop ends or in `deinit`.
 ///   Because each queued read block retains `self`, `deinit` cannot run while a
 ///   read is in flight, so closing never races a read.
 final class PcapEngine: CaptureEngine, @unchecked Sendable {
     private let handle: OpaquePointer
     private let isLive: Bool
-    private let queue: DispatchQueue
+    private let queue: CaptureQueue
     private let lock = NSLock()
     private var closed = false
     private var stopRequested = false
@@ -65,7 +67,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         self._linkType = LinkType(rawValue: pcap_datalink(handle))
         self.nanosecondTimestamps =
             pcap_get_tstamp_precision(handle) == PCAP_TSTAMP_PRECISION_NANO
-        self.queue = DispatchQueue(label: "com.swiftpacket.capture")
+        self.queue = CaptureQueue(label: "com.swiftpacket.capture")
 
         var nonBlocking = false
         var wakePipe: WakePipe?
@@ -86,7 +88,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         }
         self.nonBlocking = nonBlocking
         self.wakePipe = wakePipe
-        queue.setSpecific(key: queueKey, value: ObjectIdentifier(self))
+        queue.dispatchQueue.setSpecific(key: queueKey, value: ObjectIdentifier(self))
     }
 
     // Read state confined to `queue`, like the handle itself.
@@ -121,11 +123,11 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     func close() {
         requestStop()
         if DispatchQueue.getSpecific(key: queueKey) == ObjectIdentifier(self) {
-            queue.async { [self] in closeOnQueue() }
+            queue.dispatchQueue.async { [self] in closeOnQueue() }
             return
         }
         let closing = DispatchWorkItem { [self] in closeOnQueue() }
-        queue.async(execute: closing)
+        queue.dispatchQueue.async(execute: closing)
         if isLive {
             closing.wait()
         } else {
@@ -138,7 +140,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     func unread(_ packets: [CapturedPacket]) {
         // Asynchronous (this runs in an iterator's `deinit`), and still ahead
         // of any later read, because the queue is serial.
-        queue.async { [self] in
+        queue.dispatchQueue.async { [self] in
             if !shouldStop { returned.putBack(packets) }
         }
     }
@@ -165,7 +167,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// reads only yield matching packets. Runs on the private queue, serialized
     /// with reads.
     func setFilter(_ expression: String, optimize: Bool = true) throws {
-        try queue.sync {
+        try queue.sync(waking: wakeRead) {
             guard !isClosed else { throw PcapError.handleClosed }
             var program = bpf_program()
             let compiled = PcapCompileLock.withLock {
@@ -196,7 +198,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
 
     /// Restricts captured packets to incoming, outgoing, or both directions.
     func setDirection(_ direction: CaptureDirection) throws {
-        try queue.sync {
+        try queue.sync(waking: wakeRead) {
             guard !isClosed else { throw PcapError.handleClosed }
             let cDirection: pcap_direction_t
             switch direction {
@@ -215,7 +217,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
 
     /// Lists the link-layer header types supported by this capture handle.
     func availableDatalinks() throws -> [LinkType] {
-        try queue.sync {
+        try queue.sync(waking: wakeRead) {
             guard !isClosed else { throw PcapError.handleClosed }
             var list: UnsafeMutablePointer<Int32>?
             let count = pcap_list_datalinks(handle, &list)
@@ -237,7 +239,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// Switches the handle's link-layer header type (for example, to
     /// `.ieee80211Radio` on a monitor-mode wireless interface).
     func setDatalink(_ newLinkType: LinkType) throws {
-        try queue.sync {
+        try queue.sync(waking: wakeRead) {
             guard !isClosed else { throw PcapError.handleClosed }
             let status = pcap_set_datalink(handle, newLinkType.rawValue)
             guard status == 0 else {
@@ -254,7 +256,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// Reads the handle's cumulative capture counters via `pcap_stats`.
     /// Only valid on live captures — libpcap returns an error for savefiles.
     func statistics() throws -> CaptureStatistics {
-        try queue.sync {
+        try queue.sync(waking: wakeRead) {
             guard !isClosed else { throw PcapError.handleClosed }
             var stat = pcap_stat()
             let status = pcap_stats(handle, &stat)
@@ -275,7 +277,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     /// Injects a raw frame via `pcap_inject`. Serialized with reads.
     /// - Returns: the number of bytes written.
     func inject(_ data: Data) throws -> Int {
-        try queue.sync {
+        try queue.sync(waking: wakeRead) {
             guard !isClosed else { throw PcapError.handleClosed }
             var emptySentinel: UInt8 = 0
             let written: Int32
@@ -303,13 +305,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     func next() async throws -> CapturedPacket? {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                queue.async { [self] in
-                    do {
-                        continuation.resume(returning: try readOne())
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
+                queue.read(continuation) { [self] in try readOne() }
             }
         } onCancel: {
             requestStop()
@@ -323,13 +319,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         let limit = max(1, maxCount)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                queue.async { [self] in
-                    do {
-                        continuation.resume(returning: try readBatch(maxCount: limit))
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
+                queue.read(continuation) { [self] in try readBatch(maxCount: limit) }
             }
         } onCancel: {
             requestStop()
@@ -344,13 +334,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     ) async throws -> R? {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                queue.async { [self] in
-                    do {
-                        continuation.resume(returning: try readOneBorrowed(body))
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
+                queue.read(continuation) { [self] in try readOneBorrowed(body) }
             }
         } onCancel: {
             requestStop()
@@ -369,7 +353,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
             _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
         ) async throws -> Int {
             try await BorrowedBatch.run(
-                on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
+                on: queue.dispatchQueue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
         }
     #else
         func forEachBorrowedPacket<State: Sendable>(
@@ -378,9 +362,12 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
             _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout State) throws -> Void
         ) async throws -> Int {
             try await BorrowedBatch.run(
-                on: queue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
+                on: queue.dispatchQueue, state: &state, onCancel: stopHandler, borrowedWork(maxCount, body))
         }
     #endif
+
+    /// Ends the wait of a read, which then lets other work go first.
+    private func wakeRead() { wakePipe?.wake() }
 
     private var stopHandler: @Sendable () -> Void {
         { [self] in requestStop() }
@@ -450,14 +437,17 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
         _ = withUnsafeMutablePointer(to: &fds) { pair in
             pair.withMemoryRebound(to: pollfd.self, capacity: 2) { poll($0, 2, 50) }
         }
+        if fds.1.revents != 0 { wakePipe.drain() }
         return !shouldStop
     }
 
     /// Handles a read that produced no packet (`pcap_next_ex`/`pcap_dispatch`
     /// returning 0): a non-blocking handle waits for traffic; a blocking one
     /// already waited out its timeout inside libpcap. Returns `false` to stop.
-    private func idle() -> Bool {
-        nonBlocking ? waitForTraffic() : !shouldStop
+    private func idle() throws -> Bool {
+        guard nonBlocking ? waitForTraffic() : !shouldStop else { return false }
+        try queue.giveWay()
+        return true
     }
 
     // The read loops below run only on `queue`, the same queue `setDatalink`
@@ -487,7 +477,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                     linkType: _linkType
                 )
             case 0:  // nothing buffered (non-blocking) or live timeout: wait
-                if !idle() { return nil }
+                if try !idle() { return nil }
             case -2:  // PCAP_ERROR_BREAK: end of a savefile, or pcap_breakloop
                 return nil
             default:  // -1 PCAP_ERROR and anything else
@@ -524,7 +514,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                 )
                 return try body(view)
             case 0:
-                if !waiting || !idle() { return nil }
+                if try !waiting || !idle() { return nil }
             case -2:
                 return nil
             default:
@@ -564,7 +554,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                     return collector.packets
                 }
                 // Nothing buffered yet: wait until packets arrive or we're stopped.
-                if !idle() { return nil }
+                if try !idle() { return nil }
                 continue
             }
             if status == -2 {  // PCAP_ERROR_BREAK
