@@ -4,6 +4,38 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] — 2026-12-27
+
+Makes TCP reassembly three to five times faster and fixes 12 bugs in capture file reading and writing.
+
+### Fixed
+
+- `CaptureFileReader`: after a cut-off or damaged record, `packets()`, `packetBatches` and repeated `forEachBorrowedPacket` calls went on reading from the middle of it and returned packets that were never captured. The file now ends there.
+- `CaptureFileReader`: reading pcapng metadata (such as `interfaceDescriptions`) inside a borrowed read could deadlock with another thread asking for it at the same moment.
+- pcapng: `if_tsoffset` was ignored, so an interface that uses it had all its times off by that offset.
+- `packetBatches(maxCount:)` crashed for very large values such as `.max`.
+- `CaptureFileReader.linkType` said Ethernet when any other block came before the first interface block.
+- pcapng: packets in the obsolete Packet Block, which old files have, were skipped without notice.
+- `PcapFileReader`: times after January 2038 in classic pcap files came out before 1970.
+- `PcapFileReader.close()` waited forever while a read was waiting on a pipe. It now returns within half a second.
+- `CaptureFileWriter`: more than 64 KB of names for one address, or an interface name that long, corrupted the block. Names now go into as many records as they need. A comment that is too long is cut between characters, not inside one.
+- `LinkType`: on Apple platforms PFSYNC files got a different link type from each reader, and `CaptureFileWriter` wrote the wrong number for them.
+- `CaptureStatistics.dropRate` counted dropped packets twice, so half of all packets dropped was reported as a third.
+- The documentation said an iterator ends at once after `close()`. It first delivers what it had read ahead, at most 63 packets.
+
+### Added
+
+- `stage-bench` times every stage of the pipeline on its own, then the whole pipeline built up one stage at a time over a realistic mix of traffic.
+
+### Performance
+
+Measured on one Mac (M4 Pro), release build, 0.5.0 → 0.5.1:
+
+- TCP reassembly looks each stream up once per segment instead of three times and changes it in place: 239 → 83 ns per segment in order, 384 → 74 ns with 4,096 flows. `TCPConnectionAssembler` with 4,096 flows: 965 → 236 ns.
+- `Flow` and `ConnectionKey` hash their addresses and ports as whole words, so updating a flow table takes about 30% less time.
+- `IPDefragmenter` no longer allocates to look a fragment up: 496 → 422 ns per fragment.
+- Reading, decoding and recovering HTTP, TLS and SSH from mixed traffic: 2,240 → 1,820 ns per packet.
+
 ## [0.5.0] — 2026-12-27
 
 Makes `Packet.decode` faster, especially on several threads, and adds `StreamAssembler`, which recovers HTTP, TLS and SSH from one pass over the TCP streams. Existing APIs are unchanged.

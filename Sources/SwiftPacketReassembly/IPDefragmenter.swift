@@ -306,9 +306,11 @@ extension IPDefragmenter {
     /// the packet's bytes, except for a `DecodedStack` with
     /// ``PacketBufferOwnership/borrowed`` bytes, which are copied.
     public struct Engine: Sendable {
+        /// An IPv4 address is held in the low bits of an IPv6 one; `isIPv6`
+        /// tells the two apart.
         fileprivate struct Key: Hashable, Sendable {
-            let source: [UInt8]
-            let destination: [UInt8]
+            let source: IPv6Address
+            let destination: IPv6Address
             let identification: UInt32
             let proto: UInt8
             let isIPv6: Bool
@@ -462,8 +464,8 @@ extension IPDefragmenter {
 
         private mutating func handleIPv4(_ ipv4: IPv4, now: Int64, copy: Bool) -> CoreResult {
             let key = Key(
-                source: ipv4.sourceAddress.octets,
-                destination: ipv4.destinationAddress.octets,
+                source: IPv6Address(high: 0, low: UInt64(ipv4.sourceAddress.rawValue)),
+                destination: IPv6Address(high: 0, low: UInt64(ipv4.destinationAddress.rawValue)),
                 identification: UInt32(ipv4.identification),
                 proto: ipv4.proto.rawValue,
                 isIPv6: false)
@@ -505,8 +507,8 @@ extension IPDefragmenter {
 
         private mutating func handleIPv6(_ ipv6: IPv6, _ fragment: IPv6Fragment, now: Int64, copy: Bool) -> CoreResult {
             let key = Key(
-                source: ipv6.sourceAddress.bytes,
-                destination: ipv6.destinationAddress.bytes,
+                source: ipv6.sourceAddress,
+                destination: ipv6.destinationAddress,
                 identification: fragment.identification,
                 proto: fragment.nextHeader.rawValue,
                 isIPv6: true)
@@ -559,8 +561,9 @@ extension IPDefragmenter {
             // Take the datagram out of the table (rather than copying it) so its
             // `pieces` array is uniquely referenced and appends happen in place.
             // Every path below either writes it back or intentionally drops it.
+            let known = datagrams.slot(for: key)
             var datagram =
-                datagrams.take(key)
+                known.map { datagrams.remove(at: $0) }
                 ?? Datagram(
                     lastActivity: now, headerTemplate: copy ? Data(headerTemplate) : headerTemplate,
                     finalProtocol: finalProtocol)
@@ -595,7 +598,7 @@ extension IPDefragmenter {
                 return .complete(bytes, isIPv6: key.isIPv6)
             }
 
-            datagrams.append(key, datagram)
+            datagrams.insert(key, datagram)
             while datagrams.count > configuration.maximumDatagrams {
                 datagrams.removeOldest()
             }
@@ -666,10 +669,10 @@ extension IPDefragmenter {
         /// one.
         private mutating func evictStale(now: Int64) {
             let timeout = timeoutNanoseconds
-            while let idle = datagrams.withOldest({ _, datagram in
-                ReassemblyClock.isIdle(last: datagram.lastActivity, now: now, timeout: timeout)
-            }), idle {
-                datagrams.removeOldest()
+            while let slot = datagrams.oldest,
+                ReassemblyClock.isIdle(last: datagrams[slot].lastActivity, now: now, timeout: timeout)
+            {
+                datagrams.remove(at: slot)
             }
         }
     }

@@ -21,7 +21,7 @@ public struct Endpoint: Hashable, Sendable, CustomStringConvertible {
     /// Inline fixed-width storage so standard MAC/IPv4/IPv6/port endpoints
     /// never allocate on the heap. Arbitrary-length custom endpoints fall back
     /// to `.other`.
-    private enum Storage: Hashable, Sendable {
+    fileprivate enum Storage: Hashable, Sendable {
         case mac(MACAddress)
         case ipv4(IPv4Address)
         case ipv6(IPv6Address)
@@ -29,7 +29,16 @@ public struct Endpoint: Hashable, Sendable, CustomStringConvertible {
         case other(Kind, [UInt8])
     }
 
-    private let storage: Storage
+    fileprivate let storage: Storage
+
+    public static func == (lhs: Endpoint, rhs: Endpoint) -> Bool {
+        switch (lhs.storage, rhs.storage) {
+        case let (.ipv4(a), .ipv4(b)): return a == b
+        case let (.port(a), .port(b)): return a == b
+        case let (.ipv6(a), .ipv6(b)): return a == b
+        default: return lhs.storage == rhs.storage
+        }
+    }
 
     public var kind: Kind {
         switch storage {
@@ -143,6 +152,34 @@ public struct Flow: Hashable, Sendable, CustomStringConvertible {
         self.destination = destination
     }
 
+    /// Address and port pairs are hashed as whole words, which costs far less
+    /// than hashing each field and enum tag: flow tables hash one of these for
+    /// every packet.
+    public func hash(into hasher: inout Hasher) {
+        switch (source.storage, destination.storage) {
+        case let (.ipv4(from), .ipv4(to)):
+            hasher.combine(UInt64(from.rawValue) << 32 | UInt64(to.rawValue))
+        case let (.ipv6(from), .ipv6(to)):
+            hasher.combine(from.high)
+            hasher.combine(from.low)
+            hasher.combine(to.high)
+            hasher.combine(to.low)
+        default:
+            if let ports {
+                hasher.combine(UInt64(ports))
+            } else {
+                hasher.combine(source.storage)
+                hasher.combine(destination.storage)
+            }
+        }
+    }
+
+    /// Both ports of a transport flow, source first.
+    fileprivate var ports: UInt32? {
+        guard case let .port(from) = source.storage, case let .port(to) = destination.storage else { return nil }
+        return UInt32(from) << 16 | UInt32(to)
+    }
+
     /// The same conversation with source and destination swapped.
     public var reversed: Flow {
         Flow(source: destination, destination: source)
@@ -193,6 +230,20 @@ public struct ConnectionKey: Hashable, Sendable, CustomStringConvertible {
         self.network = flip ? network.reversed : network
         self.transport = flip ? transport?.reversed : transport
         self.proto = proto
+    }
+
+    /// Hashes the ports and protocol as one word (see ``Flow/hash(into:)``).
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(network)
+        let tail = UInt64(proto.map { 0x100 | UInt16($0.rawValue) } ?? 0) << 32
+        if let transport {
+            if let ports = transport.ports {
+                hasher.combine(tail | UInt64(ports))
+                return
+            }
+            hasher.combine(transport)
+        }
+        hasher.combine(tail)
     }
 
     public var description: String {

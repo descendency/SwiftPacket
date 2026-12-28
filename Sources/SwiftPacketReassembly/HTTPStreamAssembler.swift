@@ -355,10 +355,10 @@ extension HTTPStreamAssembler {
             states = states.filter {
                 !ReassemblyClock.isIdle(last: $0.value.lastActivity, now: now, timeout: timeout)
             }
-            while let idle = unanswered.withOldest({ _, requests in
-                ReassemblyClock.isIdle(last: requests.lastActivity, now: now, timeout: timeout)
-            }), idle {
-                unanswered.removeOldest()
+            while let slot = unanswered.oldest,
+                ReassemblyClock.isIdle(last: unanswered[slot].lastActivity, now: now, timeout: timeout)
+            {
+                unanswered.remove(at: slot)
             }
         }
 

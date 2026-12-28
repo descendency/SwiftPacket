@@ -328,6 +328,16 @@ public final class CaptureFileWriter: @unchecked Sendable {
         out.appendPadding(since: start)
     }
 
+    /// `text` in UTF-8, cut at a character boundary if need be: option
+    /// lengths are 16-bit, and one that is too long would wrap.
+    private static func optionText(_ text: String) -> Substring.UTF8View {
+        let limit = 65_532
+        guard text.utf8.count > limit else { return text[...].utf8 }
+        var end = text.utf8.index(text.utf8.startIndex, offsetBy: limit)
+        while end.samePosition(in: text.unicodeScalars) == nil { end = text.utf8.index(before: end) }
+        return text[..<end].utf8
+    }
+
     private static func appendInterfaceDescription(
         to out: inout [UInt8], linkType: LinkType, snapshotLength: UInt32,
         precision: TimestampPrecision, name: String?
@@ -337,7 +347,7 @@ public final class CaptureFileWriter: @unchecked Sendable {
             out.appendLittleEndian(UInt16(0))  // reserved
             out.appendLittleEndian(snapshotLength)
             if let name, !name.isEmpty {
-                appendOption(to: &out, code: 2) { $0.append(contentsOf: name.utf8) }  // if_name
+                appendOption(to: &out, code: 2) { $0.append(contentsOf: optionText(name)) }  // if_name
             }
             // if_tsresol (code 9): 6 = 1e-6, 9 = 1e-9.
             appendOption(to: &out, code: 9) { $0.append(precision == .nanosecond ? 9 : 6) }
@@ -364,10 +374,7 @@ public final class CaptureFileWriter: @unchecked Sendable {
 
             let options = out.count
             if let comment = comment ?? packet.info.comment, !comment.isEmpty {
-                // Option lengths are 16-bit; a longer comment is cut, not wrapped.
-                appendOption(to: &out, code: 1) {  // opt_comment
-                    $0.append(contentsOf: comment.utf8.prefix(65_532))
-                }
+                appendOption(to: &out, code: 1) { $0.append(contentsOf: optionText(comment)) }  // opt_comment
             }
             if let direction = packet.info.direction {
                 // epb_flags (code 2): bits 0-1 are 1 = inbound, 2 = outbound.
@@ -382,19 +389,29 @@ public final class CaptureFileWriter: @unchecked Sendable {
     private static func appendNameResolution(to out: inout [UInt8], _ records: [PcapNGNameRecord]) {
         appendBlock(to: &out, type: 0x0000_0004) { out in
             for record in records {
-                // A record is laid out like an option.
+                // A record is laid out like an option, so its length is 16-bit
+                // too: names that do not fit go in more records for the same
+                // address. (No real name is that long by itself; one that is
+                // cannot be stored.)
                 let fields: (type: UInt16, address: [UInt8], names: [String])
                 switch record {
                 case .ipv4(let address, let names): fields = (1, Array(address.bytes), names)
                 case .ipv6(let address, let names): fields = (2, Array(address.bytes), names)
                 }
-                appendOption(to: &out, code: fields.type) { out in
-                    out.append(contentsOf: fields.address)
-                    for name in fields.names {
-                        out.append(contentsOf: name.utf8)
-                        out.append(0)
+                let room = 65_535 - fields.address.count
+                var rest = fields.names.filter { $0.utf8.count < room }[...]
+                repeat {
+                    appendOption(to: &out, code: fields.type) { out in
+                        out.append(contentsOf: fields.address)
+                        var used = 0
+                        while let name = rest.first, used + name.utf8.count + 1 <= room {
+                            out.append(contentsOf: name.utf8)
+                            out.append(0)
+                            used += name.utf8.count + 1
+                            rest.removeFirst()
+                        }
                     }
-                }
+                } while !rest.isEmpty
             }
             out.appendLittleEndian(UInt32(0))  // nrb_record_end
         }

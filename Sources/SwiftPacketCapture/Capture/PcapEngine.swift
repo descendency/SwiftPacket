@@ -124,7 +124,15 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
             queue.async { [self] in closeOnQueue() }
             return
         }
-        queue.sync { closeOnQueue() }
+        let closing = DispatchWorkItem { [self] in closeOnQueue() }
+        queue.async(execute: closing)
+        if isLive {
+            closing.wait()
+        } else {
+            // A read of a pipe cannot be interrupted while it waits for the
+            // writer. Leave the handle to be closed once that read returns.
+            _ = closing.wait(timeout: .now() + .milliseconds(500))
+        }
     }
 
     func unread(_ packets: [CapturedPacket]) {
@@ -475,7 +483,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                 let bytes = Data(bytes: dataPtr, count: Int(header.caplen))
                 return CapturedPacket(
                     data: bytes,
-                    info: CaptureInfo(header, nanosecondPrecision: nanosecondTimestamps),
+                    info: CaptureInfo(header, nanosecondPrecision: nanosecondTimestamps, isSavefile: !isLive),
                     linkType: _linkType
                 )
             case 0:  // nothing buffered (non-blocking) or live timeout: wait
@@ -511,7 +519,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
                 let buf = UnsafeBufferPointer(start: dataPtr, count: Int(header.caplen))
                 let view = BorrowedPacketView(
                     buffer: buf,
-                    info: CaptureInfo(header, nanosecondPrecision: nanosecondTimestamps),
+                    info: CaptureInfo(header, nanosecondPrecision: nanosecondTimestamps, isSavefile: !isLive),
                     linkType: _linkType
                 )
                 return try body(view)
@@ -528,7 +536,7 @@ final class PcapEngine: CaptureEngine, @unchecked Sendable {
     private func readBatch(maxCount: Int) throws -> [CapturedPacket]? {
         let collector = PcapBatchCollector(
             capacity: min(maxCount, 256), linkType: _linkType,
-            nanosecondTimestamps: nanosecondTimestamps)
+            nanosecondTimestamps: nanosecondTimestamps, isSavefile: !isLive)
         let cnt = Int32(min(maxCount, Int(Int32.max)))
 
         while true {
@@ -596,8 +604,10 @@ private final class PcapBatchCollector {
     var packets: [CapturedPacket] = []
     let linkType: LinkType
     let nanosecondTimestamps: Bool
+    let isSavefile: Bool
 
-    init(capacity: Int, linkType: LinkType, nanosecondTimestamps: Bool) {
+    init(capacity: Int, linkType: LinkType, nanosecondTimestamps: Bool, isSavefile: Bool) {
+        self.isSavefile = isSavefile
         self.linkType = linkType
         self.nanosecondTimestamps = nanosecondTimestamps
         self.packets.reserveCapacity(capacity)
@@ -618,7 +628,7 @@ private func pcapBatchCallback(
     collector.packets.append(
         CapturedPacket(
             data: bytes,
-            info: CaptureInfo(header, nanosecondPrecision: collector.nanosecondTimestamps),
+            info: CaptureInfo(header, nanosecondPrecision: collector.nanosecondTimestamps, isSavefile: collector.isSavefile),
             linkType: collector.linkType
         ))
 }

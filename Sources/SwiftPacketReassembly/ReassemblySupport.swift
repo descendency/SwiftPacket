@@ -168,11 +168,14 @@ struct ReassemblyClock: Sendable {
 /// (an intrusive doubly linked list over a slab of nodes), so the oldest
 /// entry can be found and removed in O(1).
 ///
-/// Engines use it as "ordered by last activity": every touch is a ``take(_:)``
-/// followed by ``append(_:_:)``, which moves the entry to the newest end, and
-/// because an engine's clock never goes backwards the list order is also the
-/// order of the entries' last-activity times. Cap eviction is then O(1) and an
-/// idle sweep stops at the first entry that is still active.
+/// Engines use it as "ordered by last activity": every use of an entry is a
+/// ``touch(_:)``, which moves it to the newest end, and because an engine's
+/// clock never goes backwards the list order is also the order of the entries'
+/// last-activity times. Cap eviction is then O(1) and an idle sweep stops at
+/// the first entry that is still active.
+///
+/// An entry keeps its slot until it is removed, so one hash lookup
+/// (``slot(for:)``) is enough to read, change in place and touch it.
 struct LRUTable<Key: Hashable, Value> {
     fileprivate struct Node {
         var key: Key?
@@ -198,6 +201,50 @@ struct LRUTable<Key: Hashable, Value> {
         return nodes[slot].value
     }
 
+    /// Where the entry for `key` is, valid until that entry is removed.
+    @inline(__always)
+    func slot(for key: Key) -> Int? { slots[key] }
+
+    /// The value in an occupied slot. Changes happen in place.
+    subscript(slot: Int) -> Value {
+        @inline(__always) _read { yield nodes[slot].value! }
+        @inline(__always) _modify { yield &nodes[slot].value! }
+    }
+
+    /// The key in an occupied slot.
+    func key(at slot: Int) -> Key { nodes[slot].key! }
+
+    /// Makes the entry in `slot` the newest.
+    mutating func touch(_ slot: Int) {
+        if slot == newestSlot { return }
+        unlink(slot)
+        link(slot)
+    }
+
+    /// Inserts an entry for a key that has none, as the newest.
+    @discardableResult
+    mutating func insert(_ key: Key, _ value: Value) -> Int {
+        let node = Node(key: key, value: value, older: -1, newer: -1)
+        let slot: Int
+        if let free = freeSlots.popLast() {
+            slot = free
+            nodes[slot] = node
+        } else {
+            slot = nodes.count
+            nodes.append(node)
+        }
+        link(slot)
+        slots[key] = slot
+        return slot
+    }
+
+    /// Removes the entry in `slot` and returns its value.
+    @discardableResult
+    mutating func remove(at slot: Int) -> Value {
+        slots.removeValue(forKey: nodes[slot].key!)
+        return release(slot)!
+    }
+
     /// Removes `key` and returns its value (uniquely referenced, so it can be
     /// mutated in place and appended back).
     mutating func take(_ key: Key) -> Value? {
@@ -209,26 +256,11 @@ struct LRUTable<Key: Hashable, Value> {
     /// existing entry for `key`.
     mutating func append(_ key: Key, _ value: Value) {
         if let existing = slots.removeValue(forKey: key) { _ = release(existing) }
-        let node = Node(key: key, value: value, older: newestSlot, newer: -1)
-        let slot: Int
-        if let free = freeSlots.popLast() {
-            slot = free
-            nodes[slot] = node
-        } else {
-            slot = nodes.count
-            nodes.append(node)
-        }
-        if newestSlot >= 0 { nodes[newestSlot].newer = slot } else { oldestSlot = slot }
-        newestSlot = slot
-        slots[key] = slot
+        insert(key, value)
     }
 
-    /// Applies `body` to the oldest entry, if any.
-    func withOldest<R>(_ body: (Key, Value) -> R) -> R? {
-        guard oldestSlot >= 0, let key = nodes[oldestSlot].key, let value = nodes[oldestSlot].value
-        else { return nil }
-        return body(key, value)
-    }
+    /// Where the oldest entry is.
+    var oldest: Int? { oldestSlot >= 0 ? oldestSlot : nil }
 
     /// Removes and returns the oldest entry.
     @discardableResult
@@ -238,16 +270,16 @@ struct LRUTable<Key: Hashable, Value> {
         return (key, release(slot)!)
     }
 
-    /// Every key, oldest first.
-    func keysOldestFirst() -> [Key] {
-        var keys: [Key] = []
-        keys.reserveCapacity(slots.count)
+    /// Every occupied slot, oldest first.
+    func slotsOldestFirst() -> [Int] {
+        var found: [Int] = []
+        found.reserveCapacity(slots.count)
         var slot = oldestSlot
         while slot >= 0 {
-            keys.append(nodes[slot].key!)
+            found.append(slot)
             slot = nodes[slot].newer
         }
-        return keys
+        return found
     }
 
     /// Mutates every value in place, without changing the order.
@@ -268,14 +300,27 @@ struct LRUTable<Key: Hashable, Value> {
     }
 
     private mutating func release(_ slot: Int) -> Value? {
-        let older = nodes[slot].older
-        let newer = nodes[slot].newer
-        if older >= 0 { nodes[older].newer = newer } else { oldestSlot = newer }
-        if newer >= 0 { nodes[newer].older = older } else { newestSlot = older }
+        unlink(slot)
         let value = nodes[slot].value
         nodes[slot] = Node(key: nil, value: nil, older: -1, newer: -1)
         freeSlots.append(slot)
         return value
+    }
+
+    /// Takes `slot` out of the list.
+    private mutating func unlink(_ slot: Int) {
+        let older = nodes[slot].older
+        let newer = nodes[slot].newer
+        if older >= 0 { nodes[older].newer = newer } else { oldestSlot = newer }
+        if newer >= 0 { nodes[newer].older = older } else { newestSlot = older }
+    }
+
+    /// Puts `slot` at the newest end of the list.
+    private mutating func link(_ slot: Int) {
+        nodes[slot].older = newestSlot
+        nodes[slot].newer = -1
+        if newestSlot >= 0 { nodes[newestSlot].newer = slot } else { oldestSlot = slot }
+        newestSlot = slot
     }
 }
 

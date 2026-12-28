@@ -310,7 +310,7 @@ extension TCPReassembler {
         private static let stragglerWindow: UInt32 = 1 << 24
         /// How far before the first captured data a SYN may start and still be
         /// that stream's own, captured late.
-        private static let lateSYNWindow: UInt32 = 1 << 20
+        fileprivate static let lateSYNWindow: UInt32 = 1 << 20
 
         /// The limits and overlap policy this engine was created with.
         public let configuration: Configuration
@@ -463,19 +463,14 @@ extension TCPReassembler {
             return carriesNothingNew && past.magnitude <= Self.stragglerWindow
         }
 
-        /// Whether `tcp` is the SYN of a new connection reusing the addresses
-        /// and ports of a stream still being tracked.
-        func startsNewConnection(_ tcp: TCP, key: TCPStreamKey) -> Bool {
-            guard tcp.syn, !tcp.rst else { return false }
-            guard let stream = streams.peek(key) else { return false }
-            return Self.isNewConnection(tcp, on: stream)
-        }
+        /// Where `key`'s stream is tracked, if it is; valid until it ends. A
+        /// tracked stream is never also a remembered, ended one.
+        func slot(for key: TCPStreamKey) -> Int? { streams.slot(for: key) }
 
-        private static func isNewConnection(_ tcp: TCP, on stream: HalfStream) -> Bool {
-            guard tcp.syn, !tcp.rst, let origin = stream.origin else { return false }
-            let start = tcp.sequenceNumber &+ 1
-            if let known = stream.synSequence { return start != known }
-            return origin &- start > lateSYNWindow
+        /// Whether `tcp` is the SYN of a new connection reusing the addresses
+        /// and ports of the stream tracked in `slot`.
+        func startsNewConnection(_ tcp: TCP, on slot: Int) -> Bool {
+            streams[slot].isEnded(byNewConnection: tcp)
         }
 
         /// Whether `key` ended recently enough to still be remembered.
@@ -486,24 +481,9 @@ extension TCPReassembler {
         mutating func finish(
             _ key: TCPStreamKey, now: Int64, reportingEnd: Bool, into out: inout [TCPSegmentDelivery]
         ) {
-            guard var stream = streams.take(key) else { return }
-            end(&stream, key: key, reportingEnd: reportingEnd, out: &out)
-            remember(key, stream, fallback: 0, now: now)
-        }
-
-        private func end(
-            _ stream: inout HalfStream, key: TCPStreamKey, reportingEnd: Bool,
-            out: inout [TCPSegmentDelivery]
-        ) {
-            skipGap(&stream, key: key, drainAll: true, out: &out)
-            guard !stream.closed else { return }
-            stream.closed = true
-            if reportingEnd {
-                out.append(
-                    TCPSegmentDelivery(
-                        stream: key, data: Data(), sequenceNumber: stream.nextSequence ?? 0,
-                        gapLength: 0, isEnd: true))
-            }
+            guard let slot = streams.slot(for: key) else { return }
+            streams[slot].end(key: key, reportingEnd: reportingEnd, out: &out)
+            remember(key, streams.remove(at: slot), fallback: 0, now: now)
         }
 
         /// Records that `stream` has ended.
@@ -522,32 +502,41 @@ extension TCPReassembler {
             _ tcp: TCP, key: TCPStreamKey, now: Int64, copyRetained: Bool,
             into out: inout [TCPSegmentDelivery]
         ) {
-            // Take the stream out (not a copy) so `buffered` stays uniquely
-            // referenced and is mutated in place; it is written back below
-            // unless it closed.
-            var stream: HalfStream
-            if let tracked = streams.take(key) {
-                stream = tracked
-                if tcp.syn, Self.isNewConnection(tcp, on: stream) {
-                    end(&stream, key: key, reportingEnd: true, out: &out)
-                    stream = HalfStream(lastActivity: now)
+            ingest(tcp, key: key, slot: streams.slot(for: key), now: now, copyRetained: copyRetained, into: &out)
+        }
+
+        /// The same, for a caller that has looked up ``slot(for:)`` already.
+        mutating func ingest(
+            _ tcp: TCP, key: TCPStreamKey, slot: Int?, now: Int64, copyRetained: Bool,
+            into out: inout [TCPSegmentDelivery]
+        ) {
+            if let slot {
+                if tcp.syn, streams[slot].isEnded(byNewConnection: tcp) {
+                    streams[slot].end(key: key, reportingEnd: true, out: &out)
+                    streams[slot] = HalfStream(lastActivity: now)
                 }
-            } else {
-                if isStraggler(tcp, key: key, now: now) { return }
-                if !closed.isEmpty { _ = closed.take(key) }
-                stream = HalfStream(lastActivity: now)
+                streams[slot].lastActivity = now
+                streams[slot].ingest(
+                    tcp, key: key, copyRetained: copyRetained, limits: configuration, out: &out)
+                if streams[slot].isFinished {
+                    remember(key, streams.remove(at: slot), fallback: tcp.sequenceNumber, now: now)
+                } else {
+                    streams.touch(slot)
+                }
+                return
             }
-            stream.lastActivity = now
 
-            ingest(into: &stream, key: key, tcp: tcp, copyRetained: copyRetained, out: &out)
-
-            if stream.closed && stream.buffered.isEmpty {
+            if isStraggler(tcp, key: key, now: now) { return }
+            if !closed.isEmpty { _ = closed.take(key) }
+            var stream = HalfStream(lastActivity: now)
+            stream.ingest(tcp, key: key, copyRetained: copyRetained, limits: configuration, out: &out)
+            if stream.isFinished {
                 remember(key, stream, fallback: tcp.sequenceNumber, now: now)
-            } else {
-                streams.append(key, stream)
-                while streams.count > configuration.maximumStreams {
-                    if let oldest = streams.removeOldest(), recordsEvictions { evicted.append(oldest.key) }
-                }
+                return
+            }
+            streams.insert(key, stream)
+            while streams.count > configuration.maximumStreams {
+                if let oldest = streams.removeOldest(), recordsEvictions { evicted.append(oldest.key) }
             }
         }
 
@@ -556,301 +545,329 @@ extension TCPReassembler {
             // Streams are ordered by last activity, so the idle ones form a
             // prefix. Ingest keeps every stream within maximumBufferedBytes,
             // so without `force` nothing past that prefix needs work.
-            while let expired = closed.withOldest({ _, ended in
-                ReassemblyClock.isIdle(last: ended.lastActivity, now: now, timeout: timeoutNanoseconds)
-            }), expired {
-                closed.removeOldest()
+            while let slot = closed.oldest,
+                ReassemblyClock.isIdle(last: closed[slot].lastActivity, now: now, timeout: timeoutNanoseconds)
+            {
+                closed.remove(at: slot)
             }
-            for key in streams.keysOldestFirst() {
-                guard let last = streams.peek(key)?.lastActivity else { continue }
-                let idle = ReassemblyClock.isIdle(last: last, now: now, timeout: timeoutNanoseconds)
+            for slot in streams.slotsOldestFirst() {
+                let idle = ReassemblyClock.isIdle(
+                    last: streams[slot].lastActivity, now: now, timeout: timeoutNanoseconds)
                 if !idle && !force { break }
-                guard var stream = streams.take(key) else { continue }
-                let overCap = stream.bufferedBytes > configuration.maximumBufferedBytes
-                if force || idle || overCap {
-                    skipGap(&stream, key: key, drainAll: idle, out: &out)
-                }
-                if stream.closed && stream.buffered.isEmpty {
-                    remember(key, stream, fallback: 0, now: now)
-                    continue  // already removed
-                } else if idle && stream.buffered.isEmpty {
-                    if !stream.closed {
+                let key = streams.key(at: slot)
+                streams[slot].skipGap(key: key, drainAll: idle, out: &out)
+                if streams[slot].isFinished {
+                    remember(key, streams.remove(at: slot), fallback: 0, now: now)
+                } else if idle {
+                    // Everything buffered has been drained.
+                    if !streams[slot].closed {
                         out.append(
                             TCPSegmentDelivery(
                                 stream: key, data: Data(),
-                                sequenceNumber: stream.nextSequence ?? 0,
+                                sequenceNumber: streams[slot].nextSequence ?? 0,
                                 gapLength: 0, isEnd: true))
                     }
-                    // already removed
-                } else {
-                    // Re-appending in oldest-first order keeps the relative
-                    // order (and `lastActivity` is unchanged).
-                    streams.append(key, stream)
+                    streams.remove(at: slot)
                 }
             }
         }
 
         /// Drains and removes every stream.
         mutating func closeAll(into out: inout [TCPSegmentDelivery]) {
-            for key in streams.keysOldestFirst() {
-                guard var stream = streams.take(key) else { continue }
-                skipGap(&stream, key: key, drainAll: true, out: &out)
+            for slot in streams.slotsOldestFirst() {
+                let key = streams.key(at: slot)
+                streams[slot].skipGap(key: key, drainAll: true, out: &out)
             }
             streams.removeAll()
             closed.removeAll()
         }
+    }
+}
 
-        // MARK: Sequence arithmetic (32-bit modular, RFC 1982)
+// MARK: - One half-stream
 
-        @inline(__always)
-        private static func lt(_ a: UInt32, _ b: UInt32) -> Bool {
-            Int32(bitPattern: a &- b) < 0
+extension TCPReassembler.Engine.HalfStream {
+    fileprivate typealias Segment = TCPReassembler.Engine.Segment
+    fileprivate typealias Limits = TCPReassembler.Configuration
+
+    /// Whether nothing is left to deliver, so the stream can be forgotten.
+    fileprivate var isFinished: Bool { closed && buffered.isEmpty }
+
+    /// Whether `tcp` is the SYN of a new connection that reuses this stream's
+    /// addresses and ports.
+    fileprivate func isEnded(byNewConnection tcp: TCP) -> Bool {
+        guard tcp.syn, !tcp.rst, let origin else { return false }
+        let start = tcp.sequenceNumber &+ 1
+        if let synSequence { return start != synSequence }
+        return origin &- start > TCPReassembler.Engine.lateSYNWindow
+    }
+
+    /// Delivers what is buffered (gaps reported) and, with `reportingEnd`, the
+    /// stream's end.
+    fileprivate mutating func end(
+        key: TCPStreamKey, reportingEnd: Bool, out: inout [TCPSegmentDelivery]
+    ) {
+        skipGap(key: key, drainAll: true, out: &out)
+        guard !closed else { return }
+        closed = true
+        if reportingEnd {
+            out.append(
+                TCPSegmentDelivery(
+                    stream: key, data: Data(), sequenceNumber: nextSequence ?? 0, gapLength: 0, isEnd: true))
         }
-        @inline(__always)
-        private static func le(_ a: UInt32, _ b: UInt32) -> Bool {
-            Int32(bitPattern: a &- b) <= 0
+    }
+
+    // MARK: Sequence arithmetic (32-bit modular, RFC 1982)
+
+    @inline(__always)
+    private static func lt(_ a: UInt32, _ b: UInt32) -> Bool {
+        Int32(bitPattern: a &- b) < 0
+    }
+    @inline(__always)
+    private static func le(_ a: UInt32, _ b: UInt32) -> Bool {
+        Int32(bitPattern: a &- b) <= 0
+    }
+
+    // MARK: Ingest
+
+    /// Takes in one segment, delivering what it makes contiguous.
+    fileprivate mutating func ingest(
+        _ tcp: TCP, key: TCPStreamKey, copyRetained: Bool, limits: Limits, out: inout [TCPSegmentDelivery]
+    ) {
+        if tcp.rst {
+            // Abort the half-stream immediately and release any buffered
+            // OOO segments so the entry is removed.
+            buffered.removeAll()
+            bufferedBytes = 0
+            if !closed {
+                closed = true
+                out.append(
+                    TCPSegmentDelivery(
+                        stream: key, data: Data(), sequenceNumber: tcp.sequenceNumber,
+                        gapLength: 0, isEnd: true))
+            }
+            return
         }
 
-        // MARK: Ingest
+        // The SYN occupies one sequence number; data begins at seq+1.
+        var dataSequence = tcp.sequenceNumber
+        if tcp.syn {
+            dataSequence = tcp.sequenceNumber &+ 1
+            synSequence = dataSequence
+        }
+        if nextSequence == nil {
+            // The SYN fixes the origin; in a mid-stream capture, the first
+            // segment seen does.
+            nextSequence = dataSequence
+            origin = dataSequence
+        }
 
-        private func ingest(
-            into stream: inout HalfStream, key: TCPStreamKey, tcp: TCP, copyRetained: Bool,
-            out: inout [TCPSegmentDelivery]
-        ) {
-            if tcp.rst {
-                // Abort the half-stream immediately and release any buffered
-                // OOO segments so the entry is removed.
-                stream.buffered.removeAll()
-                stream.bufferedBytes = 0
-                if !stream.closed {
-                    stream.closed = true
+        let payload = tcp.payload
+        if tcp.fin {
+            finSequence = dataSequence &+ UInt32(payload.count)
+        }
+
+        if !payload.isEmpty {
+            if buffered.isEmpty, let next = nextSequence, Self.le(dataSequence, next) {
+                // Fast path: nothing buffered and the segment starts at or
+                // before the next expected byte. Deliver its fresh part
+                // straight from the payload (a retransmit has none).
+                let end = dataSequence &+ UInt32(payload.count)
+                if Self.lt(next, end) {
+                    let fresh = payload.dropFirst(Int(next &- dataSequence))
                     out.append(
                         TCPSegmentDelivery(
-                            stream: key, data: Data(), sequenceNumber: tcp.sequenceNumber,
-                            gapLength: 0, isEnd: true))
-                }
-                return
-            }
-
-            // The SYN occupies one sequence number; data begins at seq+1.
-            var dataSequence = tcp.sequenceNumber
-            if tcp.syn {
-                dataSequence = tcp.sequenceNumber &+ 1
-                stream.synSequence = dataSequence
-            }
-            if stream.nextSequence == nil {
-                // The SYN fixes the origin; in a mid-stream capture, the first
-                // segment seen does.
-                stream.nextSequence = dataSequence
-                stream.origin = dataSequence
-            }
-
-            let payload = tcp.payload
-            if tcp.fin {
-                stream.finSequence = dataSequence &+ UInt32(payload.count)
-            }
-
-            if !payload.isEmpty {
-                if stream.buffered.isEmpty, let next = stream.nextSequence, Self.le(dataSequence, next) {
-                    // Fast path: nothing buffered and the segment starts at or
-                    // before the next expected byte. Deliver its fresh part
-                    // straight from the payload (a retransmit has none).
-                    let end = dataSequence &+ UInt32(payload.count)
-                    if Self.lt(next, end) {
-                        let fresh = payload.dropFirst(Int(next &- dataSequence))
-                        out.append(
-                            TCPSegmentDelivery(
-                                stream: key, data: fresh, sequenceNumber: next, gapLength: 0, isEnd: false))
-                        stream.nextSequence = end
-                    }
-                } else {
-                    insert(dataSequence, payload, copy: copyRetained, into: &stream)
-                    drain(&stream, key: key, out: &out)
-                    // Enforce the per-stream buffer cap on ingest (not only on
-                    // flush) so a lossy or malicious stream cannot grow
-                    // unboundedly.
-                    while stream.bufferedBytes > configuration.maximumBufferedBytes, !stream.buffered.isEmpty {
-                        skipGap(&stream, key: key, out: &out)
-                    }
-                }
-            }
-
-            // A FIN whose sequence has been reached closes the stream.
-            if let fin = stream.finSequence, let next = stream.nextSequence,
-                Self.le(fin, next), !stream.closed
-            {
-                stream.closed = true
-                out.append(
-                    TCPSegmentDelivery(
-                        stream: key, data: Data(), sequenceNumber: next, gapLength: 0, isEnd: true))
-            }
-        }
-
-        /// The index at which a segment starting at `sequence` keeps
-        /// `buffered` sorted descending (after every segment that starts
-        /// later, before every segment that starts at the same place or
-        /// earlier, so equal starts stay latest-arrival-first).
-        private static func insertionIndex(_ sequence: UInt32, in buffered: [Segment]) -> Int {
-            var low = 0
-            var high = buffered.count
-            while low < high {
-                let mid = (low + high) / 2
-                if lt(sequence, buffered[mid].sequence) { low = mid + 1 } else { high = mid }
-            }
-            return low
-        }
-
-        /// Buffers a segment, applying ``Configuration/overlapPolicy`` when it
-        /// overlaps already buffered segments.
-        private func insert(_ sequence: UInt32, _ data: Data, copy: Bool, into stream: inout HalfStream) {
-            let arrival = stream.arrivals
-            stream.arrivals &+= 1
-            if configuration.overlapPolicy == .lastWins {
-                // Trim any already-delivered prefix before clipping buffered
-                // segments.
-                var newStart = sequence
-                var newData = data
-                if let next = stream.nextSequence, Self.lt(newStart, next) {
-                    let end = newStart &+ UInt32(newData.count)
-                    if Self.le(end, next) {
-                        return  // Pure retransmit behind nextSequence; ignore.
-                    }
-                    newData = newData.dropFirst(Int(next &- newStart))
-                    newStart = next
-                }
-                guard !newData.isEmpty else { return }
-                if copy { newData = Data(newData) }
-                let newEnd = newStart &+ UInt32(newData.count)
-
-                // Buffered segments never overlap under lastWins (each insert
-                // clips them), so those this one overlaps are neighbours, and
-                // clipping them in place keeps the descending order.
-                let first = Self.insertionIndex(newEnd &- 1, in: stream.buffered)
-                var end = first
-                var kept: [Segment] = []
-                while end < stream.buffered.count {
-                    let old = stream.buffered[end]
-                    let oldStart = old.sequence
-                    let oldEnd = oldStart &+ UInt32(old.data.count)
-                    guard Self.lt(newStart, oldEnd) else { break }
-                    stream.bufferedBytes -= old.data.count
-                    if Self.lt(newEnd, oldEnd) {
-                        let right = old.data.dropFirst(Int(newEnd &- oldStart))
-                        kept.append(Segment(sequence: newEnd, data: right, arrival: old.arrival))
-                        stream.bufferedBytes += right.count
-                    }
-                    if Self.lt(oldStart, newStart) {
-                        let left = old.data.prefix(Int(newStart &- oldStart))
-                        kept.append(Segment(sequence: oldStart, data: left, arrival: old.arrival))
-                        stream.bufferedBytes += left.count
-                    }
-                    end += 1
-                }
-                let segment = Segment(sequence: newStart, data: newData, arrival: arrival)
-                stream.bufferedBytes += newData.count
-                if kept.isEmpty && first == end {
-                    stream.buffered.insert(segment, at: first)
-                } else {
-                    kept.insert(segment, at: Self.insertionIndex(newStart, in: kept))
-                    stream.buffered.replaceSubrange(first..<end, with: kept)
+                            stream: key, data: fresh, sequenceNumber: next, gapLength: 0, isEnd: false))
+                    nextSequence = end
                 }
             } else {
-                let segment = Segment(sequence: sequence, data: copy ? Data(data) : data, arrival: arrival)
-                stream.buffered.insert(segment, at: Self.insertionIndex(sequence, in: stream.buffered))
-                stream.bufferedBytes += data.count
-            }
-        }
-
-        /// Delivers every buffered byte that is now contiguous from
-        /// `nextSequence`, trimming overlaps and dropping pure retransmits.
-        ///
-        /// Segments starting at or before the next expected byte form a
-        /// suffix of `buffered`; among them the live ones (ending after it)
-        /// all carry that byte, and the earliest-arriving one is delivered —
-        /// the first-arrival rule of ``OverlapPolicy/firstWins``.
-        private func drain(_ stream: inout HalfStream, key: TCPStreamKey, out: inout [TCPSegmentDelivery]) {
-            guard var next = stream.nextSequence else { return }
-
-            while true {
-                var low = stream.buffered.count
-                while low > 0, Self.le(stream.buffered[low - 1].sequence, next) { low -= 1 }
-                guard low < stream.buffered.count else { break }
-
-                // Compact the suffix: drop fully-old segments (retransmits
-                // behind `next`), pick the earliest arrival among the rest.
-                var write = low
-                var best = -1
-                for read in low..<stream.buffered.count {
-                    let segment = stream.buffered[read]
-                    let end = segment.sequence &+ UInt32(segment.data.count)
-                    if Self.le(end, next) {
-                        stream.bufferedBytes -= segment.data.count
-                        continue
-                    }
-                    if write != read { stream.buffered[write] = segment }
-                    if best < 0 || segment.arrival < stream.buffered[best].arrival { best = write }
-                    write += 1
+                insert(dataSequence, payload, copy: copyRetained, policy: limits.overlapPolicy)
+                drain(key: key, out: &out)
+                // Enforce the per-stream buffer cap on ingest (not only on
+                // flush) so a lossy or malicious stream cannot grow
+                // unboundedly.
+                while bufferedBytes > limits.maximumBufferedBytes, !buffered.isEmpty {
+                    skipGap(key: key, out: &out)
                 }
-                stream.buffered.removeLast(stream.buffered.count - write)
-                guard best >= 0 else { break }
-
-                let segment = stream.buffered.remove(at: best)
-                stream.bufferedBytes -= segment.data.count
-                let fresh = segment.data.dropFirst(Int(next &- segment.sequence))
-                out.append(
-                    TCPSegmentDelivery(
-                        stream: key, data: fresh, sequenceNumber: next, gapLength: 0, isEnd: false))
-                next = next &+ UInt32(fresh.count)
             }
-            stream.nextSequence = next
         }
 
-        /// Advances past the gap at `nextSequence` to the earliest buffered
-        /// segment, delivering it (and everything now contiguous). With
-        /// `drainAll`, repeats until the buffer is empty.
-        private func skipGap(
-            _ stream: inout HalfStream, key: TCPStreamKey, drainAll: Bool = false,
-            out: inout [TCPSegmentDelivery]
-        ) {
-            guard stream.nextSequence != nil else { return }
+        // A FIN whose sequence has been reached closes the stream.
+        if let fin = finSequence, let next = nextSequence,
+            Self.le(fin, next), !closed
+        {
+            closed = true
+            out.append(
+                TCPSegmentDelivery(
+                    stream: key, data: Data(), sequenceNumber: next, gapLength: 0, isEnd: true))
+        }
+    }
 
-            repeat {
-                // The earliest segment (lowest sequence, earliest arrival
-                // among equals) is the last element.
-                guard let earliest = stream.buffered.last else { break }
-                let next = stream.nextSequence!
+    /// The index at which a segment starting at `sequence` keeps
+    /// `buffered` sorted descending (after every segment that starts
+    /// later, before every segment that starts at the same place or
+    /// earlier, so equal starts stay latest-arrival-first).
+    private static func insertionIndex(_ sequence: UInt32, in buffered: [Segment]) -> Int {
+        var low = 0
+        var high = buffered.count
+        while low < high {
+            let mid = (low + high) / 2
+            if lt(sequence, buffered[mid].sequence) { low = mid + 1 } else { high = mid }
+        }
+        return low
+    }
 
-                // If the earliest segment is already contiguous, a plain drain
-                // handles it; otherwise report and skip the hole.
-                if Self.lt(next, earliest.sequence) {
-                    let gap = Int(earliest.sequence &- next)
-                    stream.nextSequence = earliest.sequence
-                    let mark = out.count
-                    drain(&stream, key: key, out: &out)
-                    if out.count > mark {
-                        let first = out[mark]
-                        out[mark] = TCPSegmentDelivery(
-                            stream: key, data: first.data, sequenceNumber: first.sequenceNumber,
-                            gapLength: gap, isEnd: first.isEnd)
-                    } else {
-                        out.append(
-                            TCPSegmentDelivery(
-                                stream: key, data: Data(), sequenceNumber: earliest.sequence,
-                                gapLength: gap, isEnd: false))
-                    }
+    /// Buffers a segment, applying ``Configuration/overlapPolicy`` when it
+    /// overlaps already buffered segments.
+    private mutating func insert(
+        _ sequence: UInt32, _ data: Data, copy: Bool, policy: TCPReassembler.OverlapPolicy
+    ) {
+        let arrival = arrivals
+        arrivals &+= 1
+        if policy == .lastWins {
+            // Trim any already-delivered prefix before clipping buffered
+            // segments.
+            var newStart = sequence
+            var newData = data
+            if let next = nextSequence, Self.lt(newStart, next) {
+                let end = newStart &+ UInt32(newData.count)
+                if Self.le(end, next) {
+                    return  // Pure retransmit behind nextSequence; ignore.
+                }
+                newData = newData.dropFirst(Int(next &- newStart))
+                newStart = next
+            }
+            guard !newData.isEmpty else { return }
+            if copy { newData = Data(newData) }
+            let newEnd = newStart &+ UInt32(newData.count)
+
+            // Buffered segments never overlap under lastWins (each insert
+            // clips them), so those this one overlaps are neighbours, and
+            // clipping them in place keeps the descending order.
+            let first = Self.insertionIndex(newEnd &- 1, in: buffered)
+            var end = first
+            var kept: [Segment] = []
+            while end < buffered.count {
+                let old = buffered[end]
+                let oldStart = old.sequence
+                let oldEnd = oldStart &+ UInt32(old.data.count)
+                guard Self.lt(newStart, oldEnd) else { break }
+                bufferedBytes -= old.data.count
+                if Self.lt(newEnd, oldEnd) {
+                    let right = old.data.dropFirst(Int(newEnd &- oldStart))
+                    kept.append(Segment(sequence: newEnd, data: right, arrival: old.arrival))
+                    bufferedBytes += right.count
+                }
+                if Self.lt(oldStart, newStart) {
+                    let left = old.data.prefix(Int(newStart &- oldStart))
+                    kept.append(Segment(sequence: oldStart, data: left, arrival: old.arrival))
+                    bufferedBytes += left.count
+                }
+                end += 1
+            }
+            let segment = Segment(sequence: newStart, data: newData, arrival: arrival)
+            bufferedBytes += newData.count
+            if kept.isEmpty && first == end {
+                buffered.insert(segment, at: first)
+            } else {
+                kept.insert(segment, at: Self.insertionIndex(newStart, in: kept))
+                buffered.replaceSubrange(first..<end, with: kept)
+            }
+        } else {
+            let segment = Segment(sequence: sequence, data: copy ? Data(data) : data, arrival: arrival)
+            buffered.insert(segment, at: Self.insertionIndex(sequence, in: buffered))
+            bufferedBytes += data.count
+        }
+    }
+
+    /// Delivers every buffered byte that is now contiguous from
+    /// `nextSequence`, trimming overlaps and dropping pure retransmits.
+    ///
+    /// Segments starting at or before the next expected byte form a
+    /// suffix of `buffered`; among them the live ones (ending after it)
+    /// all carry that byte, and the earliest-arriving one is delivered —
+    /// the first-arrival rule of ``OverlapPolicy/firstWins``.
+    private mutating func drain(key: TCPStreamKey, out: inout [TCPSegmentDelivery]) {
+        guard var next = nextSequence else { return }
+
+        while true {
+            var low = buffered.count
+            while low > 0, Self.le(buffered[low - 1].sequence, next) { low -= 1 }
+            guard low < buffered.count else { break }
+
+            // Compact the suffix: drop fully-old segments (retransmits
+            // behind `next`), pick the earliest arrival among the rest.
+            var write = low
+            var best = -1
+            for read in low..<buffered.count {
+                let segment = buffered[read]
+                let end = segment.sequence &+ UInt32(segment.data.count)
+                if Self.le(end, next) {
+                    bufferedBytes -= segment.data.count
+                    continue
+                }
+                if write != read { buffered[write] = segment }
+                if best < 0 || segment.arrival < buffered[best].arrival { best = write }
+                write += 1
+            }
+            buffered.removeLast(buffered.count - write)
+            guard best >= 0 else { break }
+
+            let segment = buffered.remove(at: best)
+            bufferedBytes -= segment.data.count
+            let fresh = segment.data.dropFirst(Int(next &- segment.sequence))
+            out.append(
+                TCPSegmentDelivery(
+                    stream: key, data: fresh, sequenceNumber: next, gapLength: 0, isEnd: false))
+            next = next &+ UInt32(fresh.count)
+        }
+        nextSequence = next
+    }
+
+    /// Advances past the gap at `nextSequence` to the earliest buffered
+    /// segment, delivering it (and everything now contiguous). With
+    /// `drainAll`, repeats until the buffer is empty.
+    fileprivate mutating func skipGap(
+        key: TCPStreamKey, drainAll: Bool = false, out: inout [TCPSegmentDelivery]
+    ) {
+        guard nextSequence != nil else { return }
+
+        repeat {
+            // The earliest segment (lowest sequence, earliest arrival
+            // among equals) is the last element.
+            guard let earliest = buffered.last else { break }
+            let next = nextSequence!
+
+            // If the earliest segment is already contiguous, a plain drain
+            // handles it; otherwise report and skip the hole.
+            if Self.lt(next, earliest.sequence) {
+                let gap = Int(earliest.sequence &- next)
+                nextSequence = earliest.sequence
+                let mark = out.count
+                drain(key: key, out: &out)
+                if out.count > mark {
+                    let first = out[mark]
+                    out[mark] = TCPSegmentDelivery(
+                        stream: key, data: first.data, sequenceNumber: first.sequenceNumber,
+                        gapLength: gap, isEnd: first.isEnd)
                 } else {
-                    drain(&stream, key: key, out: &out)
+                    out.append(
+                        TCPSegmentDelivery(
+                            stream: key, data: Data(), sequenceNumber: earliest.sequence,
+                            gapLength: gap, isEnd: false))
                 }
-            } while drainAll && !stream.buffered.isEmpty
-
-            if let fin = stream.finSequence, let next = stream.nextSequence,
-                Self.le(fin, next), !stream.closed
-            {
-                stream.closed = true
-                out.append(
-                    TCPSegmentDelivery(
-                        stream: key, data: Data(), sequenceNumber: next, gapLength: 0, isEnd: true))
+            } else {
+                drain(key: key, out: &out)
             }
+        } while drainAll && !buffered.isEmpty
+
+        if let fin = finSequence, let next = nextSequence,
+            Self.le(fin, next), !closed
+        {
+            closed = true
+            out.append(
+                TCPSegmentDelivery(
+                    stream: key, data: Data(), sequenceNumber: next, gapLength: 0, isEnd: true))
         }
     }
 }

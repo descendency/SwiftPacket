@@ -41,6 +41,8 @@ import Foundation
 ///   idle `AF_PACKET` capture within its poll interval.
 /// - **After `close()`** every read reports end of source immediately and
 ///   operations that need the handle (filters, statistics, injection) throw.
+///   An iterator already in use first delivers what it had read ahead, at most
+///   63 packets.
 /// - **Read errors** throw once every packet read before the error has been
 ///   delivered. A savefile cut off mid-packet yields all its complete packets
 ///   and then throws.
@@ -436,7 +438,7 @@ package struct ReturnedPackets: Sendable {
 
     /// Up to `maxCount` packets, oldest first.
     package mutating func take(_ maxCount: Int) -> [CapturedPacket] {
-        let end = min(packets.count, head + max(1, maxCount))
+        let end = head + min(packets.count - head, max(1, maxCount))
         let taken = Array(packets[head..<end])
         head = end
         if head == packets.count { removeAll() }
