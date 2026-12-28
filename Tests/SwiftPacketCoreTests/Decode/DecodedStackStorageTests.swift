@@ -54,7 +54,8 @@ struct DecodedStackStorageTests {
 
         other = stack
         stack.reset()
-        #expect(stack.tcp == nil && stack.layerTypes.isEmpty && stack.captureInfo == nil && stack.linkType == nil)
+        #expect(stack.tcp == nil && stack.layerTypes.isEmpty)
+        #expect(stack.captureInfo == nil && stack.linkType == nil)
         #expect(other.tcp?.sourcePort == 1 && other.captureInfo != nil)
     }
 

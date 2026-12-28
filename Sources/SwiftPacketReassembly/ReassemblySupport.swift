@@ -164,7 +164,8 @@ struct StreamAddress: Hashable, Sendable {
     static func == (a: StreamAddress, b: StreamAddress) -> Bool {
         let source = (a.sourceHigh ^ b.sourceHigh) | (a.sourceLow ^ b.sourceLow)
         let destination = (a.destinationHigh ^ b.destinationHigh) | (a.destinationLow ^ b.destinationLow)
-        return source | destination | UInt64(a.ports ^ b.ports) == 0 && a.isIPv6 == b.isIPv6
+        let difference: UInt64 = source | destination | UInt64(a.ports ^ b.ports)
+        return difference == 0 && a.isIPv6 == b.isIPv6
     }
 
     func hash(into hasher: inout Hasher) {

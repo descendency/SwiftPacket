@@ -220,9 +220,9 @@ public actor IPDefragmenter {
             guard count >= ipOffset + 20 else { return false }
             let frag =
                 UInt16(data[base + ipOffset + 6]) << 8 | UInt16(data[base + ipOffset + 7])
-            return (frag & 0x3FFF) != 0
-                || mayCarryIP(
-                    data[base + ipOffset + 9], in: data, at: ipOffset + Int(data[base + ipOffset] & 0x0F) * 4)
+            if frag & 0x3FFF != 0 { return true }
+            let headerLength = Int(data[base + ipOffset] & 0x0F) * 4
+            return mayCarryIP(data[base + ipOffset + 9], in: data, at: ipOffset + headerLength)
         case 0x86DD:  // IPv6: next-header at byte 6
             guard count >= ipOffset + 40 else { return false }
             return mayCarryIP(data[base + ipOffset + 6], in: data, at: ipOffset + 40)
@@ -341,7 +341,8 @@ extension IPDefragmenter {
                 hasher.combine(source.low)
                 hasher.combine(destination.high)
                 hasher.combine(destination.low)
-                hasher.combine(UInt64(identification) << 16 | UInt64(proto) << 8 | (isIPv6 ? 1 : 0))
+                let version: UInt64 = isIPv6 ? 1 : 0
+                hasher.combine(UInt64(identification) << 16 | UInt64(proto) << 8 | version)
             }
         }
 
@@ -619,7 +620,8 @@ extension IPDefragmenter {
             while start + 1 < headerLength {
                 let isAH = bytes[field] == 51  // counts its length in 4-byte units
                 field = start
-                start += isAH ? (Int(bytes[start + 1]) + 2) * 4 : (Int(bytes[start + 1]) + 1) * 8
+                let units = Int(bytes[start + 1])
+                start += isAH ? (units + 2) * 4 : (units + 1) * 8
             }
             bytes[field] = finalProtocol
             return true

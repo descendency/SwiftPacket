@@ -676,7 +676,9 @@ struct ReassemblyEdgeCaseTests {
                     var i = 0
                     while i < n.count {
                         let c = min(n.count - i, Int.random(in: 1...9, using: &r))
-                        text += String(c, radix: 16) + (Bool.random(using: &r) ? ";x=y" : "") + "\r\n" + String(decoding: n[i..<(i + c)], as: UTF8.self) + "\r\n"
+                        let chunkExtension = Bool.random(using: &r) ? ";x=y" : ""
+                        let chunk = String(decoding: n[i..<(i + c)], as: UTF8.self)
+                        text += "\(String(c, radix: 16))\(chunkExtension)\r\n\(chunk)\r\n"
                         i += c
                     }
                     text += "0\r\n" + (Bool.random(using: &r) ? "T: v\r\nU: w\r\n" : "") + "\r\n"

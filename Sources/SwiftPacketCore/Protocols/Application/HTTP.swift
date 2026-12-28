@@ -94,7 +94,10 @@ public struct HTTPMessage: Sendable {
 
     /// The `Content-Length`, if present and valid.
     public var contentLength: Int? {
-        header("Content-Length").flatMap { $0.utf8.allSatisfy((0x30...0x39).contains) ? Int($0) : nil }
+        guard let text = header("Content-Length") else { return nil }
+        // `Int` alone would take a sign.
+        let isNumber = text.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+        return isNumber ? Int(text) : nil
     }
     /// The `Host` request header.
     public var host: String? { header("Host") }

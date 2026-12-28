@@ -6,8 +6,10 @@ extension String {
     package func equalsIgnoringASCIICase(_ other: String) -> Bool {
         let (a, b) = (utf8, other.utf8)
         guard a.count == b.count else { return false }
-        return zip(a, b).allSatisfy { x, y in
-            x == y || (x | 0x20 == y | 0x20 && (0x61...0x7A).contains(x | 0x20))
+        for (x, y) in zip(a, b) where x != y {
+            let lower: UInt8 = x | 0x20
+            guard lower == y | 0x20, lower >= 0x61, lower <= 0x7A else { return false }
         }
+        return true
     }
 }
