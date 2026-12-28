@@ -485,11 +485,11 @@ extension IPDefragmenter {
             for layer in packet.layers {
                 let type = type(of: layer)
                 if type == IPv4.self {
-                    if let ipv4 = layer as? IPv4, isFragment(ipv4) { return .ipv4(ipv4) }
+                    if let ipv4 = cast(layer, to: IPv4.self), isFragment(ipv4) { return .ipv4(ipv4) }
                 } else if type == IPv6.self {
-                    enclosing = layer as? IPv6
+                    enclosing = cast(layer, to: IPv6.self)
                 } else if type == IPv6Fragment.self {
-                    if let enclosing, let fragment = layer as? IPv6Fragment { return .ipv6(enclosing, fragment) }
+                    if let enclosing, let fragment = cast(layer, to: IPv6Fragment.self) { return .ipv6(enclosing, fragment) }
                 }
             }
             return nil

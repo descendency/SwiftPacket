@@ -9,10 +9,6 @@ import Foundation
 // Modern flow/handshake fingerprints. JA3/JA3S already live on the TLS hello
 // types; this adds the JA4 family, SSH's HASSH, and the Community ID flow hash.
 
-private func sha256Prefix12(_ string: String) -> String {
-    LowercaseHex.string(Array(SHA256.hash(data: Data(string.utf8))).prefix(6))
-}
-
 private func ja4Version(_ version: UInt16) -> String {
     switch version {
     case 0x0304: return "13"
@@ -27,9 +23,55 @@ private func ja4Version(_ version: UInt16) -> String {
     }
 }
 
-/// A JA4 count field: two digits, capped at 99.
-private func ja4Count(_ count: Int) -> String {
-    count < 10 ? "0\(count)" : "\(min(count, 99))"
+/// What JA4 writes instead of the hash of an empty list.
+private let ja4EmptyHash = "000000000000"
+
+extension BufferWriter {
+    /// Appends a JA4 count: two digits, at most 99.
+    fileprivate mutating func appendJA4Count(_ count: Int) {
+        if count < 10 { append("0") }
+        appendDecimal(UInt64(min(count, 99)))
+    }
+
+    /// Appends the first and the last character of an ALPN value, or of its
+    /// hexadecimal form if they are not both letters or digits.
+    fileprivate mutating func appendJA4ALPN(_ value: Data?) {
+        guard let value, let first = value.first, let last = value.last else {
+            append("00")
+            return
+        }
+        func isAlphanumeric(_ byte: UInt8) -> Bool {
+            (0x30...0x39).contains(byte) || (0x41...0x5A).contains(byte) || (0x61...0x7A).contains(byte)
+        }
+        if isAlphanumeric(first), isAlphanumeric(last) {
+            append(first)
+            append(last)
+        } else {
+            append(Self.hexDigit(first >> 4))
+            append(Self.hexDigit(last & 15))
+        }
+    }
+
+    /// Appends four digits per value, joined by commas, e.g. `1301,c02f`.
+    fileprivate mutating func appendHexList(_ values: some Sequence<UInt16>) {
+        append(values, separator: ",") { $0.appendHex($1) }
+    }
+}
+
+/// Passes the `values` that `isIncluded` accepts to `body`, sorted.
+private func withSorted(
+    _ values: [UInt16], where isIncluded: (UInt16) -> Bool, _ body: (UnsafeMutableBufferPointer<UInt16>) -> Void
+) {
+    withUnsafeTemporaryAllocation(of: UInt16.self, capacity: values.count) { buffer in
+        var count = 0
+        for value in values where isIncluded(value) {
+            buffer[count] = value
+            count += 1
+        }
+        var included = UnsafeMutableBufferPointer(rebasing: buffer[..<count])
+        included.sort()
+        body(included)
+    }
 }
 
 /// Transport prefix for JA4/JA4S fingerprints.
@@ -40,21 +82,6 @@ public enum JA4Transport: String, Sendable {
     case quic = "q"
     /// DTLS (UDP).
     case dtls = "d"
-}
-
-private func ja4ALPN(_ value: Data?) -> String {
-    guard let value, let firstByte = value.first, let lastByte = value.last else {
-        return "00"
-    }
-    let isAlnum: (UInt8) -> Bool = { b in
-        (0x30...0x39).contains(b) || (0x41...0x5A).contains(b) || (0x61...0x7A).contains(b)
-    }
-    if isAlnum(firstByte) && isAlnum(lastByte) {
-        return "\(Character(UnicodeScalar(firstByte)))\(Character(UnicodeScalar(lastByte)))"
-    }
-    let firstHex = LowercaseHex.string(CollectionOfOne(firstByte))
-    let lastHex = LowercaseHex.string(CollectionOfOne(lastByte))
-    return "\(firstHex.first!)\(lastHex.last!)"
 }
 
 extension TLSClientHello {
@@ -73,46 +100,52 @@ extension TLSClientHello {
     /// empty, no trailing `_` is appended to the `c` hash input (per FoxIO JA4
     /// specification).
     public func ja4(transport: JA4Transport) -> String {
-        let ciphers = cipherSuites.filter { !isGREASE($0) }
-        let extensions = extensionTypes.filter { !isGREASE($0) }
-        let algorithms = signatureAlgorithms.filter { !isGREASE($0) }
-
-        // Section a: DTLS wire versions count downward (0xFEFF=1.0, 0xFEFD=1.2, 0xFEFC=1.3).
-        let cleanVersions = supportedVersions.filter { !isGREASE($0) }
-        let version: UInt16
-        if transport == .dtls {
-            version = cleanVersions.min() ?? legacyVersion
-        } else {
-            version = cleanVersions.max() ?? legacyVersion
+        // DTLS versions count downward (0xFEFF is 1.0, 0xFEFD is 1.2, 0xFEFC is 1.3).
+        var version: UInt16?
+        for offered in supportedVersions where !isGREASE(offered) {
+            guard let best = version else {
+                version = offered
+                continue
+            }
+            version = transport == .dtls ? min(best, offered) : max(best, offered)
         }
-        let sni = extensionTypes.contains(0x0000) ? "d" : "i"
-        let cipherCount = ja4Count(ciphers.count)
-        let extCount = ja4Count(extensions.count)
-        let alpn = ja4ALPN(firstALPNValue)
-        let a = "\(transport.rawValue)\(ja4Version(version))\(sni)\(cipherCount)\(extCount)\(alpn)"
+        let count = { (values: [UInt16]) in values.reduce(0) { $0 + (isGREASE($1) ? 0 : 1) } }
 
-        // Section b: sorted ciphers.
-        let b =
-            ciphers.isEmpty
-            ? "000000000000"
-            : sha256Prefix12(LowercaseHex.commaSeparated(ciphers.sorted()))
+        return BufferWriter.string(capacity: 36) { text in
+            text.append(transport.rawValue)
+            text.append(ja4Version(version ?? legacyVersion))
+            text.append(extensionTypes.contains(0x0000) ? "d" : "i")
+            text.appendJA4Count(count(cipherSuites))
+            text.appendJA4Count(count(extensionTypes))
+            text.appendJA4ALPN(firstALPNValue)
 
-        // Section c: sorted extensions (minus SNI/ALPN) [+ "_" + sig algs in order].
-        let hashedExtensions = extensions.filter { $0 != 0x0000 && $0 != 0x0010 }.sorted()
-        let c: String
-        if hashedExtensions.isEmpty && algorithms.isEmpty {
-            c = "000000000000"
-        } else {
-            let extString = LowercaseHex.commaSeparated(hashedExtensions)
-            if algorithms.isEmpty {
-                c = sha256Prefix12(extString)
-            } else {
-                let sigString = LowercaseHex.commaSeparated(algorithms)
-                c = sha256Prefix12("\(extString)_\(sigString)")
+            // Section b: sorted ciphers.
+            text.append("_")
+            withSorted(cipherSuites, where: { !isGREASE($0) }) { ciphers in
+                if ciphers.isEmpty {
+                    text.append(ja4EmptyHash)
+                } else {
+                    text.appendSHA256Prefix(capacity: 5 * ciphers.count) { $0.appendHexList(ciphers) }
+                }
+            }
+
+            // Section c: sorted extensions (minus SNI/ALPN) [+ "_" + sig algs in order].
+            text.append("_")
+            let hasAlgorithms = count(signatureAlgorithms) > 0
+            withSorted(extensionTypes, where: { !isGREASE($0) && $0 != 0x0000 && $0 != 0x0010 }) { extensions in
+                guard !extensions.isEmpty || hasAlgorithms else {
+                    text.append(ja4EmptyHash)
+                    return
+                }
+                text.appendSHA256Prefix(capacity: 5 * (extensions.count + signatureAlgorithms.count) + 1) { list in
+                    list.appendHexList(extensions)
+                    if hasAlgorithms {
+                        list.append("_")
+                        list.appendHexList(signatureAlgorithms.lazy.filter { !isGREASE($0) })
+                    }
+                }
             }
         }
-
-        return "\(a)_\(b)_\(c)"
     }
 }
 
@@ -125,16 +158,20 @@ extension TLSServerHello {
 
     /// Computes the JA4S server fingerprint for the specified transport.
     public func ja4s(transport: JA4Transport) -> String {
-        let version = supportedVersion ?? legacyVersion
-        let extCount = ja4Count(extensionTypes.count)
-        let alpn = ja4ALPN(alpnValue)
-        let a = "\(transport.rawValue)\(ja4Version(version))\(extCount)\(alpn)"
-        let b = LowercaseHex.commaSeparated(CollectionOfOne(cipherSuite))
-        let c =
-            extensionTypes.isEmpty
-            ? "000000000000"
-            : sha256Prefix12(LowercaseHex.commaSeparated(extensionTypes))
-        return "\(a)_\(b)_\(c)"
+        BufferWriter.string(capacity: 25) { text in
+            text.append(transport.rawValue)
+            text.append(ja4Version(supportedVersion ?? legacyVersion))
+            text.appendJA4Count(extensionTypes.count)
+            text.appendJA4ALPN(alpnValue)
+            text.append("_")
+            text.appendHex(cipherSuite)
+            text.append("_")
+            if extensionTypes.isEmpty {
+                text.append(ja4EmptyHash)
+            } else {
+                text.appendSHA256Prefix(capacity: 5 * extensionTypes.count) { $0.appendHexList(extensionTypes) }
+            }
+        }
     }
 }
 
@@ -142,25 +179,26 @@ extension SSHKEXInit {
     /// The HASSH fingerprint of an SSH client's KEXINIT: the MD5 of
     /// `kex;ciphers;macs;compression` using the client-to-server lists.
     public var hassh: String {
-        md5Hex(
-            [
-                kexAlgorithms.joined(separator: ","),
-                encryptionAlgorithmsClientToServer.joined(separator: ","),
-                macAlgorithmsClientToServer.joined(separator: ","),
-                compressionAlgorithmsClientToServer.joined(separator: ","),
-            ].joined(separator: ";"))
+        Self.hassh(
+            kexAlgorithms, encryptionAlgorithmsClientToServer, macAlgorithmsClientToServer,
+            compressionAlgorithmsClientToServer)
     }
 
     /// The HASSH-Server fingerprint of an SSH server's KEXINIT: the MD5 of
     /// `kex;ciphers;macs;compression` using the server-to-client lists.
     public var hasshServer: String {
-        md5Hex(
-            [
-                kexAlgorithms.joined(separator: ","),
-                encryptionAlgorithmsServerToClient.joined(separator: ","),
-                macAlgorithmsServerToClient.joined(separator: ","),
-                compressionAlgorithmsServerToClient.joined(separator: ","),
-            ].joined(separator: ";"))
+        Self.hassh(
+            kexAlgorithms, encryptionAlgorithmsServerToClient, macAlgorithmsServerToClient,
+            compressionAlgorithmsServerToClient)
+    }
+
+    private static func hassh(_ lists: [String]...) -> String {
+        let capacity = lists.reduce(0) { $1.reduce($0 + 1) { $0 + $1.utf8.count + 1 } }
+        return BufferWriter.md5(capacity: capacity) { text in
+            text.append(lists, separator: ";") { text, names in
+                text.append(names, separator: ",") { $0.append($1) }
+            }
+        }
     }
 }
 
@@ -214,25 +252,70 @@ public enum CommunityID {
             sourceIP.count == destinationIP.count
         else { return nil }
 
-        if (proto == .icmp || proto == .icmpv6), let icmpType {
-            let folded = icmpPortEquivalents(
-                type: icmpType, code: icmpCode ?? 0, isICMPv6: proto == .icmpv6)
-            return computeCommunityID(
-                sourceIP: sourceIP, destinationIP: destinationIP, proto: proto,
-                port1: folded.source, port2: folded.destination,
-                oneWay: folded.isOneWay, seed: seed)
+        let kind: Endpoint.Kind = sourceIP.count == 4 ? .ipv4 : .ipv6
+        var ports: Flow?
+        if let sourcePort, let destinationPort {
+            ports = Flow(source: Endpoint(port: sourcePort), destination: Endpoint(port: destinationPort))
+        }
+        return compute(
+            proto: proto,
+            network: Flow(
+                source: Endpoint(kind: kind, bytes: sourceIP),
+                destination: Endpoint(kind: kind, bytes: destinationIP)),
+            transport: ports, icmp: icmpType.map { ($0, icmpCode ?? 0) }, seed: seed)
+    }
+
+    static func compute(
+        proto: IPProtocol, network: Flow, transport: Flow?, icmp: (type: UInt8, code: UInt8)?, seed: UInt16
+    ) -> String {
+        var ports: (source: UInt16, destination: UInt16)?
+        var isOneWay = false
+        switch proto {
+        case .icmp, .icmpv6:
+            if let icmp {
+                let folded = icmpPortEquivalents(type: icmp.type, code: icmp.code, isICMPv6: proto == .icmpv6)
+                ports = (folded.source, folded.destination)
+                isOneWay = folded.isOneWay
+            }
+        case .tcp, .udp, .sctp:
+            if let source = transport?.source.port, let destination = transport?.destination.port {
+                ports = (source, destination)
+            }
+        default:
+            break
         }
 
-        let portBearing: Set<IPProtocol> = [.tcp, .udp, .sctp]
-        if portBearing.contains(proto), let sourcePort, let destinationPort {
-            return computeCommunityID(
-                sourceIP: sourceIP, destinationIP: destinationIP, proto: proto,
-                port1: sourcePort, port2: destinationPort, oneWay: false, seed: seed)
+        // Both directions hash the lower address (then port) first.
+        var (first, second) = (network.source, network.destination)
+        if !isOneWay {
+            let isReversed =
+                Endpoint.precedes(second, first)
+                || (first == second && ports.map { $0.destination < $0.source } ?? false)
+            if isReversed {
+                swap(&first, &second)
+                ports = ports.map { ($0.destination, $0.source) }
+            }
         }
 
-        return computeCommunityID(
-            sourceIP: sourceIP, destinationIP: destinationIP, proto: proto,
-            port1: nil, port2: nil, oneWay: false, seed: seed)
+        let digest = BufferWriter.withBytes(capacity: 8 + first.byteCount + second.byteCount) { bytes in
+            bytes.append(bigEndian: seed)
+            first.write(to: &bytes)
+            second.write(to: &bytes)
+            bytes.append(proto.rawValue)
+            bytes.append(0 as UInt8)  // padding
+            if let ports {
+                bytes.append(bigEndian: ports.source)
+                bytes.append(bigEndian: ports.destination)
+            }
+        } _: { bytes in
+            var hash = Insecure.SHA1()
+            hash.update(bufferPointer: bytes)
+            return hash.finalize()
+        }
+        return BufferWriter.string(capacity: 30) { text in
+            text.append("1:")
+            digest.withUnsafeBytes { text.appendBase64($0) }
+        }
     }
 }
 
@@ -274,47 +357,6 @@ private func icmpv6Equivalent(_ type: UInt8) -> UInt8? {
     }
 }
 
-private func computeCommunityID(
-    sourceIP: [UInt8], destinationIP: [UInt8], proto: IPProtocol,
-    port1: UInt16?, port2: UInt16?, oneWay: Bool = false, seed: UInt16 = 0
-) -> String {
-    let srcEndpoint = Endpoint(kind: sourceIP.count == 4 ? .ipv4 : .ipv6, bytes: sourceIP)
-    let dstEndpoint = Endpoint(kind: destinationIP.count == 4 ? .ipv4 : .ipv6, bytes: destinationIP)
-    let flip: Bool
-    if oneWay {
-        flip = false
-    } else if Endpoint.precedes(dstEndpoint, srcEndpoint) {
-        flip = true
-    } else if srcEndpoint == dstEndpoint, let p1 = port1, let p2 = port2, p2 < p1 {
-        flip = true
-    } else {
-        flip = false
-    }
-
-    let ipA = flip ? destinationIP : sourceIP
-    let ipB = flip ? sourceIP : destinationIP
-    let pA = flip ? port2 : port1
-    let pB = flip ? port1 : port2
-
-    var bytes = [UInt8]()
-    bytes.append(UInt8(seed >> 8))
-    bytes.append(UInt8(seed & 0xFF))
-    bytes += ipA
-    bytes += ipB
-    bytes.append(proto.rawValue)
-    bytes.append(0)  // padding
-
-    if let pA, let pB {
-        bytes.append(UInt8(pA >> 8))
-        bytes.append(UInt8(pA & 0xFF))
-        bytes.append(UInt8(pB >> 8))
-        bytes.append(UInt8(pB & 0xFF))
-    }
-
-    let digest = Insecure.SHA1.hash(data: Data(bytes))
-    return "1:" + Data(digest).base64EncodedString()
-}
-
 extension ConnectionKey {
     /// The Community ID flow hash (v1) for this connection, given its L4
     /// protocol. Deterministic and direction-insensitive, matching Zeek /
@@ -325,19 +367,7 @@ extension ConnectionKey {
     ///     others do not).
     ///   - seed: the Community ID seed (default 0).
     public func communityID(proto: IPProtocol, seed: UInt16 = 0) -> String {
-        let portBearing: Set<IPProtocol> = [.tcp, .udp, .sctp]
-        let p1: UInt16?
-        let p2: UInt16?
-        if portBearing.contains(proto), let transport {
-            p1 = transport.source.port
-            p2 = transport.destination.port
-        } else {
-            p1 = nil
-            p2 = nil
-        }
-        return computeCommunityID(
-            sourceIP: network.source.bytes, destinationIP: network.destination.bytes,
-            proto: proto, port1: p1, port2: p2, seed: seed)
+        CommunityID.compute(proto: proto, network: network, transport: transport, icmp: nil, seed: seed)
     }
 
     /// Computes Community ID v1 using the protocol stored in this key, or `nil`
@@ -354,34 +384,16 @@ extension Packet {
     /// request/reply type pairing per the Corelight spec), and arbitrary IP
     /// protocols.
     public func communityID(seed: UInt16 = 0) -> String? {
-        guard let networkFlow, let proto = ipProtocol else { return nil }
+        guard let flow = pairedFlow, let proto = flow.proto else { return nil }
 
-        if proto == .icmp, let icmp = layer(ICMPv4.self) {
-            let p1 = UInt16(icmp.type)
-            if let eq = icmpv4Equivalent(icmp.type) {
-                return computeCommunityID(
-                    sourceIP: networkFlow.source.bytes, destinationIP: networkFlow.destination.bytes,
-                    proto: .icmp, port1: p1, port2: UInt16(eq), oneWay: false, seed: seed)
-            }
-            return computeCommunityID(
-                sourceIP: networkFlow.source.bytes, destinationIP: networkFlow.destination.bytes,
-                proto: .icmp, port1: p1, port2: UInt16(icmp.code), oneWay: true, seed: seed)
+        var icmp: (UInt8, UInt8)?
+        if proto == .icmp {
+            icmp = layer(ICMPv4.self).map { ($0.type, $0.code) }
+        } else if proto == .icmpv6 {
+            icmp = layer(ICMPv6.self).map { ($0.type, $0.code) }
         }
-
-        if proto == .icmpv6, let icmp6 = layer(ICMPv6.self) {
-            let p1 = UInt16(icmp6.type)
-            if let eq = icmpv6Equivalent(icmp6.type) {
-                return computeCommunityID(
-                    sourceIP: networkFlow.source.bytes, destinationIP: networkFlow.destination.bytes,
-                    proto: .icmpv6, port1: p1, port2: UInt16(eq), oneWay: false, seed: seed)
-            }
-            return computeCommunityID(
-                sourceIP: networkFlow.source.bytes, destinationIP: networkFlow.destination.bytes,
-                proto: .icmpv6, port1: p1, port2: UInt16(icmp6.code), oneWay: true, seed: seed)
-        }
-
-        guard let connectionKey else { return nil }
-        return connectionKey.communityID(proto: proto, seed: seed)
+        return CommunityID.compute(
+            proto: proto, network: flow.network, transport: flow.transport, icmp: icmp, seed: seed)
     }
 }
 
@@ -414,9 +426,18 @@ extension TCP {
 
 // MARK: - JA4X (X.509 Certificate Fingerprint — SP-21)
 
-private func ja4xHashOIDs(_ encodedOIDs: [Data]) -> String {
-    guard !encodedOIDs.isEmpty else { return "000000000000" }
-    return sha256Prefix12(encodedOIDs.map { LowercaseHex.string($0) }.joined(separator: ","))
+extension BufferWriter {
+    fileprivate mutating func appendJA4XHash(_ encodedOIDs: some Collection<Data>) {
+        guard !encodedOIDs.isEmpty else {
+            append(ja4EmptyHash)
+            return
+        }
+        appendSHA256Prefix(capacity: encodedOIDs.reduce(0) { $0 + 2 * $1.count + 1 }) { text in
+            text.append(encodedOIDs, separator: ",") { text, oid in
+                oid.withUnsafeBytes { for byte in $0 { text.appendHex(byte) } }
+            }
+        }
+    }
 }
 
 extension X509Certificate {
@@ -427,14 +448,64 @@ extension X509Certificate {
     /// comma-joined DER-encoded OID hex strings (in wire order), or
     /// `"000000000000"` when that list is empty.
     public var ja4x: String {
-        let issuerHash = ja4xHashOIDs(issuer.attributes.map(\.encodedOID))
-        let subjectHash = ja4xHashOIDs(subject.attributes.map(\.encodedOID))
-        let extHash = ja4xHashOIDs(encodedExtensionOIDs)
-        return "\(issuerHash)_\(subjectHash)_\(extHash)"
+        BufferWriter.string(capacity: 38) { text in
+            text.appendJA4XHash(issuer.attributes.lazy.map(\.encodedOID))
+            text.append("_")
+            text.appendJA4XHash(subject.attributes.lazy.map(\.encodedOID))
+            text.append("_")
+            text.appendJA4XHash(encodedExtensionOIDs)
+        }
     }
 }
 
 // MARK: - JA4H (HTTP Client Fingerprint — SP-22)
+
+/// The cookies of a request, with the spaces around names and values removed.
+private struct CookieList {
+    struct Cookie {
+        var name: Range<Int>
+        /// `name=value`, or the name alone if there was no `=`.
+        var pair: Range<Int>
+    }
+
+    private var text: [UInt8] = []
+    private var cookies: [Cookie] = []
+
+    var isEmpty: Bool { cookies.isEmpty }
+    /// Enough room for all names or pairs and the commas in between.
+    var capacity: Int { text.count + cookies.count }
+
+    mutating func add(header value: String) {
+        func trimmed(_ bytes: Substring.UTF8View) -> Substring.UTF8View {
+            let isSpace = { (byte: UInt8) in byte == 0x20 || byte == 0x09 }
+            var rest = bytes.drop(while: isSpace)
+            while let last = rest.last, isSpace(last) { rest.removeLast() }
+            return rest
+        }
+        for part in value.utf8.split(separator: UInt8(ascii: ";")) {
+            let equals = part.firstIndex(of: UInt8(ascii: "="))
+            let name = trimmed(part[..<(equals ?? part.endIndex)])
+            guard !name.isEmpty else { continue }
+            let start = text.count
+            text.append(contentsOf: name)
+            let nameEnd = text.count
+            if let equals {
+                text.append(UInt8(ascii: "="))
+                text.append(contentsOf: trimmed(part[part.index(after: equals)...]))
+            }
+            cookies.append(Cookie(name: start..<nameEnd, pair: start..<text.count))
+        }
+    }
+
+    func write(_ part: KeyPath<Cookie, Range<Int>>, to writer: inout BufferWriter) {
+        let sorted = cookies.map { $0[keyPath: part] }.sorted {
+            text[$0].lexicographicallyPrecedes(text[$1])
+        }
+        text.withUnsafeBytes { bytes in
+            writer.append(sorted, separator: ",") { $0.append(UnsafeRawBufferPointer(rebasing: bytes[$1])) }
+        }
+    }
+}
 
 extension HTTPMessage {
     /// FoxIO JA4H HTTP client fingerprint (`<a>_<b>_<c>_<d>`), or `nil` for
@@ -456,102 +527,77 @@ extension HTTPMessage {
     public func ja4h(sortHeaders: Bool) -> String? {
         guard case let .request(method, _, version) = kind else { return nil }
 
-        // Method: first 2 ASCII characters lowercased, padded with '0' if < 2.
-        let lowerMethod = method.lowercased()
-        let method2: String
-        if lowerMethod.count >= 2 {
-            method2 = String(lowerMethod.prefix(2))
-        } else {
-            method2 = lowerMethod + String(repeating: "0", count: 2 - lowerMethod.count)
-        }
+        func lowercased(_ byte: UInt8) -> UInt8 { (0x41...0x5A).contains(byte) ? byte | 0x20 : byte }
 
-        // HTTP version digits: "HTTP/1.1" -> "11", "HTTP/1.0" -> "10", "HTTP/2" -> "20", etc.
-        let ver2: String
-        if version.hasPrefix("HTTP/") {
-            let suffix = version.dropFirst(5)
-            switch suffix {
-            case "1.1": ver2 = "11"
-            case "1.0": ver2 = "10"
-            case "2", "2.0": ver2 = "20"
-            case "3", "3.0": ver2 = "30"
-            case "0.9": ver2 = "09"
-            default: ver2 = "00"
-            }
-        } else {
-            ver2 = "00"
-        }
-
+        var cookies = CookieList()
         var hasCookie = false
         var hasReferer = false
-        var countedHeaderNames: [String] = []
-        var cookieEntries: [(name: String, pair: String)] = []
-
-        for h in headers {
-            if h.name.caseInsensitiveCompare("Cookie") == .orderedSame {
+        var headerNames: [String] = []
+        headerNames.reserveCapacity(headers.count)
+        for header in headers {
+            if header.name.equalsIgnoringASCIICase("Cookie") {
                 hasCookie = true
-                for rawPair in h.value.split(separator: ";") {
-                    let trimmed = rawPair.trimmingCharacters(in: .whitespaces)
-                    guard !trimmed.isEmpty else { continue }
-                    if let eq = trimmed.firstIndex(of: "=") {
-                        let cName = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
-                        let cVal = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(
-                            in: .whitespaces)
-                        if !cName.isEmpty {
-                            cookieEntries.append((name: cName, pair: "\(cName)=\(cVal)"))
-                        }
-                    } else {
-                        cookieEntries.append((name: trimmed, pair: trimmed))
-                    }
-                }
-            } else if h.name.caseInsensitiveCompare("Referer") == .orderedSame {
+                cookies.add(header: header.value)
+            } else if header.name.equalsIgnoringASCIICase("Referer") {
                 hasReferer = true
             } else {
-                countedHeaderNames.append(h.name)
+                headerNames.append(header.name)
             }
         }
+        if sortHeaders { headerNames.sort() }
 
-        let cookieFlag = hasCookie ? "c" : "n"
-        let refererFlag = hasReferer ? "r" : "n"
-        let headerCount2 = ja4Count(countedHeaderNames.count)
-
-        // Primary Accept-Language: first 4 lowercased ASCII alphanumerics, padded with '0'.
-        let lang4: String
-        if let rawLang = header("Accept-Language") {
-            let primary = rawLang.split(whereSeparator: { $0 == "," || $0 == ";" }).first ?? ""
-            let alnum = primary.lowercased().filter { ch in
-                guard let a = ch.asciiValue else { return false }
-                return (0x30...0x39).contains(a) || (0x61...0x7A).contains(a)
+        return BufferWriter.string(capacity: 51) { text in
+            // The first two letters of the method, padded with zeros.
+            var padding = 2
+            for byte in method.utf8.prefix(2) where byte < 0x80 {
+                text.append(lowercased(byte))
+                padding -= 1
             }
-            if alnum.count >= 4 {
-                lang4 = String(alnum.prefix(4))
+            for _ in 0..<padding { text.append("0") }
+
+            // "HTTP/1.1" is 11, "HTTP/2" is 20, and so on.
+            switch version {
+            case "HTTP/1.1": text.append("11")
+            case "HTTP/1.0": text.append("10")
+            case "HTTP/2", "HTTP/2.0": text.append("20")
+            case "HTTP/3", "HTTP/3.0": text.append("30")
+            case "HTTP/0.9": text.append("09")
+            default: text.append("00")
+            }
+            text.append(hasCookie ? "c" : "n")
+            text.append(hasReferer ? "r" : "n")
+            text.appendJA4Count(headerNames.count)
+
+            // The first four letters and digits of the preferred language,
+            // padded with zeros.
+            padding = 4
+            let languages = header("Accept-Language")?.utf8.drop { $0 == 0x2C || $0 == 0x3B }
+            for byte in languages?.prefix(while: { $0 != 0x2C && $0 != 0x3B }) ?? "".utf8[...] {
+                let letter = lowercased(byte)
+                guard (0x30...0x39).contains(letter) || (0x61...0x7A).contains(letter) else { continue }
+                text.append(letter)
+                padding -= 1
+                if padding == 0 { break }
+            }
+            for _ in 0..<padding { text.append("0") }
+
+            text.append("_")
+            if headerNames.isEmpty {
+                text.append(ja4EmptyHash)
             } else {
-                lang4 = alnum + String(repeating: "0", count: 4 - alnum.count)
+                text.appendSHA256Prefix(capacity: headerNames.reduce(0) { $0 + $1.utf8.count + 1 }) { names in
+                    names.append(headerNames, separator: ",") { $0.append($1) }
+                }
             }
-        } else {
-            lang4 = "0000"
+            for part in [\CookieList.Cookie.name, \.pair] {
+                text.append("_")
+                if cookies.isEmpty {
+                    text.append(ja4EmptyHash)
+                } else {
+                    text.appendSHA256Prefix(capacity: cookies.capacity) { cookies.write(part, to: &$0) }
+                }
+            }
         }
-
-        let a = "\(method2)\(ver2)\(cookieFlag)\(refererFlag)\(headerCount2)\(lang4)"
-
-        let bNames = sortHeaders ? countedHeaderNames.sorted() : countedHeaderNames
-        let b =
-            bNames.isEmpty
-            ? "000000000000"
-            : sha256Prefix12(bNames.joined(separator: ","))
-
-        let c: String
-        let d: String
-        if cookieEntries.isEmpty {
-            c = "000000000000"
-            d = "000000000000"
-        } else {
-            let sortedNames = cookieEntries.map(\.name).sorted()
-            let sortedPairs = cookieEntries.map(\.pair).sorted()
-            c = sha256Prefix12(sortedNames.joined(separator: ","))
-            d = sha256Prefix12(sortedPairs.joined(separator: ","))
-        }
-
-        return "\(a)_\(b)_\(c)_\(d)"
     }
 }
 

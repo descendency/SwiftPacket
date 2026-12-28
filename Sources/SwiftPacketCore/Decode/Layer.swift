@@ -20,6 +20,28 @@ extension Layer {
     public var layerType: LayerType { Self.layerType }
 }
 
+/// `layer` as an `L`, if that is what it is.
+///
+/// The same as `layer as? L`, which takes some ten times as long to find out:
+/// it considers every way in which one type can be cast to another. Accessors
+/// that look at each layer of a packet spent most of their time there.
+@inline(__always)
+package func cast<L: Layer>(_ layer: any Layer, to _: L.Type) -> L? {
+    cast(layer, of: type(of: layer), to: L.self)
+}
+
+/// ``cast(_:to:)`` with the type of `layer`, for trying several types.
+@inline(__always)
+func cast<L: Layer>(_ layer: any Layer, of type: any Layer.Type, to _: L.Type) -> L? {
+    if type == L.self { return layer.unchecked(as: L.self) }
+    // A layer that is a class can also be a subclass of `L`.
+    return L.self is AnyClass ? layer as? L : nil
+}
+
+extension Layer {
+    fileprivate func unchecked<L: Layer>(as _: L.Type) -> L { unsafeBitCast(self, to: L.self) }
+}
+
 /// Opaque, undecoded bytes. The terminal layer appended when no decoder is
 /// registered for the next layer type, or when a protocol's payload is not
 /// itself decoded further.

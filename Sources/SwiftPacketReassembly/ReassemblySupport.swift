@@ -50,11 +50,11 @@ struct TCPInput {
 
     /// `nil` when `packet` has no TCP layer.
     init?(_ packet: Packet) {
-        guard let tcp = packet.layer(TCP.self), let network = packet.networkFlow,
-            let transport = packet.transportFlow,
-            let address = StreamAddress(network: network, transport: transport)
+        // In a tunnel the ports belong to the addresses of the inner packet.
+        guard let tcp = packet.layer(TCP.self), let flow = packet.pairedFlow, let transport = flow.transport,
+            let address = StreamAddress(network: flow.network, transport: transport)
         else { return nil }
-        self.init(tcp, network, transport, address, uncaptured: tcp.fin ? Self.uncaptured(in: packet) : 0)
+        self.init(tcp, flow.network, transport, address, uncaptured: tcp.fin ? Self.uncaptured(in: packet) : 0)
     }
 
     /// `nil` when `stack` has no TCP layer.
@@ -101,8 +101,8 @@ struct TCPInput {
     private static func uncaptured(in packet: Packet) -> Int {
         var missing = 0
         for layer in packet.layers {
-            if let ip = layer as? IPv4 { missing = ip.uncapturedBytes }
-            if let ip = layer as? IPv6 { missing = ip.uncapturedBytes }
+            if let ip = cast(layer, to: IPv4.self) { missing = ip.uncapturedBytes }
+            if let ip = cast(layer, to: IPv6.self) { missing = ip.uncapturedBytes }
             if layer is TCP { break }
         }
         return missing

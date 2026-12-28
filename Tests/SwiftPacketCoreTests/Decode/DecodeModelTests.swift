@@ -135,4 +135,29 @@ struct DecodeModelTests {
         #expect(packet.layers.count == 1)
         #expect(packet.payload != nil)
     }
+
+    // MARK: - Finding layers by type
+
+    class ClassLayer: Layer, @unchecked Sendable {
+        static let layerType = DecodeModelTests.fakeType
+        var layerContents: Data { Data() }
+        var layerPayload: Data { Data() }
+    }
+    final class SpecialLayer: ClassLayer, @unchecked Sendable {}
+
+    struct SpecialDecoder: LayerDecoder {
+        func decode(_ data: Data) throws -> DecodeResult { DecodeResult(layer: SpecialLayer(), next: .done) }
+    }
+
+    @Test("a layer that is a class is found as its superclass too")
+    func classLayers() throws {
+        var registry = DecoderRegistry()
+        registry.register(Self.fakeType, decoder: SpecialDecoder())
+        let packet = Packet.decode(Data([1]), startingAt: Self.fakeType, using: registry)
+        let special = try #require(packet.layer(SpecialLayer.self))
+        #expect(packet.layer(ClassLayer.self) === special)
+        #expect(packet.lastLayer(ClassLayer.self) === special)
+        #expect(packet.layers(ofType: ClassLayer.self).count == 1)
+        #expect(packet.layer(FakeLayer.self) == nil && packet.layer(TCP.self) == nil)
+    }
 }

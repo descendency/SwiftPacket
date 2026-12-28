@@ -116,4 +116,16 @@ struct AddressTests {
         #expect(IPv6Address(string: "fe80::1")!.isLinkLocal)
         #expect(IPv6Address(string: "fd00::1")!.isUniqueLocal)
     }
+
+    @Test("only IPv4-mapped IPv6 addresses use mixed notation, and it parses back")
+    func mappedNotation() throws {
+        for text in ["::ffff:192.0.2.1", "::ffff:0.0.0.0", "::ffff:255.255.255.255"] {
+            let address = try #require(IPv6Address(string: text))
+            #expect(address.description == text)
+        }
+        #expect(IPv6Address(string: "::ffff:c000:201")?.description == "::ffff:192.0.2.1")
+        for text in ["::1", "::c000:201", "::ffff:0:c000:201", "64:ff9b::c000:201"] {
+            #expect(IPv6Address(string: text)?.description == text)
+        }
+    }
 }

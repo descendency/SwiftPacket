@@ -23,4 +23,22 @@ struct GRETests: LinkFrameBuilding {
         #expect(gre?.checksumPresent == false)
         #expect(gre?.protocolType == .ipv4)
     }
+
+    @Test("re-serializing a decoded GRE packet recomputes its checksum")
+    func checksumRecomputed() throws {
+        let wire = try serializeLayers([
+            GRE(checksumPresent: true, protocolType: .ipv4),
+            IPv4(proto: .udp, sourceAddress: IPv4Address(10, 0, 0, 1), destinationAddress: IPv4Address(10, 0, 0, 2)),
+            UDP(sourcePort: 1, destinationPort: 2000), Payload(Data("abcd".utf8)),
+        ])
+        #expect(internetChecksum(wire) == 0)
+        let packet = Packet.decode(wire, startingAt: .gre, using: .standard)
+        #expect(try packet.serializedData() == wire)
+
+        let gre = try #require(packet.layer(GRE.self))
+        let ipv4 = try #require(packet.layer(IPv4.self))
+        let udp = try #require(packet.layer(UDP.self))
+        let changed = try serializeLayers([gre, ipv4, udp, Payload(Data("wxyz12".utf8))])
+        #expect(internetChecksum(changed) == 0)
+    }
 }

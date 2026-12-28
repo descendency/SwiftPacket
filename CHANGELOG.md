@@ -4,6 +4,39 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.4] — 2026-12-27
+
+Fixes 25 bugs in tunnels, checksums, serialization and the link and network protocols. Fingerprints, flow tables and serialization take about half the time.
+
+### Fixed
+
+- `Packet.connectionKey` and `communityID` mixed the addresses of a tunnel with the ports inside it. Both now describe the header around the transport, and so do the streams that `TCPReassembler` and the stream assemblers make from a `Packet`. `networkFlow` is always the outermost header.
+- `isTransportChecksumValid` was `false` for packets with an IPv6 routing header and for IPv4 fragments. It now uses the final destination, and is `nil` for fragments. `DecodedStack` checks ICMPv4 inside IPv6.
+- Serializing more data than a header field can describe wrote a wrong length. It now throws the new `SerializationError.valueTooLarge`. `AH` does too.
+- 802.3 frames: padding was decoded as LLC data, and the length was not updated when serializing.
+- `PFLog` read the direction from the wrong place in newer headers, and did not skip the padding after the header.
+- IPv6 packets with a fragment header that are not fragmented are decoded on. Bytes after "no next header" are kept as payload.
+- GTPv1 looked for extension headers when the flag for them was not set.
+- L2TPv3 was decoded as if it were L2TPv2. It is now an error.
+- ERSPAN type III decoded packets without an Ethernet header as Ethernet.
+- Serializing a decoded `GRE` header kept its old checksum, and `RUDP` ignored whether its checksum covers the data.
+- SCTP SACK chunks with over 1,024 entries and MLDv2 messages with over 512 were cut short.
+- LLDP text identifiers of six characters were shown as MAC addresses.
+- `ICMPv4.quotedFlow` took the payload of later fragments for ports.
+
+### Changed
+
+- IPv4-mapped IPv6 addresses are written as `::ffff:192.0.2.1`.
+
+### Performance
+
+- JA3, JA4, JA4X, JA4H and HASSH take 54–78% less time, Community ID about half, and `X509Certificate.sha256Fingerprint` 20% less.
+- `ConnectionKey` is a flat value: updating a flow table takes half the time for IPv4 and a third less for IPv6.
+- Serializing Ethernet, IP, TCP and UDP writes the headers in place, in 63% less time. `Packet.serializedData()` takes about 40% less.
+- `Packet.connectionKey` takes a third less time and checking the checksums of a `Packet` 60% less. Looking for a layer by its type no longer goes through a dynamic cast.
+- `SCTP.isChecksumValid` takes 70% less time.
+- `stage-bench` has new stages for the accessors of `Packet`.
+
 ## [0.5.3] — 2026-12-27
 
 Fixes 20 bugs in TLS, DTLS, QUIC and certificates and in their fingerprints, and parses certificates nine times faster.

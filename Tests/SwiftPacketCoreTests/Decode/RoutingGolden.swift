@@ -3,6 +3,9 @@
 // Format per line: <FNV-1a 64 of input> <link type> <Packet.decode layer names>
 // [~ <StackDecoder names, if different>] [@ <names with the decoder each
 // DecodeFailure came from>]. Regenerate only against pre-change code.
+// 95 lines were later updated for decoder fixes, not routing changes:
+// atomic IPv6 fragments and bytes after "no next header" decode further, L2TP
+// versions other than 2 are rejected, ERSPAN III follows its frame type.
 // swiftlint:disable all
 enum RoutingGolden {
     static let text = #"""
@@ -1646,7 +1649,7 @@ f17ba76d721ef94f 1 Ethernet|IPv6|DecodeFailure @ Ethernet|IPv6|!OSPF
 725db28a7175e31f 1 Ethernet|802.1Q|IPv4|DecodeFailure @ Ethernet|802.1Q|IPv4|!VRRP
 01347a8895eb6bfc 1 Ethernet|IPv4|ICMPv4|Payload
 0e4d69d0206b9805 1 Ethernet|IPv4|ESP
-c8a701d8c788c067 1 Ethernet|LLC|IPv4|IPv6Fragment|Payload
+c8a701d8c788c067 1 Ethernet|LLC|IPv4|IPv6Fragment|UDP|DecodeFailure @ Ethernet|LLC|IPv4|IPv6Fragment|UDP|!DNS
 85417f34e41758d9 1 Ethernet|802.1Q|EAPOL|Payload
 f71c582b584171df 12 IPv6|DecodeFailure @ IPv6|!VRRP
 d533c88df225af55 1 Ethernet|802.1Q|DecodeFailure @ Ethernet|802.1Q|!LLDP
@@ -1816,7 +1819,7 @@ fb9e9abdc2a39ac8 1 Ethernet|PPPoE|Payload
 5a3b00a88126e0a7 1 Ethernet|MPLS|Payload
 988909c6226ed37e 1 Ethernet|IPv4|ESP
 f73de8cc8ee013d5 12 IPv4|Payload
-f300a5b090ce68bb 12 IPv6|IPv6Fragment|Payload
+f300a5b090ce68bb 12 IPv6|IPv6Fragment|UDP|VXLAN|Ethernet|802.1Q|DecodeFailure @ IPv6|IPv6Fragment|UDP|VXLAN|Ethernet|802.1Q|!IPv6
 7f2e8ea6eba38df9 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
 b5be8d5d7e235c67 12 IPv4|ICMPv4|Payload
 335c1180382345d8 1 Ethernet|802.1Q|Payload
@@ -1845,13 +1848,13 @@ c4f6ff27e5e88cf5 1 Ethernet|Payload
 77148df66694087a 1 Ethernet|802.1Q|ARP
 cfe0ae8cad62778f 113 LinuxSLL|EAPOL|Payload
 651a5ecca41eb91d 1 Ethernet|PPPoE|Payload
-b5ab7d0a94179449 1 Ethernet|IPv6|IPv6Fragment|Payload
+b5ab7d0a94179449 1 Ethernet|IPv6|IPv6Fragment|TCP
 2c634d43cb2ca3f4 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!DHCPv4
 752cad0938d493d8 1 Ethernet|Ethernet|IPv6|IPv6DestinationOptions|DecodeFailure @ Ethernet|Ethernet|IPv6|IPv6DestinationOptions|!SCTP
 24da27bf44454719 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
 a6a8897571c3a225 1 Ethernet|Ethernet|PPPoE|Payload
 c57fab22c6982a27 12 IPv4|Payload
-7fbab3cf967e4d5f 1 Ethernet|Ethernet|IPv4|IPv6Fragment|Payload
+7fbab3cf967e4d5f 1 Ethernet|Ethernet|IPv4|IPv6Fragment|TCP
 f24865d0895d5fe2 1 Ethernet|PPPoE|Payload
 744e48dbfb726ea9 1 Ethernet|PPPoE|Payload
 4cfab82f776c7562 1 Ethernet|LLC|STP
@@ -1880,7 +1883,7 @@ e4ad6305b5594367 1 Ethernet|IPv6|SCTP
 3a83e15784132fec 1 Ethernet|Payload
 105c9d9578542f6a 1 Ethernet|Ethernet|PPPoE|Payload
 0076c1d622631c00 1 Ethernet|Payload
-f2053c0913eb08dc 113 LinuxSLL|IPv4|IPv6Fragment|Payload
+f2053c0913eb08dc 113 LinuxSLL|IPv4|IPv6Fragment|TCP
 1f3a9e6158656417 1 Ethernet|IPv6|IPv6Routing|UDPLite|Payload
 f29fd981da10f114 1 Ethernet|802.1Q|Payload
 e6d55f8ba401263e 1 Ethernet|ERSPAN|Ethernet|Payload
@@ -1934,7 +1937,7 @@ fc5e69dc0b279338 12 IPv6|AH|UDP|DecodeFailure @ IPv6|AH|UDP|!sFlow
 20ddd600807e9fb8 113 LinuxSLL|PPPoE|Payload
 b0982f2fa1ff0bc3 1 Ethernet|IPv4|IPv6|TCP|Payload
 3f0c7f8ccd42aeb1 113 LinuxSLL|Payload
-6a728fac34881149 1 Ethernet|IPv6|IPv6Routing
+6a728fac34881149 1 Ethernet|IPv6|IPv6Routing|Payload
 05a72f190ed5f268 1 Ethernet|ERSPAN|Ethernet|Payload
 0eed98f818eb9c61 113 LinuxSLL
 c66ad132ecdf3efd 1 Ethernet|ERSPAN|Ethernet|Payload
@@ -1949,7 +1952,7 @@ ca1447513aee2edb 1 Ethernet|Payload
 977e6d228b5c8c44 1 Ethernet|802.1Q|Payload
 f35540270f197398 1 Ethernet|Payload
 8fd930cd5f99d6e4 1 Ethernet|802.1Q|IPv6|UDP|Payload
-7838fb0806bd2d00 113 LinuxSLL|ERSPAN|Ethernet|Payload
+7838fb0806bd2d00 113 LinuxSLL|ERSPAN|Payload
 a9df275e9e1884f4 1 Ethernet|Payload
 f9ade52588e620fe 1 Ethernet|IPv4|UDPLite|Payload
 dbea12775900ce7c 1 Ethernet|LLC|DecodeFailure @ Ethernet|LLC|!CDP
@@ -1975,7 +1978,7 @@ d8cf732bf65e443e 1 Ethernet|IPv6|UDP|DecodeFailure @ Ethernet|IPv6|UDP|!DHCPv6
 0edaf63bbb396da5 1 Ethernet|EAPOL|Payload
 a8085546009cd232 1 Ethernet|PPPoE|Payload
 10bb94f81a73f1cd 113 LinuxSLL
-8bb97804af6137b5 1 Ethernet|IPv6|IPv6Fragment|Payload
+8bb97804af6137b5 1 Ethernet|IPv6|IPv6Fragment|UDP|DecodeFailure @ Ethernet|IPv6|IPv6Fragment|UDP|!NetFlow
 0cb104ec65e95e82 1 Ethernet|PPPoE|Payload
 5b4c875f82a52a8d 1 Ethernet|PPPoE|Payload
 27adb1c3f7533207 1 Ethernet|IPv4|Payload
@@ -1995,12 +1998,12 @@ a6ad56f6ff4846a9 1 Ethernet|Ethernet|802.1Q|DecodeFailure @ Ethernet|Ethernet|80
 5c7d81e660001a4c 1 Ethernet|MPLS|Payload
 04454686e11d707b 1 Ethernet|PPPoE|Payload
 bd42fb7a335f07f3 113 LinuxSLL|ERSPAN|DecodeFailure @ LinuxSLL|ERSPAN|!Ethernet
-745d82d387584c5a 1 Ethernet|IPv4|EtherIP|Ethernet|IPv4|IPv6Fragment|Payload
+745d82d387584c5a 1 Ethernet|IPv4|EtherIP|Ethernet|IPv4|IPv6Fragment|EtherIP|Ethernet|Payload
 5a6292b5aa03ebce 113 LinuxSLL|PPPoE|Payload
 8ed7835f81a8c72d 1 DecodeFailure @ !Ethernet
 0ae11204c8995593 1 Ethernet|Payload
-81a676fd3943feba 12 IPv6
-50825154506896df 12 IPv4|GRE|ERSPAN|DecodeFailure @ IPv4|GRE|ERSPAN|!Ethernet
+81a676fd3943feba 12 IPv6|Payload
+50825154506896df 12 IPv4|GRE|ERSPAN|Payload
 c02b005b51885b49 1 DecodeFailure @ !Ethernet
 b18d636b712a9ea5 1 Ethernet|MPLS|Payload
 619fcf531a51abac 1 Ethernet|802.1Q|Payload
@@ -2093,7 +2096,7 @@ d9c93c3595df04b2 1 Ethernet|PPPoE|Payload
 c0a3fa0ca324b2e5 1 Ethernet|Ethernet|802.1Q|Payload
 f270805a597ea0bf 1 Ethernet|ERSPAN|Ethernet|Payload
 3de7bc5e442fe60f 1 Ethernet|PPPoE|Payload
-cb7354b9a34476c3 1 Ethernet|IPv4|UDP|L2TP|PPP|Payload
+cb7354b9a34476c3 1 Ethernet|IPv4|UDP|DecodeFailure @ Ethernet|IPv4|UDP|!L2TP
 d9bd14b5fe901c28 113 LinuxSLL|MPLS|Payload
 c50628f58cd96c4e 1 Ethernet|IPv6|TCP
 54a15625e80517b8 1 Ethernet|MPLS|Payload
@@ -2109,7 +2112,7 @@ c548b5b485a996b5 1 DecodeFailure @ !Ethernet
 59f2d06b62818116 1 Ethernet|802.1Q|802.1Q|LLC|Payload
 8693f59bcd18678a 1 Ethernet|IPv4|IPv4|GRE|MPLS|Payload
 c4a63b619b7b03cb 1 Ethernet|IPv6|UDP|DecodeFailure @ Ethernet|IPv6|UDP|!SIP
-5a3798c56ddf2123 12 IPv4|IPv6Routing
+5a3798c56ddf2123 12 IPv4|IPv6Routing|Payload
 e425d7f402f58be0 12 IPv4|UDP|RADIUS
 5979be410c9176fe 1 Ethernet|802.1Q|ARP
 6b8b803e977245a2 1 Ethernet|DecodeFailure @ Ethernet|!PPPoE
@@ -2206,7 +2209,7 @@ d2e4deb4634893de 113 LinuxSLL|MPLS|Payload
 93c3b0070809df81 1 Ethernet|MPLS|Payload
 daebf2852633c074 1 Ethernet|PPPoE|Payload
 cd983676c557abc1 1 Ethernet|LLC|DecodeFailure @ Ethernet|LLC|!IPv4
-106457e7d91795b8 12 IPv6|IPv6Fragment|Payload
+106457e7d91795b8 12 IPv6|IPv6Fragment|AH|UDP|DNS
 8752b3f7767986f4 1 Ethernet|ARP
 d971d1b7f6e65884 1 Ethernet|MPLS|Payload
 ceb1059410cf7123 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
@@ -2305,8 +2308,8 @@ c548b5b485a996b5 1 DecodeFailure @ !Ethernet
 6e0d70e0825a679e 1 Ethernet|LLC|PPPoE|Payload
 48e2100b0bc6729c 1 Ethernet|ARP
 67ada40cad29e55a 1 Ethernet|IPv6|Payload
-78491512b4a27f22 12 IPv6|IPv6Fragment|Payload
-01e5fb25e226f2f5 1 Ethernet|IPv6|AH|UDP|GTPv1|IPv6
+78491512b4a27f22 12 IPv6|IPv6Fragment|ICMPv4|Payload
+01e5fb25e226f2f5 1 Ethernet|IPv6|AH|UDP|GTPv1|IPv6|Payload
 3ed9150297149a30 1 Ethernet|PPPoE|Payload
 9ea2a5fdf68dafed 1 Ethernet|EAPOL|Payload
 e60d261b0264da66 1 Ethernet|Payload
@@ -2326,7 +2329,7 @@ bcccd8b07b4809af 1 Ethernet|EAPOL|Payload
 227b824308d240b2 1 Ethernet|IPv4|GRE|IPv4|TCP|Payload
 15164b16547471e2 1 Ethernet|MPLS|Payload
 c68524186946d216 1 Ethernet|802.1Q|IPv4|IGMP
-bbf4978b086244a1 1 Ethernet|ERSPAN|Ethernet|Payload
+bbf4978b086244a1 1 Ethernet|ERSPAN|Payload
 70f447c718242f68 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
 bb7862df11cd005b 1 Ethernet|MPLS|Payload
 5204adf68e3345b8 113 LinuxSLL|IPv6|IGMP
@@ -2336,7 +2339,7 @@ b2d48fa906c8ffb1 1 Ethernet|Ethernet|LLC|802.1Q|PPPoE|Payload
 bce118c3eadb9283 1 Ethernet|IPv6|ICMPv4|Payload
 c32dafef0aefae59 1 Ethernet|IPv4|DecodeFailure @ Ethernet|IPv4|!IGMP
 fb378081d52122b8 1 Ethernet|802.1Q|IPv6|ICMPv6|Payload
-9a3608c00f5b05be 12 IPv6|IPv6Fragment|Payload
+9a3608c00f5b05be 12 IPv6|IPv6Fragment|TCP|Payload
 4dfe49fa58caf672 1 Ethernet|Ethernet|IPv6|IGMP
 acfea851c3f26190 1 Ethernet|EAPOL|Payload
 772575f7244f116b 12 IPv6|TCP|Payload
@@ -2361,7 +2364,7 @@ cc7650440bbfc79d 1 Ethernet|MPLS
 faa8faac22a74adc 113 LinuxSLL|Payload
 b3d7c379b742c13e 113 LinuxSLL|IPv4|DecodeFailure @ LinuxSLL|IPv4|!VRRP
 2ea6c248e618c4e7 1 Ethernet|DecodeFailure @ Ethernet|!IPv4
-f534fbadccc4a634 1 Ethernet|ERSPAN|Ethernet|Payload
+f534fbadccc4a634 1 Ethernet|ERSPAN|Payload
 d4340c1ffe756c59 1 Ethernet|IPv6|ICMPv6|Payload
 970b2e52d3ff8824 1 Ethernet|MPLS|Payload
 33da0dbb3568e106 1 Ethernet|IPv4|Payload
@@ -2429,7 +2432,7 @@ bd20196333a7e35d 1 Ethernet|802.1Q|DecodeFailure @ Ethernet|802.1Q|!IPv6
 2d4842d214edd0e2 1 Ethernet|802.1Q|ERSPAN|Ethernet|Payload
 fcab99fe7e6df75e 1 Ethernet|PPPoE|Payload
 25bdcf4e3103ebdc 1 Ethernet|IPv6|UDP|DecodeFailure @ Ethernet|IPv6|UDP|!SIP
-52e04a3ededcbe92 1 Ethernet|ERSPAN|Ethernet|Payload
+52e04a3ededcbe92 1 Ethernet|ERSPAN|Payload
 35e4022d6a0ecbe5 12 IPv6|Payload
 8d03ef5805d90a82 1 Ethernet|ERSPAN|Ethernet|Payload
 06def409d3be85eb 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
@@ -2498,7 +2501,7 @@ ad19a3d2e1890fba 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
 547a1de729f49a26 113 LinuxSLL|802.1Q|Payload
 25cb41d47fce1b1b 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 a3592e48a0974e28 1 Ethernet|IPv4|TCP|Payload
-2cc23ea398e76289 1 Ethernet|IPv4|IPv6Fragment|Payload
+2cc23ea398e76289 1 Ethernet|IPv4|IPv6Fragment|GRE|DecodeFailure @ Ethernet|IPv4|IPv6Fragment|GRE|!LLDP
 ceed4c90bc91f818 1 Ethernet|DecodeFailure @ Ethernet|!PPPoE
 787e854df64117c1 12 IPv6|Payload
 93764d2ecdebb856 1 Ethernet|IPv4|IPv6|EtherIP|Ethernet|MPLS|Payload
@@ -2518,7 +2521,7 @@ a0117c189efaf9ec 1 Ethernet|IPv4|Payload
 4fb0b7f6120b12da 1 Ethernet|MPLS|Payload
 22e8fab0ac812ea3 1 Ethernet|Ethernet|EAPOL|Payload
 dc9ace5acf30850e 1 Ethernet|ERSPAN|Ethernet|Payload
-07b4e87fff1758ff 1 Ethernet|ERSPAN|Ethernet|Payload
+07b4e87fff1758ff 1 Ethernet|ERSPAN|Payload
 61fe8df5b3a03a08 1 Ethernet|Payload
 d323730be80aa5a1 113 LinuxSLL|ARP
 aae1079271d4ebe0 1 Ethernet|802.1Q|IPv6|TCP|TLS
@@ -2531,7 +2534,7 @@ d8b5f6917110742a 1 Ethernet|802.1Q|IPv4|DecodeFailure @ Ethernet|802.1Q|IPv4|!VR
 0418f12e77a900c4 12 IPv4|ICMPv4|Payload
 876880a8d1e7ea2b 1 Ethernet|ARP
 eee8d6548839844a 1 Ethernet|IPv4|Payload
-5167a2a98996efe0 113 LinuxSLL|802.1Q|ERSPAN|DecodeFailure @ LinuxSLL|802.1Q|ERSPAN|!Ethernet
+5167a2a98996efe0 113 LinuxSLL|802.1Q|ERSPAN|Payload
 5a72b6a229d8c8c3 1 Ethernet|IPv4|ICMPv6|Payload
 a3d874cef40ebdf2 1 Ethernet|LLC|Payload
 18f5e8e9ccff7505 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
@@ -2586,7 +2589,7 @@ cbe6bccfb0af0c09 1 Ethernet|LLC|DecodeFailure @ Ethernet|LLC|!CDP
 acb3f40578e22bbc 1 Ethernet|DecodeFailure @ Ethernet|!MPLS
 7d8e0773f032ce92 1 Ethernet|IPv4|Payload
 b375d9b40c2965fc 1 Ethernet|EAPOL|Payload
-3320f8c74006499d 1 Ethernet|IPv6|IPv6Fragment|Payload
+3320f8c74006499d 1 Ethernet|IPv6|IPv6Fragment|UDP|DecodeFailure @ Ethernet|IPv6|IPv6Fragment|UDP|!NTP
 e84089fffc8ee5b4 1 Ethernet|IPv4|IPv6DestinationOptions|UDP|DecodeFailure @ Ethernet|IPv4|IPv6DestinationOptions|UDP|!L2TP
 692341a8a68185f2 1 Ethernet|DecodeFailure @ Ethernet|!ERSPAN
 2abd06cba49c78e4 1 Ethernet|ARP
@@ -2610,10 +2613,10 @@ bb97d1c48d51d58f 1 Ethernet|ERSPAN|Ethernet|Payload
 af6da4b1423b87a5 1 Ethernet|IPv6|Payload
 9883308d3bd9dde9 1 Ethernet|MPLS|Payload
 c341e86a7aa5da05 1 Ethernet|IPv4|TCP|Payload
-7f59b0d67a232670 1 Ethernet|Ethernet|IPv4|IPv6Fragment|Payload
+7f59b0d67a232670 1 Ethernet|Ethernet|IPv4|IPv6Fragment|DecodeFailure @ Ethernet|Ethernet|IPv4|IPv6Fragment|!OSPF
 b15b74a1692becc5 1 Ethernet|LLC|STP
 ceca3eab82717549 1 Ethernet|EAPOL|Payload
-82613ef6a5400275 113 LinuxSLL|IPv6
+82613ef6a5400275 113 LinuxSLL|IPv6|Payload
 4a0c9d0e786225d8 113 LinuxSLL|IPv4|GRE|802.1Q|IPv6|IPv6DestinationOptions
 e6215f24cd4adb8d 113 LinuxSLL|802.1Q|ERSPAN|Ethernet|Payload
 ce7fb755bcce0c87 113 LinuxSLL|IPv4|UDP|DecodeFailure @ LinuxSLL|IPv4|UDP|!NTP
@@ -2645,7 +2648,7 @@ e1fb16347530e6b8 1 Ethernet|IPv6|TCP|Payload
 c34fd824ebf75022 113 LinuxSLL|DecodeFailure @ LinuxSLL|!LLDP
 099a1e07b61c64d5 1 DecodeFailure @ !Ethernet
 c11cdbf8243c943b 1 Ethernet|LLC|DecodeFailure @ Ethernet|LLC|!CDP
-a1ec7b57c7239077 113 LinuxSLL|ERSPAN|DecodeFailure @ LinuxSLL|ERSPAN|!Ethernet
+a1ec7b57c7239077 113 LinuxSLL|ERSPAN|Payload
 eb2c428fa606a2f0 113 LinuxSLL|ERSPAN|Ethernet|Payload
 e5ee00fef8578ebb 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
 3b307deee7ce45d3 113 LinuxSLL|ERSPAN|Ethernet|Payload
@@ -2687,7 +2690,7 @@ c4c729dc1fb6f8c2 1 Ethernet|IPv4|Payload
 6d569bf2f8d4c9c0 1 Ethernet|Payload
 f30e9d780e25a490 12 IPv4|UDP|DHCPv6
 a7e756421b9d8aa7 1 Ethernet|MPLS|DecodeFailure @ Ethernet|MPLS|!IPv4
-6ecc571b5c44f92a 1 Ethernet|IPv6
+6ecc571b5c44f92a 1 Ethernet|IPv6|Payload
 0e5afb175b3450b7 1 Ethernet|PPPoE|Payload
 5ddfd99f0c52e3e4 1 Ethernet|IPv4|DecodeFailure @ Ethernet|IPv4|!VRRP
 96a36126ec260840 1 Ethernet|IPv6|GRE|802.1Q|IPv4|UDP|VXLAN|DecodeFailure @ Ethernet|IPv6|GRE|802.1Q|IPv4|UDP|VXLAN|!Ethernet
@@ -2705,12 +2708,12 @@ cbf29ce484222325 1 DecodeFailure @ !Ethernet
 2dd85531dc9e3121 1 Ethernet|ERSPAN|Ethernet|Payload
 29e699716361861a 1 Ethernet|MPLS|Payload
 d470dc0683a06ba3 1 Ethernet|EAPOL|Payload
-d28326827efeb55d 1 Ethernet|IPv4|IPv6Fragment|Payload
-070dc601a02833c9 1 Ethernet|IPv4|IPv6Fragment|Payload
+d28326827efeb55d 1 Ethernet|IPv4|IPv6Fragment|GRE|ERSPAN|Ethernet|Payload
+070dc601a02833c9 1 Ethernet|IPv4|IPv6Fragment|DecodeFailure @ Ethernet|IPv4|IPv6Fragment|!TCP
 65912ed9cf6002f0 1 Ethernet|MPLS|Payload
 6ec8c4014469ecc6 113 LinuxSLL|Payload
 f5ac71940f628107 12 IPv4|DecodeFailure @ IPv4|!VRRP
-f5082181a1b9d556 12 IPv4|GRE|IPv4|IPv6Fragment|Payload
+f5082181a1b9d556 12 IPv4|GRE|IPv4|IPv6Fragment|UDPLite|Payload
 2933dd323e7f0bc2 1 Ethernet|PPPoE|Payload
 8f606bca59457e93 113 LinuxSLL|MPLS|Payload
 582a6b264456ae8f 1 Ethernet|ARP
@@ -2722,7 +2725,7 @@ ebe645f020a60805 1 DecodeFailure @ !Ethernet
 b54d700749161db0 1 Ethernet|802.1Q|PPPoE|Payload
 ffbf2f7faac41dda 1 Ethernet|802.1Q|MPLS|Payload
 8be86f6a801e7370 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
-7d35d2d2f1d4dd02 1 Ethernet|IPv6|IPv6Fragment|Payload
+7d35d2d2f1d4dd02 1 Ethernet|IPv6|IPv6Fragment|IPv6|UDP|DecodeFailure @ Ethernet|IPv6|IPv6Fragment|IPv6|UDP|!DNS
 aa1907527c5ecb98 1 Ethernet|PPPoE|Payload
 a96363d2a92bd457 1 Ethernet|Payload
 d6c9c267f96849fc 1 Ethernet|IPv4|SCTP
@@ -2794,7 +2797,7 @@ e290a5e65f6838a0 1 Ethernet|IPv4|EtherIP|Ethernet|Payload
 901dab1377afd175 113 LinuxSLL|IPv6|ICMPv4|Payload
 299dd8c70a793cf8 1 Ethernet|Payload
 b5c41f5852da7d36 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
-f3e9432f3247b40e 1 Ethernet|IPv4|IPv6Fragment|Payload
+f3e9432f3247b40e 1 Ethernet|IPv4|IPv6Fragment|IPv6Fragment|IGMP
 91d372ce37d0f339 1 Ethernet|LLC|802.1Q|ARP
 1c15222697eebd99 1 Ethernet|Payload
 3794d92ef31d0307 1 Ethernet|IPv4|DecodeFailure @ Ethernet|IPv4|!VRRP
@@ -2809,7 +2812,7 @@ e72e9e2a657a99f9 1 Ethernet|LLC|DecodeFailure @ Ethernet|LLC|!CDP
 181bc1198d38b9c2 1 Ethernet|PPPoE|Payload
 c878f06a6618e330 1 Ethernet|Payload
 97a24cb66d074c07 1 Ethernet|ERSPAN|Ethernet|Payload
-7274e1745a21f161 12 IPv6|UDP|L2TP|PPP|Payload
+7274e1745a21f161 12 IPv6|UDP|DecodeFailure @ IPv6|UDP|!L2TP
 b544ed663bb3e4b3 1 Ethernet|IPv4|AH|SCTP
 001423c62f26303e 113 LinuxSLL|IPv6|UDP|Payload
 16113bcee08d55ab 1 Ethernet|Payload
@@ -2831,7 +2834,7 @@ ca3c32ab472adb54 1 Ethernet|MPLS|IPv6|DecodeFailure @ Ethernet|MPLS|IPv6|!IPv6
 10bbaaf81a74172f 113 LinuxSLL
 b242acef2cb6861c 1 Ethernet|802.1Q|ARP
 677435f6c447b959 1 Ethernet|MPLS|Payload
-6fb4f2e00bbc2834 1 Ethernet|IPv4|IPv6Fragment|Payload
+6fb4f2e00bbc2834 1 Ethernet|IPv4|IPv6Fragment|AH|Payload
 482b3ba8dd2f81a8 1 Ethernet|DecodeFailure @ Ethernet|!PPPoE
 a4222a486fdc80dd 113 LinuxSLL|DecodeFailure @ LinuxSLL|!LLDP
 3be169009476d565 1 Ethernet|MPLS|Payload
@@ -2843,7 +2846,7 @@ c39ca866bb71c68e 1 Ethernet|Payload
 dced2e9610e3d397 1 Ethernet|Payload
 052dd4eb89a6ec38 1 Ethernet|PPPoE|Payload
 71ecb97b5ee1ea82 1 Ethernet|MPLS|Payload
-9308d8f8ef11f6a4 1 Ethernet|Ethernet|IPv6
+9308d8f8ef11f6a4 1 Ethernet|Ethernet|IPv6|Payload
 a771d3e44cdaa5ad 1 Ethernet|802.1Q|ERSPAN|DecodeFailure @ Ethernet|802.1Q|ERSPAN|!Ethernet
 8d4f40c412dcf085 1 Ethernet|802.1Q|DecodeFailure @ Ethernet|802.1Q|!LLDP
 9557a50f9d1ecd62 12 IPv6|IPv4|TCP|TLS
@@ -3052,7 +3055,7 @@ c21700e21d1ccb25 1 Ethernet|Payload
 d80386bb517569ac 1 Ethernet|ERSPAN|Ethernet|Payload
 4147afcf1439c132 1 Ethernet|MPLS|Payload
 fcaf4ab10833f241 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
-b6bbdc9d9982d5ee 12 IPv6|IPv6Fragment|Payload
+b6bbdc9d9982d5ee 12 IPv6|IPv6Fragment|GRE|IPv4|Payload
 5f481c4950585bd3 1 Ethernet
 4b395cf4331fe553 12 IPv4|Payload
 0f7dae31394237ea 113 LinuxSLL|ARP
@@ -3069,7 +3072,7 @@ fd2133fd500e27ce 1 Ethernet|Payload
 ca2236add72c720f 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
 0b13a22dec1765c0 1 Ethernet|802.1Q|Payload
 828847719a31f604 1 Ethernet|LLC|IPv6|UDP|DecodeFailure @ Ethernet|LLC|IPv6|UDP|!DNS
-0e820daa75598052 1 Ethernet|ERSPAN|Ethernet|Payload
+0e820daa75598052 1 Ethernet|ERSPAN|IPv6|Payload
 a9ec824c00cceffb 1 Ethernet|Payload
 4d2e7a59a3f97c61 1 Ethernet|ARP
 0af9418c23d18c65 1 Ethernet|IPv4|DecodeFailure @ Ethernet|IPv4|!SCTP
@@ -3089,7 +3092,7 @@ c3781e6ef9783faa 1 Ethernet|MPLS|Payload
 7f6f41904daccd37 1 Ethernet|Payload
 a02b954fa553e768 1 Ethernet|IPv6|TCP|Payload
 b3d6bb3afe3ac88a 1 Ethernet|IPv4|IPv6|TCP|Payload
-edbbd9f3e69a9886 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
+edbbd9f3e69a9886 1 Ethernet|ERSPAN|Payload
 14cceb7febfefc87 12 IPv4|Payload
 2f69de3c164234f3 1 Ethernet|Payload
 30ed7fa5b99e8531 1 Ethernet|ARP
@@ -3097,7 +3100,7 @@ bcb8cd4f7b6f370c 1 Ethernet|EAPOL|Payload
 796987987e5ab361 1 Ethernet|MPLS|Payload
 d57b179715ecce30 12 IPv6|ICMPv6|Payload
 5b20a265ca45e406 113 LinuxSLL|IPv4|GRE|MPLS|Payload
-117711fd475d74c8 12 IPv6|IPv6Fragment|Payload
+117711fd475d74c8 12 IPv6|IPv6Fragment|DecodeFailure @ IPv6|IPv6Fragment|!SCTP
 a73559b48427b8a0 1 Ethernet|MPLS|Payload
 3905569b2174d982 1 Ethernet|DecodeFailure @ Ethernet|!Ethernet
 95f5bfb88e9e6091 113 LinuxSLL|MPLS
@@ -3155,7 +3158,7 @@ e15a88f169057c5f 1 Ethernet|802.1Q|IPv4|Payload
 d67199d2a9d1ac48 1 Ethernet|IPv6|ESP
 a21ffe4e34252ccb 1 Ethernet|MPLS|DecodeFailure @ Ethernet|MPLS|!IPv6
 144e118bb8b6b94c 1 Ethernet|802.1Q|LLC|Payload
-4ace74a7c5ea01de 1 Ethernet|IPv6|GRE|IPv4|IPv6Fragment|Payload
+4ace74a7c5ea01de 1 Ethernet|IPv6|GRE|IPv4|IPv6Fragment|DecodeFailure @ Ethernet|IPv6|GRE|IPv4|IPv6Fragment|!IPv6
 8e3bcfc347cc89da 1 Ethernet|DecodeFailure @ Ethernet|!ARP
 45b9cbb56871d4df 1 Ethernet|LLC|DecodeFailure @ Ethernet|LLC|!STP
 6febf9751cd68ff6 1 Ethernet|IPv6|UDP|DecodeFailure @ Ethernet|IPv6|UDP|!VXLAN
@@ -3187,7 +3190,7 @@ c02b005b51885b49 1 DecodeFailure @ !Ethernet
 9efa4bf1830698a5 1 Ethernet|802.1Q|MPLS|Payload
 84f2df3ebc820f26 1 Ethernet|Payload
 9dd9beebbef6fd1e 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
-2ca167b8c67f7090 1 Ethernet|IPv6|IPv6Fragment|Payload
+2ca167b8c67f7090 1 Ethernet|IPv6|IPv6Fragment|EtherIP|Ethernet|ARP
 2ef52204ee6ba697 1 Ethernet|Payload
 b6521fc42ba6559b 12 IPv6|UDP|Payload
 afdae5fcfa90e6c5 1 Ethernet|Payload
@@ -3221,7 +3224,7 @@ bf94aff929f07fc5 12 IPv6|Payload
 606e9bce096b54b3 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
 fb1acbe23a7b95e4 1 Ethernet|EAPOL|Payload
 2778bbf971afd47d 1 Ethernet|PPPoE|Payload
-60476f5972fe621e 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
+60476f5972fe621e 1 Ethernet|ERSPAN|Payload
 fb5269b2f477e28f 1 Ethernet|PPPoE|Payload
 a27c7d90e2ca0105 1 Ethernet|IPv6|TCP
 2e3133ececbb7c32 1 Ethernet|MPLS|Payload
@@ -3244,7 +3247,7 @@ c78c503ef087aadf 113 LinuxSLL|MPLS|Payload
 29ba454ceb34045f 12 IPv6|VRRP
 3e586d7b53a35d3d 12 IPv6|GRE|IPv4|IPv4|EtherIP|Ethernet|Payload
 0dc58c3a745a492a 1 Ethernet|LLC|EAPOL|Payload
-f2f6e698b287bfdc 1 Ethernet|IPv4|IPv6Fragment|Payload
+f2f6e698b287bfdc 1 Ethernet|IPv4|IPv6Fragment|ICMPv6|Payload
 21ddba6b18632989 113 LinuxSLL|Payload
 d07e56f77214066c 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
 1fbe942db7726fdd 1 Ethernet|IPv4|IPv6HopByHop|Payload
@@ -3274,7 +3277,7 @@ c5596bc26c5b253c 1 Ethernet|Payload
 6dea70d0b9a675d6 1 Ethernet|MPLS|Payload
 c02b005b51885b49 1 DecodeFailure @ !Ethernet
 cad03bf79d0d85c0 1 Ethernet|PPPoE|Payload
-22328e91f173e03b 1 Ethernet|802.1Q|IPv4|IPv6Fragment|Payload
+22328e91f173e03b 1 Ethernet|802.1Q|IPv4|IPv6Fragment|UDP|Payload
 4c66fff1418ab8ee 1 Ethernet|ARP
 5f47ce495057d749 1 Ethernet
 0a8a57c45af3a63f 1 Ethernet|IPv6|UDP|Syslog
@@ -3302,7 +3305,7 @@ df4bc0d6faeaeb2a 1 Ethernet|Ethernet|DecodeFailure @ Ethernet|Ethernet|!LLDP
 8ed7995f81a8ec8f 1 DecodeFailure @ !Ethernet
 7df07539b48c76e7 1 Ethernet|Payload
 2f0fc1cba4cff987 1 Ethernet|PPPoE|Payload
-7bfb7740d1baa5b7 12 IPv6
+7bfb7740d1baa5b7 12 IPv6|Payload
 691569c0b9cefa13 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
 ca9fb1993aa05b63 1 Ethernet|IPv4|EtherIP|Ethernet|MPLS|Payload
 527eb261b358b43b 1 Ethernet|ARP
@@ -3321,9 +3324,9 @@ f1e8f87b462f3604 1 Ethernet|IPv4|Payload
 183950e6259c0d40 1 Ethernet|Payload
 54bd42637dda5e9d 1 Ethernet|EAPOL|Payload
 cc950ecc3f6e54da 1 Ethernet|ERSPAN|Ethernet|Payload
-b2f94d33dff86368 1 Ethernet|IPv6|IPv6|IPv6Fragment|Payload
+b2f94d33dff86368 1 Ethernet|IPv6|IPv6|IPv6Fragment|IPv6Fragment
 93eeff067fa49a8c 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
-e8c0291d976070ca 1 Ethernet|IPv4|IPv6Fragment|Payload
+e8c0291d976070ca 1 Ethernet|IPv4|IPv6Fragment|UDP|Geneve|Payload
 495c2615247d59a1 1 Ethernet|802.1Q
 5ef6d8495013911f 1 Ethernet
 b8933fc85f3619e9 1 Ethernet|IPv4|Payload
@@ -3353,7 +3356,7 @@ dcd3714e27ca8bdc 1 Ethernet|IPv6|DecodeFailure @ Ethernet|IPv6|!OSPF
 a589439f2e6890d5 1 Ethernet|IPv6|IGMP
 a35135a68941730c 1 Ethernet|Payload
 c1b912e4dd3dd9d5 1 Ethernet|Ethernet|802.1Q|MPLS|Payload
-90b6c98391e02913 1 Ethernet|IPv6|IPv4|IPv6Fragment|Payload
+90b6c98391e02913 1 Ethernet|IPv6|IPv4|IPv6Fragment|IPv6DestinationOptions
 10bbcbf81a744f42 113 LinuxSLL
 5f6a932fcbd3c02c 1 Ethernet|IPv4|Payload
 a54f406dc4e74305 1 Ethernet|IPv6|DecodeFailure @ Ethernet|IPv6|!IGMP
@@ -3398,7 +3401,7 @@ a6454fd7cc7dbae3 1 Ethernet|EAPOL|Payload
 24d2fc6398523f9e 1 Ethernet|IPv6|DecodeFailure @ Ethernet|IPv6|!VRRP
 e8ad86d1fe89cd8b 1 Ethernet|IPv4|IGMP
 7039b6c1837bd6bf 1 Ethernet|LLC|IPv4|DecodeFailure @ Ethernet|LLC|IPv4|!IPv6HopByHop
-9c1cd086f6162fb0 1 Ethernet|IPv6|IPv6|IPv6Fragment|Payload
+9c1cd086f6162fb0 1 Ethernet|IPv6|IPv6|IPv6Fragment|ICMPv4|Payload
 8d23fef3720a644e 1 Ethernet|Payload
 da86333ffd4fe5e1 1 Ethernet|Ethernet|IPv6|UDP|GTPv1|IPv6|TCP|Payload
 4fd6c81d1d0bb8ed 1 Ethernet|Payload
@@ -3462,7 +3465,7 @@ ad439b1ad90cacba 1 Ethernet|IPv6|IPv6Routing|IPv6|ICMPv6|Payload
 a2705b3758bcdf3b 1 Ethernet|LLC|STP
 2fbcdbd2ad604ecf 113 LinuxSLL|ARP
 8e6b69865bc77eb7 1 Ethernet|802.1Q|ERSPAN|Ethernet|Payload
-367977a59d5df4d7 12 IPv6|IPv6DestinationOptions
+367977a59d5df4d7 12 IPv6|IPv6DestinationOptions|Payload
 c356a1f5e02d3119 1 Ethernet|IPv6|UDP|DNS
 cb762bf0b0636d73 1 Ethernet|PPPoE|Payload
 27256ce288ae00cb 1 Ethernet|ARP
@@ -3494,14 +3497,14 @@ d04d62195152e5a7 1 Ethernet|ERSPAN|Ethernet|Payload
 47b5d376ef7f01a7 1 Ethernet|PPPoE|Payload
 4e31eec48f03b081 1 Ethernet|802.1Q|IPv4|Payload
 2cd3ac5046a76fa3 113 LinuxSLL|Payload
-ca70ec02b773880a 12 IPv6
+ca70ec02b773880a 12 IPv6|Payload
 f6a1f89ca186ec61 1 Ethernet|IPv4|IPv6|TCP|Payload
 1210115650cc831f 1 Ethernet|Payload
 a50157d9fd3ffe2d 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
 113fed76bdcd9a3e 1 Ethernet|Ethernet|Ethernet|ERSPAN|Ethernet|Payload
 8dca8d16386c5b77 1 Ethernet|IPv4|IGMP
 431e9d80d8c579ca 12 IPv4|GRE|DecodeFailure @ IPv4|GRE|!LLDP
-4cee7e585b3e5db5 12 IPv6
+4cee7e585b3e5db5 12 IPv6|Payload
 b49102acef7a8c8e 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
 89f86424285c5225 1 Ethernet|MPLS|Payload
 956f12925c3e2ae6 113 LinuxSLL|MPLS|Payload
@@ -3554,7 +3557,7 @@ c53be1a5658a4bdb 1 Ethernet|IPv4|TCP|TLS
 e20d5f94f27a3e0a 113 LinuxSLL|DecodeFailure @ LinuxSLL|!ERSPAN
 8f428a477e8f3fb7 1 Ethernet|MPLS|Payload
 cee3d5fe19e9bd8b 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
-63d1f435ef542595 12 IPv6
+63d1f435ef542595 12 IPv6|Payload
 c273b46e5a2977b4 1 Ethernet|Payload
 74415b29a9c9756e 113 LinuxSLL|DecodeFailure @ LinuxSLL|!PPPoE
 5b94e39d98fcd358 12 IPv6|ESP
@@ -3704,7 +3707,7 @@ a6cb2a13f7f1a50f 12 IPv4|AH|IPv6Routing|DecodeFailure @ IPv4|AH|IPv6Routing|!IGM
 c442eec3d1bd6f3c 1 Ethernet|Ethernet|MPLS|Payload
 9c56a0483f961319 113 LinuxSLL|Payload
 83abf1bc8dce11b3 12 IPv6|TCP
-6f6e0dad9165b849 1 Ethernet|LLC|802.1Q|ERSPAN|Ethernet|Payload
+6f6e0dad9165b849 1 Ethernet|LLC|802.1Q|ERSPAN|Payload
 d40561a70c9ba0a2 113 LinuxSLL|MPLS|Payload
 7654bd28e6c4670d 113 LinuxSLL|DecodeFailure @ LinuxSLL|!LLDP
 51636dfcb042e397 1 DecodeFailure @ !Ethernet
@@ -3713,7 +3716,7 @@ e2c7faba18cb02c1 1 Ethernet|Payload
 18d50edb05b11bf6 113 LinuxSLL|Payload
 3170e7bfe97d2b87 1 Ethernet|Payload
 c89191989cdbc758 1 Ethernet|IPv6|Payload
-9c19ad448f6a10d2 1 Ethernet|IPv6|IPv6Fragment|Payload
+9c19ad448f6a10d2 1 Ethernet|IPv6|IPv6Fragment|IPv6HopByHop|IPv6HopByHop
 45d9a6b4de6e9f6c 1 Ethernet|MPLS|Payload
 ac7507b3964bad2a 1 Ethernet|IPv6|TCP
 ca4622dfb3074bb5 113 LinuxSLL|ERSPAN|DecodeFailure @ LinuxSLL|ERSPAN|!Ethernet
@@ -3766,7 +3769,7 @@ edbfbc3182fdbabb 12 IPv4|Payload
 644df0b3735720ed 1 Ethernet|IPv4|UDP|DecodeFailure @ Ethernet|IPv4|UDP|!DHCPv4
 766cee60c4e1edf5 1 Ethernet|PPPoE|Payload
 44104236db049d47 1 Ethernet|ERSPAN|Ethernet|Payload
-cab4cea480ea0666 1 Ethernet|IPv4|IPv6Fragment|Payload
+cab4cea480ea0666 1 Ethernet|IPv4|IPv6Fragment|DecodeFailure @ Ethernet|IPv4|IPv6Fragment|!VRRP
 09a4b5cf95e26d7a 1 Ethernet|MPLS|IPv4
 87cbc6508d98f78d 12 IPv4|ESP
 63216d689ad5abe4 1 Ethernet|IPv6|IPv6DestinationOptions|UDP|DecodeFailure @ Ethernet|IPv6|IPv6DestinationOptions|UDP|!WireGuard
@@ -3782,7 +3785,7 @@ fe12805dbfd2353f 1 Ethernet|802.1Q|IPv6|UDPLite|Payload
 b6668a86daab029c 1 Ethernet|ERSPAN|Ethernet|Payload
 a18a9e63d6aeabda 12 IPv4|Payload
 8cffa38b0b42b10e 1 Ethernet|EAPOL|Payload
-b5d11ca3a286ce90 1 Ethernet|IPv6|UDP|L2TP|PPP|Payload
+b5d11ca3a286ce90 1 Ethernet|IPv6|UDP|DecodeFailure @ Ethernet|IPv6|UDP|!L2TP
 3002c23fd784fc49 12 IPv4|TCP|Payload
 38c66e34c5ed32d3 1 Ethernet|ARP
 2157500d9df4d9c8 1 Ethernet|IPv6|Payload
@@ -3793,7 +3796,7 @@ ebe645f020a60805 1 DecodeFailure @ !Ethernet
 f4a2ce2ba3c952d8 1 Ethernet|Ethernet|IPv4|Payload
 a2dae823f4d11466 1 Ethernet|802.1Q|Payload
 687d06d97fa035f8 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
-b9844bb802fd223c 12 IPv6
+b9844bb802fd223c 12 IPv6|Payload
 55afddcd3a33544f 1 Ethernet|Payload
 259db1a4ae97e90e 113 LinuxSLL|MPLS|Payload
 d511caf19c8cb2d2 1 Ethernet|PPPoE|Payload
@@ -3849,7 +3852,7 @@ aaeaae4ad5a7a37c 12 IPv4|Payload
 7086c1508d286d29 1 Ethernet|MPLS|Payload
 4c3c29a9a8951a91 1 Ethernet|IPv4|Payload
 ebf4ea983431bcf0 113 LinuxSLL|Payload
-8095c25f4fec48f1 1 Ethernet|IPv6|IPv6Fragment|Payload
+8095c25f4fec48f1 1 Ethernet|IPv6|IPv6Fragment|IPv6Routing|TCP|Payload
 0a56ab0f786ab877 113 LinuxSLL|MPLS|Payload
 d821b600a3b56d05 1 Ethernet|PPPoE|Payload
 bf8420918eddd17a 1 Ethernet|IPv6|GRE|DecodeFailure @ Ethernet|IPv6|GRE|!LLDP
@@ -3993,7 +3996,7 @@ f80f074fc2c78c39 1 Ethernet|DecodeFailure @ Ethernet|!ERSPAN
 3c7e67e98d656bb9 113 LinuxSLL|Payload
 c00c45d5a6e00a17 1 Ethernet|DecodeFailure @ Ethernet|!ARP
 b94fb44a3e3a57cd 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
-9ff51f6d45a0d54e 1 Ethernet|IPv4|IPv6Fragment|Payload
+9ff51f6d45a0d54e 1 Ethernet|IPv4|IPv6Fragment|TCP|Payload
 de1e434b721a4766 1 Ethernet|MPLS|Payload
 45ce33a06030cdc2 1 Ethernet|IPv6|DecodeFailure @ Ethernet|IPv6|!VRRP
 b42c726fc7ffb29f 1 Ethernet|PPPoE|Payload
@@ -4037,7 +4040,7 @@ b54229333959b683 1 Ethernet|PPPoE|Payload
 51636dfcb042e397 1 DecodeFailure @ !Ethernet
 5f47de495057f279 1 Ethernet
 00c34191d167a4ce 1 Ethernet|ARP
-43533ef212e4a8ed 1 Ethernet|IPv4|IPv6Fragment|Payload
+43533ef212e4a8ed 1 Ethernet|IPv4|IPv6Fragment|ESP
 54bc84bc6beae783 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
 b348fbeb30277437 1 Ethernet|PPPoE
 5bac4038f9afcaba 1 Ethernet|ERSPAN|Ethernet|Payload
@@ -4059,7 +4062,7 @@ a85409ff06e2b43e 1 Ethernet|EAPOL|Payload
 4e5fd074fdf2ef81 1 Ethernet|Ethernet|802.1Q|Payload
 0bd4b0c5ae299f9c 1 Ethernet|IPv4|IGMP
 2c3aa5de72438d45 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
-6437bfd101732a91 1 Ethernet|IPv6|IPv6Fragment|Payload
+6437bfd101732a91 1 Ethernet|IPv6|IPv6Fragment|SCTP
 b41d2cacef17e35e 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
 781daa8749bd4daa 12 IPv4|SCTP
 ee65d6330f17e06f 1 Ethernet|Payload
@@ -4070,7 +4073,7 @@ dedfe70c8e0cfa5d 1 Ethernet|IPv4|ICMPv4|Payload
 9afc3db85b44c12f 1 Ethernet|PPPoE|Payload
 dcf7c541fd531087 1 Ethernet|MPLS|Payload
 72e5bdc01fa021c4 1 Ethernet|LLC|DecodeFailure @ Ethernet|LLC|!CDP
-0efea8029c29ebd6 1 Ethernet|ERSPAN|Ethernet|Payload
+0efea8029c29ebd6 1 Ethernet|ERSPAN|Payload
 60bffefc5790006a 12 IPv6|TCP|Payload
 67fd242c1342830f 12 IPv4|UDP|DHCPv6
 9bbd49746f287111 1 Ethernet|PPPoE|Payload
@@ -4087,7 +4090,7 @@ aab967b1e807731c 1 Ethernet|Payload
 e16760ce704ae307 1 Ethernet|Payload
 e51012ac00a21def 1 Ethernet|Payload
 cd87128e4413f3f3 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
-61949591b63ba38c 12 IPv4|IPv6Fragment|Payload
+61949591b63ba38c 12 IPv4|IPv6Fragment|ICMPv6|Payload
 02fae2491bb772de 1 Ethernet|PPPoE|Payload
 5b538795c562e055 1 Ethernet|MPLS|Payload
 2f9793049f09e93d 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
@@ -4145,7 +4148,7 @@ faea1a1debbe8859 12 IPv6|Payload
 8a6cc8722d265e10 1 Ethernet|PPPoE|Payload
 1792db57bf415746 1 Ethernet|DecodeFailure @ Ethernet|!LLDP
 acfeb79228cb59a8 1 DecodeFailure @ !Ethernet
-923d4835b40422e5 1 Ethernet|IPv4|IPv6Fragment|Payload
+923d4835b40422e5 1 Ethernet|IPv4|IPv6Fragment|UDP|DecodeFailure @ Ethernet|IPv4|IPv6Fragment|UDP|!DNS
 abdea0cd08c05881 113 LinuxSLL|802.1Q|Payload
 acfeb79228cb59a8 1 DecodeFailure @ !Ethernet
 3f11739385717727 1 Ethernet|DecodeFailure @ Ethernet|!EAPOL
@@ -4303,7 +4306,7 @@ fd2092bc1002df02 1 Ethernet|MPLS|Payload
 609d26040bfc0d94 113 LinuxSLL|IPv6|Payload
 bc662c3c5cde20d2 1 Ethernet|MPLS|Payload
 2c5e290f1477d559 1 Ethernet|IPv4|UDP|DNS
-0732441813188ffa 12 IPv4|IPv6Fragment|Payload
+0732441813188ffa 12 IPv4|IPv6Fragment|AH|UDP|DTLS
 84c3153a186a4c76 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
 9d01ac37bb853bfc 1 Ethernet|LLC|DecodeFailure @ Ethernet|LLC|!CDP
 2f6ea8c799ba7ed6 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
@@ -4359,7 +4362,7 @@ f3e42bda6b8519e2 1 Ethernet|Payload
 ac6ae92a228980c3 1 Ethernet|Ethernet|IPv4|GRE|IPv4|Payload
 3339ea3e8999c08f 12 IPv4|TCP|TLS
 46a3d212b168341a 1 Ethernet|Payload
-f064f66e9aaf1cc3 1 Ethernet|IPv4|IPv6Fragment|Payload
+f064f66e9aaf1cc3 1 Ethernet|IPv4|IPv6Fragment|TCP|Payload
 7e5186077a20c15d 1 DecodeFailure @ !Ethernet
 14f84a3e2c710991 1 Ethernet|IPv6|TCP|Payload
 0cc564b259967470 1 Ethernet|IPv4|AH|Payload
@@ -4374,7 +4377,7 @@ b418948b12d89618 113 LinuxSLL|IPv4|TCP
 53e98e774d0993a4 1 Ethernet|IPv4|IGMP
 628d42dd43551bcf 1 Ethernet|PPPoE|Payload
 4078268d422b6d52 12 IPv6|IPv6|UDP|DecodeFailure @ IPv6|IPv6|UDP|!SIP
-c682c1ea95d0b3e8 1 Ethernet|IPv4|IPv6Fragment|Payload
+c682c1ea95d0b3e8 1 Ethernet|IPv4|IPv6Fragment|IGMP
 6edb0d0324f76e2f 1 Ethernet|Payload
 ac092a4266e1dd80 1 Ethernet|ARP
 765ab25fb6990b2f 113 LinuxSLL|PPPoE|Payload
@@ -4427,7 +4430,7 @@ f2e7dbc2621c1c07 113 LinuxSLL|PPPoE|Payload
 bfa3814412508a34 1 Ethernet|Ethernet|MPLS|Payload
 e5cf950da63330e5 12 IPv6|EtherIP|Ethernet|PPPoE|Payload
 1812a8800d716f39 12 IPv4|TCP|Payload
-5a9363577c34552e 1 Ethernet|IPv4|IPv6Fragment|Payload
+5a9363577c34552e 1 Ethernet|IPv4|IPv6Fragment|IPv4|Payload
 d8a1569c76a7c9c6 1 Ethernet|LLC|DecodeFailure @ Ethernet|LLC|!CDP
 69870f41b08a4fe7 12 IPv4|ESP
 3e8690888985d889 1 Ethernet|ERSPAN|DecodeFailure @ Ethernet|ERSPAN|!Ethernet
@@ -4840,7 +4843,7 @@ feecf894d570be9b 12 IPv4|UDP|DHCPv6
 d850d7956f189564 12 IPv4|UDP|VXLAN|Ethernet|Payload
 b83dc1dc0f4a9701 12 IPv4|UDP|Geneve|Payload
 e7690ed3f5777ae8 12 IPv4|TCP|Payload
-84d6354760d10828 12 IPv4|UDP|L2TP|PPP|Payload
+84d6354760d10828 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 91658000c631dc4e 12 IPv4|UDP|Payload
 5f7ac5229a55acb5 12 IPv4|UDP|Payload
 455688db5f45e309 12 IPv4|TCP|Payload
@@ -4921,31 +4924,31 @@ e472ef136b1dfbba 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 120ab0f6f2158eec 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 90385648b6132e0c 12 IPv4|TCP|Payload
 385793deb6604519 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
-6bf8c04debb73bc0 12 IPv4|UDP|L2TP|Payload
+6bf8c04debb73bc0 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 b6852d16b0811052 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 057c651114247d82 12 IPv4|TCP|Payload
-a4f2ad919d10adc6 12 IPv4|UDP|L2TP|Payload
-b9dea31bf6169dfb 12 IPv4|UDP|L2TP|PPP|Payload
+a4f2ad919d10adc6 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
+b9dea31bf6169dfb 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 6dc9e90e4d27b102 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 6b49c3e5dc92a3c4 12 IPv4|TCP|Payload
-dc72392d184659dc 12 IPv4|UDP|L2TP|PPP|Payload
+dc72392d184659dc 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 42ec058d9ba7282a 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 9f703d74d1b25ac8 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 82f16d2d57fb4f7e 12 IPv4|TCP|TLS
-4ba3d6f0d28381c6 12 IPv4|UDP|L2TP|Payload
+4ba3d6f0d28381c6 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 cdcdf6a9e2524104 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
-83f81d8506d0c174 12 IPv4|UDP|L2TP|Payload
+83f81d8506d0c174 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 562ea335caaaaa36 12 IPv4|TCP|Payload
-9b8bf355e2943308 12 IPv4|UDP|L2TP|PPP|Payload
+9b8bf355e2943308 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 a9c8c0cae79023a3 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
-7baab372551c9ce0 12 IPv4|UDP|L2TP|PPP|Payload
+7baab372551c9ce0 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 00952725446389d9 12 IPv4|TCP|Payload
 66abdc5ef25eae37 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
-81bf5b24aac8de9b 12 IPv4|UDP|L2TP|PPP|Payload
+81bf5b24aac8de9b 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 8ce8216ff5d42aae 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 24eab4db945aeee3 12 IPv4|TCP|Payload
 ec4ead2b9c5677e4 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
-433d33358afbb86f 12 IPv4|UDP|L2TP|Payload
+433d33358afbb86f 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 3e92349af5362189 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!DNS
 4bc946cd00b4537c 12 IPv4|TCP|Payload
 7bc0d1597b91fde6 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!DNS
@@ -4960,7 +4963,7 @@ fdd52a79bae71a91 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 83c463419f2cc352 12 IPv4|UDP|VXLAN|Ethernet|Payload
 4219094f18b3e2f1 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 a1460ae245aa377b 12 IPv4|TCP|Payload
-fba2ad92245d9cf1 12 IPv4|UDP|L2TP|PPP|Payload
+fba2ad92245d9cf1 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 2bd2b79a2de2cfb9 12 IPv4|UDP|Payload
 56aea02ea8bbd09e 12 IPv4|UDP|Payload
 fc3e63a31df2f0d9 12 IPv4|TCP|Payload
@@ -5000,7 +5003,7 @@ e4a9bb7988e668b8 12 IPv4|TCP|Payload
 191de798a5756d76 12 IPv4|UDP|VXLAN|Ethernet|Payload
 be143fcfdbb962a2 12 IPv4|UDP|Geneve|Payload
 a1460ae245aa377b 12 IPv4|TCP|Payload
-eec2b0f2cdfc7de2 12 IPv4|UDP|L2TP|PPP|Payload
+eec2b0f2cdfc7de2 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 2e917540e5e30a2a 12 IPv4|UDP|Payload
 545a26986549295a 12 IPv4|UDP|Payload
 fcb146ab05678386 12 IPv4|TCP|Payload
@@ -5080,7 +5083,7 @@ bb05699c9a5d695d 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 2e554a453f15c4fc 12 IPv4|UDP|VXLAN|Ethernet|LLC|Payload
 47a3022282f657e4 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 d7b2ed8466a38b8a 12 IPv4|TCP|Payload
-3cb6e7537a304f55 12 IPv4|UDP|L2TP|Payload
+3cb6e7537a304f55 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 60430a3d17e298e7 12 IPv4|UDP|Payload
 0888cdabf8795d43 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!QUIC
 2bb1cbcb4bc946bb 12 IPv4|TCP|Payload
@@ -5120,7 +5123,7 @@ c36e0dde82d5f243 12 IPv4|TCP|Payload
 1558380f5dfc8ffb 12 IPv4|UDP|VXLAN|Ethernet|Payload
 dd570b0bd7bfaa6b 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 066e41cd937b1c8f 12 IPv4|TCP|Payload
-77fe241180111d39 12 IPv4|UDP|L2TP|PPP|Payload
+77fe241180111d39 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 d393182c6991f6c2 12 IPv4|UDP|Payload
 8ccb7379242e13b4 12 IPv4|UDP|Payload
 4e081ca4abcad7bb 12 IPv4|TCP|Payload
@@ -5160,7 +5163,7 @@ b19ee09b0ca89ed3 12 IPv4|UDP
 41467c79ab374fc1 12 IPv4|UDP|VXLAN|Ethernet|Payload
 1c08ab4363ee79fd 12 IPv4|UDP|Geneve|Payload
 2aead7dabf8b6d86 12 IPv4|TCP|Payload
-3ba99a7cf88c64a2 12 IPv4|UDP|L2TP|PPP|Payload
+3ba99a7cf88c64a2 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 cbe1b2c05fbc5825 12 IPv4|UDP|Payload
 2034484ce3cff3cf 12 IPv4|UDP|Payload
 12e0d31fb301a165 12 IPv4|TCP|Payload
@@ -5240,7 +5243,7 @@ da9df9d3a2ad3984 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!DNS
 65b94c4800c5aebf 12 IPv4|UDP|VXLAN|Ethernet|LLC|Payload
 742666cd64d79f5a 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 4e42e3238d5fc045 12 IPv4|TCP|Payload
-cc1f11964a4124b0 12 IPv4|UDP|L2TP
+cc1f11964a4124b0 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 fc9b2595db34ce39 12 IPv4|UDP|Payload
 59c98afdc7b8548e 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!QUIC
 21756712043288a7 12 IPv4|TCP|Payload
@@ -5280,7 +5283,7 @@ c2dff36a3518e615 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 f7df2dad69fabba1 12 IPv4|UDP|VXLAN|Ethernet|Payload
 6f64074d946c2a54 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 135b76a1b472e699 12 IPv4|TCP|Payload
-46ba36a29c2f397f 12 IPv4|UDP|L2TP|PPP|Payload
+46ba36a29c2f397f 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 41ee61b04ae11d7e 12 IPv4|UDP|Payload
 59b5a6b1df026731 12 IPv4|UDP|Payload
 9910fce72862a852 12 IPv4|TCP|Payload
@@ -5320,7 +5323,7 @@ b4f0d70c95d04176 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 6bb398b36b55a269 12 IPv4|UDP|VXLAN|Ethernet|Payload
 914bbbe1434465b8 12 IPv4|UDP|Geneve|Payload
 77cac889a40909f7 12 IPv4|TCP|Payload
-f9bb4ceeaba7e184 12 IPv4|UDP|L2TP|PPP|Payload
+f9bb4ceeaba7e184 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 4bc80cdbacd7d3ca 12 IPv4|UDP|Payload
 702fba07d461cf0a 12 IPv4|UDP|Payload
 4a5ddc50ad24f7d7 12 IPv4|TCP|Payload
@@ -5400,7 +5403,7 @@ bcd7b3c257f5860c 12 IPv4|UDP|DHCPv6
 1e48d42e55dcc75a 12 IPv4|UDP|VXLAN|Ethernet|LLC|Payload
 67c6d4ef8440f2e1 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 4e6aa1f63f752998 12 IPv4|TCP|Payload
-6c4098ce385bcdeb 12 IPv4|UDP|L2TP|PPP|Payload
+6c4098ce385bcdeb 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 5af62bce6b14b103 12 IPv4|UDP|Payload
 20993cc53d0cb36f 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!QUIC
 cb25c4464658efac 12 IPv4|TCP|Payload
@@ -5440,7 +5443,7 @@ a998769e761a9f3c 12 IPv4|UDP|DHCPv6
 a5fad981e91b17d4 12 IPv4|UDP|VXLAN|Ethernet|Payload
 76f6e89165f84419 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 ed41bb7f193db5ef 12 IPv4|TCP|Payload
-ec7fd77557fad83d 12 IPv4|UDP|L2TP|PPP|Payload
+ec7fd77557fad83d 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 7982861f3aee36ec 12 IPv4|UDP|Payload
 e07157c238165a07 12 IPv4|UDP|Payload
 5eb533cca66991a1 12 IPv4|TCP|Payload
@@ -5480,7 +5483,7 @@ b199bf594736b93f 12 IPv4|UDP|DHCPv6
 b3ac42e224abcf16 12 IPv4|UDP|VXLAN|Ethernet|Payload
 712ab3dde240b237 12 IPv4|UDP|Geneve|Payload
 111e0a1fc95a635a 12 IPv4|TCP|Payload
-113ffe17eb501934 12 IPv4|UDP|L2TP|PPP|Payload
+113ffe17eb501934 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 bcaef286c2be0df7 12 IPv4|UDP|Payload
 a6f02802fda6c917 12 IPv4|UDP|Payload
 6926594daa4071cf 12 IPv4|TCP|Payload
@@ -5560,7 +5563,7 @@ d2d360b17bf40f89 12 IPv4|TCP|TLS
 3a086d0eb9163853 12 IPv4|UDP|VXLAN|Ethernet|LLC|Payload
 6e218d80353f2cdf 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 38e5ec3c9c073e89 12 IPv4|TCP|Payload
-da5f17f3d9f50f6a 12 IPv4|UDP|L2TP|PPP|Payload
+da5f17f3d9f50f6a 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 f43e5d19b8aa6701 12 IPv4|UDP|Payload
 979435cc4f788479 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!QUIC
 ca9769c0e7201999 12 IPv4|TCP|Payload
@@ -5600,7 +5603,7 @@ d26b44f778300845 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 a97981de50d1319a 12 IPv4|UDP|VXLAN|Ethernet|Payload
 74b8617566303d73 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 e4ef723319d96173 12 IPv4|TCP|Payload
-ea58709ca1ddb419 12 IPv4|UDP|L2TP|PPP|Payload
+ea58709ca1ddb419 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 d8c8c230e61052db 12 IPv4|UDP|Payload
 285a36193ad5f0b4 12 IPv4|UDP|Payload
 6c86cc43510157e5 12 IPv4|TCP|Payload
@@ -5640,7 +5643,7 @@ c1ef8f910e58370b 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!DHCPv4
 2f729ab9dfd63474 12 IPv4|UDP|VXLAN|Ethernet|Payload
 2df6a271ed0e5468 12 IPv4|UDP|Geneve|Payload
 76a5afd7c5479186 12 IPv4|TCP|Payload
-ea383e194a8763b1 12 IPv4|UDP|L2TP|PPP|Payload
+ea383e194a8763b1 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!L2TP
 7df099e683c3f7bd 12 IPv4|UDP|Payload
 738bb2ee593d57df 12 IPv4|UDP|Payload
 4b3fdd791fa188af 12 IPv4|TCP|Payload

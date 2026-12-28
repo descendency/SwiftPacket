@@ -27,6 +27,8 @@ struct AHTests: RawIPv4Building {
     @Test("an ICV too long for the length field does not trap the serializer")
     func oversizeICV() throws {
         let ah = AH(nextHeader: .tcp, spi: 1, sequenceNumber: 1, icv: Data(count: 1100))
-        #expect(try serializeLayers([ah]).count == 1112)
+        #expect(throws: SerializationError.valueTooLarge(.ah, field: "payload length")) {
+            try serializeLayers([ah])
+        }
     }
 }

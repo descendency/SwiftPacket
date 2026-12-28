@@ -79,6 +79,19 @@ func transportChecksum(
     return accumulator.finalize()
 }
 
+/// The transport checksum over the pseudo-header and `segment`: a header with
+/// its checksum field zeroed, and everything after it.
+func transportChecksum(
+    pseudo: PseudoHeaderSource, protocolNumber: UInt8, transportLength: Int,
+    segment: UnsafeMutableRawBufferPointer
+) -> UInt16 {
+    var accumulator = InternetChecksumAccumulator()
+    pseudo.accumulate(
+        into: &accumulator, protocolNumber: protocolNumber, transportLength: transportLength)
+    accumulator.update(UnsafeRawBufferPointer(segment))
+    return accumulator.finalize()
+}
+
 private func accumulate(
     header: Data, payload: SerializeBuffer, coveredLength: Int?,
     into accumulator: inout InternetChecksumAccumulator

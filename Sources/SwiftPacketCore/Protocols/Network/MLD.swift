@@ -41,7 +41,7 @@ extension ICMPv6 {
             isV2 = true
             _ = try? reader.skip(2)  // flags + QQIC
             if let count = try? reader.readUInt16() {
-                for _ in 0..<min(Int(count), 512) {
+                for _ in 0..<count {
                     guard let source = try? reader.readIPv6Address() else { break }
                     sources.append(source)
                 }
@@ -69,14 +69,14 @@ extension ICMPv6 {
         else { return nil }
 
         var records: [MLDv2Record] = []
-        for _ in 0..<min(Int(recordCount), 512) {
+        for _ in 0..<recordCount {
             guard let recordType = try? reader.readUInt8(),
                 let auxLength = try? reader.readUInt8(),
                 let sourceCount = try? reader.readUInt16(),
                 let multicast = try? reader.readIPv6Address()
             else { break }
             var sources: [IPv6Address] = []
-            for _ in 0..<min(Int(sourceCount), 512) {
+            for _ in 0..<sourceCount {
                 guard let source = try? reader.readIPv6Address() else { break }
                 sources.append(source)
             }

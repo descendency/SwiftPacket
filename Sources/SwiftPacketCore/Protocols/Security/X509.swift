@@ -166,7 +166,7 @@ public struct X509Certificate: Sendable {
 
     /// The SHA-256 digest of the DER encoding, as lowercase hex.
     public var sha256Fingerprint: String {
-        Self.hex(Data(SHA256.hash(data: der)))
+        LowercaseHex.string(digest: SHA256.hash(data: der))
     }
 
     /// The SHA-256 digest in colon-separated hex (`aa:bb:cc:…`), matching
@@ -178,7 +178,7 @@ public struct X509Certificate: Sendable {
     /// The SHA-1 digest of the DER encoding, as lowercase hex. Provided for
     /// interoperability with tools that key on SHA-1 fingerprints.
     public var sha1Fingerprint: String {
-        Self.hex(Data(Insecure.SHA1.hash(data: der)))
+        LowercaseHex.string(digest: Insecure.SHA1.hash(data: der))
     }
 
     /// The SHA-1 digest in colon-separated hex (`aa:bb:cc:…`), matching

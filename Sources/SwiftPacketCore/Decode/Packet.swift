@@ -53,8 +53,8 @@ public struct Packet: Sendable {
 
     /// The first layer of the given concrete type, if present.
     public func layer<L: Layer>(_ type: L.Type) -> L? {
-        for layer in layers {
-            if let match = layer as? L { return match }
+        for index in layers.indices {
+            if let match = cast(layers[index], to: L.self) { return match }
         }
         return nil
     }
@@ -68,7 +68,7 @@ public struct Packet: Sendable {
     /// The last (innermost) layer of the given concrete type, if present.
     public func lastLayer<L: Layer>(_ type: L.Type) -> L? {
         for layer in layers.reversed() {
-            if let match = layer as? L { return match }
+            if let match = cast(layer, to: L.self) { return match }
         }
         return nil
     }

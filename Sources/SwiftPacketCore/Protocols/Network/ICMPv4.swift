@@ -146,7 +146,9 @@ public struct ICMPv4QuotedFlow: Sendable, Hashable {
         guard headerLength >= 20 else { return nil }
 
         guard
-            (try? reader.skip(8)) != nil,
+            (try? reader.skip(5)) != nil,
+            let flagsAndFragment = try? reader.readUInt16(),
+            (try? reader.skip(1)) != nil,  // TTL
             let protoRaw = try? reader.readUInt8(),
             (try? reader.skip(2)) != nil,  // header checksum
             let source = try? reader.readIPv4Address(),
@@ -158,9 +160,10 @@ public struct ICMPv4QuotedFlow: Sendable, Hashable {
         self.proto = IPProtocol(rawValue: protoRaw)
 
         // Ports live in the first four bytes past the IP header for the
-        // port-bearing transports.
+        // port-bearing transports, unless this is a later fragment.
         var ports: (UInt16, UInt16)?
-        if [.tcp, .udp, .sctp, .udpLite].contains(proto),
+        if flagsAndFragment & 0x1FFF == 0,
+            [.tcp, .udp, .sctp, .udpLite].contains(proto),
             (try? reader.skip(headerLength - 20)) != nil,
             let src = try? reader.readUInt16(),
             let dst = try? reader.readUInt16()

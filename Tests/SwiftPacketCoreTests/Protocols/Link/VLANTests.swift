@@ -32,4 +32,15 @@ struct VLANTests: LinkFrameBuilding {
         let tags = packet.layers.compactMap { $0 as? Dot1Q }
         #expect(tags.map(\.vlanID) == [100, 10])
     }
+
+    @Test("a tagged 802.3 length limits the LLC payload and is fixed up")
+    func lengthFramedPayload() throws {
+        let tagged = Data([0, 5, 0, 6, 0xF0, 0xF0, 0x03, 0x41, 0x42, 0x43]) + Data(count: 36)
+        let packet = Packet.decode(tagged, startingAt: .vlan, using: .standard)
+        let llc = try #require(packet.layer(LLC.self))
+        #expect(llc.payload == Data("ABC".utf8))
+        let tag = try #require(packet.layer(Dot1Q.self))
+        let wire = try serializeLayers([tag, llc, Payload(Data(count: 100))])
+        #expect(Array(wire[2..<4]) == [0, 103])
+    }
 }

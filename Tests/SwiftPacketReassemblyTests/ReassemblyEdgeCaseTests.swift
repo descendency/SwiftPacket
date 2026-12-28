@@ -37,6 +37,32 @@ struct ReassemblyEdgeCaseTests {
         #expect(out.map { Self.text($0.data) }.joined() == "123BBBAAAA")
     }
 
+    @Test("Streams in a tunnel have the addresses of the inner packets")
+    func streamsInTunnel() throws {
+        var fromPackets = TCPReassembler.Engine()
+        var fromStacks = TCPReassembler.Engine()
+        var packets: [TCPSegmentDelivery] = []
+        var stacks: [TCPSegmentDelivery] = []
+        // Two connections through one tunnel that differ only in an inner address.
+        for (host, text) in [(UInt8(3), "three"), (4, "four"), (3, "3"), (4, "4")] {
+            let wire = try serializeLayers([
+                IPv4(proto: .gre, sourceAddress: IPv4Address(192, 0, 2, 1), destinationAddress: IPv4Address(192, 0, 2, 2)),
+                GRE(protocolType: .ipv4),
+                IPv4(proto: .tcp, sourceAddress: IPv4Address(10, 0, 0, host), destinationAddress: IPv4Address(10, 0, 0, 9)),
+                TCP(sourcePort: 4000, destinationPort: 80, sequenceNumber: text.count == 1 ? 106 - (host == 4 ? 1 : 0) : 101, flags: [.ack]),
+                Payload(Data(text.utf8)),
+            ])
+            fromPackets.process(Packet.decode(wire, startingAt: .ipv4, using: .standard), nowNanoseconds: 1, into: &packets)
+            var stack = DecodedStack()
+            StackDecoder().decode(wire, startingAt: .ipv4, into: &stack)
+            fromStacks.process(stack, nowNanoseconds: 1, into: &stacks)
+        }
+        #expect(packets.map { Self.text($0.data) } == ["three", "four", "3", "4"])
+        #expect(packets.map { $0.stream.network.source } == [3, 4, 3, 4].map { Endpoint(IPv4Address(10, 0, 0, $0)) })
+        #expect(packets.map(\.stream) == stacks.map(\.stream))
+        #expect(packets.map(\.data) == stacks.map(\.data))
+    }
+
     @Test("firstWins: a segment that fills a hole does not replace what is buffered")
     func firstWinsHoleFiller() {
         var e = TCPReassembler.Engine()

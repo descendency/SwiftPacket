@@ -704,7 +704,10 @@ private func allCases() -> [any RoundTripCase] {
               sequenceNumber: r.u8(), ackNumber: r.u8()), r.data(0...20))
     }
     rudp.fields = [\.syn, \.ack, \.eak, \.rst, \.nul, \.chk, \.tcs, \.headerLength, \.sequenceNumber, \.ackNumber]
-    rudp.fixed = { _, wire in checksumOK(internetChecksum(wire) == 0) }
+    // Without CHK, the checksum covers only the six header bytes.
+    rudp.fixed = { decoded, wire in
+        checksumOK(internetChecksum(decoded.chk ? wire : Data(wire.prefix(6))) == 0)
+    }
     rudp.notes = ["RUDP: header bytes past the fixed six are not fields; a decoded header now keeps them when re-serialized."]
     cases.append(rudp)
 

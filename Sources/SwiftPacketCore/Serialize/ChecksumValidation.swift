@@ -296,7 +296,8 @@ extension Packet {
     /// VRRP, or SCTP CRC-32C) is correct, pairing each transport layer with its
     /// immediately enclosing IP layer (so tunneled packets verify against the
     /// right header); `nil` if there is no checksummed transport over a
-    /// recognized IP layer.
+    /// recognized IP layer. Also `nil` for an IPv4 fragment: the checksum
+    /// covers the whole datagram, so reassemble it first.
     ///
     /// VRRP version 3 over IPv4 counts as valid under either the RFC 9568 rule
     /// (no pseudo-header) or the older reading some implementations still send
@@ -304,43 +305,45 @@ extension Packet {
     /// ``VRRP/isChecksumValidWithIPv4PseudoHeader(source:destination:)``.
     public var isTransportChecksumValid: Bool? {
         var enclosingV4: IPv4?
-        var enclosingV6: IPv6?
+        var enclosingV6: (sourceAddress: IPv6Address, destinationAddress: IPv6Address)?
         var result: Bool?
 
         for layer in layers {
-            if let v4 = layer as? IPv4 {
+            let type = type(of: layer)
+            if let v4 = cast(layer, of: type, to: IPv4.self) {
+                if v4.isFragment { return nil }
                 enclosingV4 = v4
                 enclosingV6 = nil
                 result = nil
-            } else if let v6 = layer as? IPv6 {
-                enclosingV6 = v6
+            } else if let v6 = cast(layer, of: type, to: IPv6.self) {
+                enclosingV6 = (v6.sourceAddress, v6.destinationAddress)
                 enclosingV4 = nil
                 result = nil
-            } else if let tcp = layer as? TCP {
+            } else if let tcp = cast(layer, of: type, to: TCP.self) {
                 if let v4 = enclosingV4 {
                     result = tcp.isChecksumValid(source: v4.sourceAddress, destination: v4.destinationAddress)
                 } else if let v6 = enclosingV6 {
                     result = tcp.isChecksumValid(source: v6.sourceAddress, destination: v6.destinationAddress)
                 }
-            } else if let udp = layer as? UDP {
+            } else if let udp = cast(layer, of: type, to: UDP.self) {
                 if let v4 = enclosingV4 {
                     result = udp.isChecksumValid(source: v4.sourceAddress, destination: v4.destinationAddress)
                 } else if let v6 = enclosingV6 {
                     result = udp.isChecksumValid(source: v6.sourceAddress, destination: v6.destinationAddress)
                 }
-            } else if let udpLite = layer as? UDPLite {
+            } else if let udpLite = cast(layer, of: type, to: UDPLite.self) {
                 if let v4 = enclosingV4 {
                     result = udpLite.isChecksumValid(source: v4.sourceAddress, destination: v4.destinationAddress)
                 } else if let v6 = enclosingV6 {
                     result = udpLite.isChecksumValid(source: v6.sourceAddress, destination: v6.destinationAddress)
                 }
-            } else if let icmpv4 = layer as? ICMPv4 {
+            } else if let icmpv4 = cast(layer, of: type, to: ICMPv4.self) {
                 result = icmpv4.isChecksumValid
-            } else if let icmpv6 = layer as? ICMPv6, let v6 = enclosingV6 {
+            } else if let icmpv6 = cast(layer, of: type, to: ICMPv6.self), let v6 = enclosingV6 {
                 result = icmpv6.isChecksumValid(source: v6.sourceAddress, destination: v6.destinationAddress)
-            } else if let sctp = layer as? SCTP {
+            } else if let sctp = cast(layer, of: type, to: SCTP.self) {
                 result = sctp.isChecksumValid
-            } else if let vrrp = layer as? VRRP {
+            } else if let vrrp = cast(layer, of: type, to: VRRP.self) {
                 if let v4 = enclosingV4 {
                     result = vrrp.isChecksumAcceptable(
                         source: v4.sourceAddress, destination: v4.destinationAddress)
@@ -348,6 +351,8 @@ extension Packet {
                     result = vrrp.isChecksumValid(
                         source: v6.sourceAddress, destination: v6.destinationAddress)
                 }
+            } else if enclosingV6 != nil, let final = cast(layer, of: type, to: IPv6Routing.self)?.finalDestination {
+                enclosingV6?.destinationAddress = final
             }
         }
         return result

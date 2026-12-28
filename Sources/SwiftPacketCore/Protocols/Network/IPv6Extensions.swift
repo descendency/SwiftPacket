@@ -71,6 +71,20 @@ public struct IPv6Routing: Layer {
         self.payload = payload
         self.header = header
     }
+
+    /// Where the packet is headed while segments are left to visit: the IPv6
+    /// header then names only the next stop, but transport checksums cover the
+    /// final destination (RFC 8200 §8.1). `nil` when the IPv6 header already
+    /// has it, or for a routing type this library does not know.
+    var finalDestination: IPv6Address? {
+        guard segmentsLeft > 0, routingData.count >= 20 else { return nil }
+        switch routingType {
+        case 0, 2: return IPv6Address(Data(routingData.suffix(16)))
+        // A segment list (RFC 8754) runs from the last segment to the first.
+        case 4: return IPv6Address(routingData.dropFirst(4).prefix(16))
+        default: return nil
+        }
+    }
 }
 
 /// An IPv6 Destination Options extension header (RFC 8200 §4.6, next-header 60).
@@ -114,7 +128,7 @@ public struct IPv6HopByHopDecoder: LayerDecoder {
         let layer = IPv6HopByHop(
             nextHeader: nextHeader, options: options, payload: payload,
             header: data.prefix(headerLength))
-        if payload.isEmpty || nextHeader == .noNextHeader {
+        if payload.isEmpty {
             return DecodeResult(layer: layer, next: .done)
         }
         return DecodeResult(layer: layer, next: .ipProtocol(nextHeader, payload))
@@ -137,7 +151,7 @@ public struct IPv6RoutingDecoder: LayerDecoder {
         let layer = IPv6Routing(
             nextHeader: nextHeader, routingType: routingType, segmentsLeft: segmentsLeft,
             routingData: routingData, payload: payload, header: data.prefix(headerLength))
-        if payload.isEmpty || nextHeader == .noNextHeader {
+        if payload.isEmpty {
             return DecodeResult(layer: layer, next: .done)
         }
         return DecodeResult(layer: layer, next: .ipProtocol(nextHeader, payload))
@@ -158,7 +172,7 @@ public struct IPv6DestinationOptionsDecoder: LayerDecoder {
         let layer = IPv6DestinationOptions(
             nextHeader: nextHeader, options: options, payload: payload,
             header: data.prefix(headerLength))
-        if payload.isEmpty || nextHeader == .noNextHeader {
+        if payload.isEmpty {
             return DecodeResult(layer: layer, next: .done)
         }
         return DecodeResult(layer: layer, next: .ipProtocol(nextHeader, payload))
@@ -176,7 +190,8 @@ extension IPv6HopByHop: SerializableLayer {
         var opts = self.options
         let rem = (2 + opts.count) % 8
         if rem != 0 { opts.append(Data(repeating: 0, count: 8 - rem)) }
-        let hdrExtLen = UInt8(max(0, (2 + opts.count) / 8 - 1))
+        let hdrExtLen = try UInt8(
+            fitting: (2 + opts.count) / 8 - 1, field: "header extension length", of: .ipv6HopByHop)
         var writer = ByteWriter(capacity: 2 + opts.count)
         writer.writeUInt8(nextHeader.rawValue)
         writer.writeUInt8(hdrExtLen)
@@ -194,7 +209,8 @@ extension IPv6Routing: SerializableLayer {
         var rdata = self.routingData
         let rem = (4 + rdata.count) % 8
         if rem != 0 { rdata.append(Data(repeating: 0, count: 8 - rem)) }
-        let hdrExtLen = UInt8(max(0, (4 + rdata.count) / 8 - 1))
+        let hdrExtLen = try UInt8(
+            fitting: (4 + rdata.count) / 8 - 1, field: "header extension length", of: .ipv6Routing)
         var writer = ByteWriter(capacity: 4 + rdata.count)
         writer.writeUInt8(nextHeader.rawValue)
         writer.writeUInt8(hdrExtLen)
@@ -214,7 +230,8 @@ extension IPv6DestinationOptions: SerializableLayer {
         var opts = self.options
         let rem = (2 + opts.count) % 8
         if rem != 0 { opts.append(Data(repeating: 0, count: 8 - rem)) }
-        let hdrExtLen = UInt8(max(0, (2 + opts.count) / 8 - 1))
+        let hdrExtLen = try UInt8(
+            fitting: (2 + opts.count) / 8 - 1, field: "header extension length", of: .ipv6DestinationOptions)
         var writer = ByteWriter(capacity: 2 + opts.count)
         writer.writeUInt8(nextHeader.rawValue)
         writer.writeUInt8(hdrExtLen)

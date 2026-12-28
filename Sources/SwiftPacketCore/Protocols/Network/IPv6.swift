@@ -116,7 +116,8 @@ extension IPv6 {
                 decodedBytes: data
             )
 
-            if payload.isEmpty || nextHeader == .noNextHeader {
+            // Bytes after "no next header" have no route, so they become payload.
+            if payload.isEmpty {
                 return (layer, .done)
             }
             return (layer, routing.ipProtocol(nextHeader, payload))
@@ -129,16 +130,17 @@ extension IPv6 {
 extension IPv6: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
         let length = options.fixLengths ? buffer.count : payloadLength
-        var writer = ByteWriter(capacity: 40)
-        let word = (UInt32(version) << 28) | (UInt32(trafficClass) << 20) | (flowLabel & 0x000F_FFFF)
-        writer.writeUInt32(word)
-        writer.writeUInt16(UInt16(length & 0xFFFF))
-        writer.writeUInt8(nextHeader.rawValue)
-        writer.writeUInt8(hopLimit)
-        writer.writeUInt64(sourceAddress.high)
-        writer.writeUInt64(sourceAddress.low)
-        writer.writeUInt64(destinationAddress.high)
-        writer.writeUInt64(destinationAddress.low)
-        buffer.prepend(writer.data)
+        let lengthField = try UInt16(fitting: length, field: "payload length", of: .ipv6)
+        buffer.prepend(count: 40) { packet in
+            let word = (UInt32(version) << 28) | (UInt32(trafficClass) << 20) | (flowLabel & 0x000F_FFFF)
+            packet.store(word, at: 0)
+            packet.store(lengthField, at: 4)
+            packet[6] = nextHeader.rawValue
+            packet[7] = hopLimit
+            packet.store(sourceAddress.high, at: 8)
+            packet.store(sourceAddress.low, at: 16)
+            packet.store(destinationAddress.high, at: 24)
+            packet.store(destinationAddress.low, at: 32)
+        }
     }
 }

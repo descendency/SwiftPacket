@@ -35,4 +35,14 @@ struct L2TPTests: DocumentationAddresses {
         #expect(packet.layer(PPP.self)?.protocolNumber == 0x0021)
         #expect(packet.layer(ICMPv4.self)?.type == 8)
     }
+
+    @Test("L2TPv3, which has a different header, is not decoded as version 2")
+    func version3() {
+        // RFC 3931 §4.1.2.1: version 3, reserved bits, 32-bit session id.
+        let wire = Data([0, 3, 0, 0, 0, 0, 0x12, 0x34, 0xFF, 0x03, 0, 0x21, 0x45, 0, 0, 20])
+        let packet = Packet.decode(wire, startingAt: .l2tp, using: .standard)
+        #expect(packet.layer(L2TP.self) == nil)
+        #expect(!packet.contains(.ppp))
+        #expect(packet.decodeFailure != nil)
+    }
 }

@@ -85,7 +85,8 @@ public struct GTPv1Decoder: LayerDecoder {
             if hasSeq { sequenceNumber = seq }
             if hasNPDU { npduNumber = npdu }
             var extCount = 0
-            while nextExt != 0 && extCount < 16 {
+            // The field is present, but means nothing, when only S or PN is set.
+            while hasExt && nextExt != 0 && extCount < 16 {
                 let extUnits = Int(try reader.readUInt8())
                 guard extUnits > 0 else { break }
                 try reader.skip(extUnits * 4 - 2)

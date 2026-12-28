@@ -57,4 +57,20 @@ struct ERSPANTests: LinkFrameBuilding, DocumentationAddresses {
         #expect(packet.layer(Ethernet.self) != nil)
         #expect(packet.layer(UDP.self)?.destinationPort == 5678)
     }
+
+    @Test("the Type III frame type selects Ethernet, IP or opaque data")
+    func typeIIIFrameType() throws {
+        let inner = try serializeLayers([
+            IPv4(proto: .udp, sourceAddress: IPv4Address(10, 0, 0, 1), destinationAddress: IPv4Address(10, 0, 0, 2)),
+            UDP(sourcePort: 1000, destinationPort: 2000), Payload(Data("abcd".utf8)),
+        ])
+        func summary(frameType: UInt8, _ frame: Data) -> String {
+            let header = Data([0x20, 0, 0, 1, 0, 0, 0, 0, 0, 0, frameType << 2, 0])
+            return Packet.decode(header + frame, startingAt: .erspan, using: .standard).summary
+        }
+        #expect(summary(frameType: 2, inner) == "ERSPAN | IPv4 | UDP | Payload")
+        #expect(summary(frameType: 1, inner) == "ERSPAN | Payload")
+        let ethernet = Data([2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 0x08, 0x00])
+        #expect(summary(frameType: 0, ethernet + inner) == "ERSPAN | Ethernet | IPv4 | UDP | Payload")
+    }
 }

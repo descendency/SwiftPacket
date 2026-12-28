@@ -100,4 +100,23 @@ struct SCTPTests: RawIPv4Building, DocumentationAddresses {
             Packet.decode(corrupted, startingAt: .ipv4, using: .standard).layer(SCTP.self))
         #expect(bad.isChecksumValid == false)
     }
+
+    @Test("a SACK with more than 1,024 gap blocks keeps its duplicate TSNs")
+    func manyGapBlocks() {
+        var value = Data([0, 0, 0, 1, 0, 0, 0, 1, 0x04, 0x01, 0, 1])  // 1,025 gaps, 1 duplicate
+        value += Data(repeating: 0xEE, count: 1_025 * 4)
+        value += Data([0xDE, 0xAD, 0xBE, 0xEF])
+        let sack = SCTPChunk(type: 3, value: value).sackChunk
+        #expect(sack?.gapAckBlocks.count == 1_025)
+        #expect(sack?.duplicateTSNs == [0xDEAD_BEEF])
+    }
+
+    @Test("CRC-32C matches the RFC 3720 test vectors")
+    func crc32cVectors() {
+        #expect(crc32c(Data()) == 0)
+        #expect(crc32c(Data("123456789".utf8)) == 0xE306_9283)
+        #expect(crc32c(Data(count: 32)) == 0x8A91_36AA)
+        #expect(crc32c(Data(repeating: 0xFF, count: 32)) == 0x62A8_AB43)
+        #expect(crc32c(Data(0..<32)) == 0x46DD_794E)
+    }
 }

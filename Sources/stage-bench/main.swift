@@ -150,6 +150,15 @@ func filterAndDecode(_ harness: inout Harness, _ traffic: [CapturedPacket]) thro
             Packet.decode(frame.bytes, startingAt: .ethernet, using: .standard).layers.count
         }
     }
+    for frame in sampleFrames() where ["TCP ACK, IPv4", "VXLAN, inner TCP"].contains(frame.name) {
+        let packet = Packet.decode(frame.bytes, startingAt: .ethernet, using: .standard)
+        harness.measure("Packet", "find TCP layer, \(frame.name)") { Int(packet.layer(TCP.self)?.sourcePort ?? 0) }
+        harness.measure("Packet", "connection key, \(frame.name)") { packet.connectionKey == nil ? 0 : 1 }
+        harness.measure("Packet", "verify checksums, \(frame.name)") {
+            (packet.isNetworkChecksumValid == true ? 1 : 0) + (packet.isTransportChecksumValid == true ? 1 : 0)
+        }
+        harness.measure("Packet", "serialize, \(frame.name)") { (try? packet.serializedData().count) ?? 0 }
+    }
 }
 
 // MARK: - Flows, checksums, serialization

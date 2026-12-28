@@ -200,7 +200,7 @@ public struct DecodedStack: Sendable {
         if let vlan { result.append(vlan) }
         if let innerVLAN { result.append(innerVLAN) }
         for candidate in overflow {
-            if let extra = candidate as? Dot1Q { result.append(extra) }
+            if let extra = cast(candidate, to: Dot1Q.self) { result.append(extra) }
         }
         return result
     }
@@ -285,7 +285,7 @@ public struct DecodedStack: Sendable {
             break
         }
         for candidate in overflow {
-            if let match = candidate as? L { return match }
+            if let match = cast(candidate, to: L.self) { return match }
         }
         return nil
     }
@@ -304,8 +304,8 @@ public struct DecodedStack: Sendable {
         if let icmpv4 { return icmpv4.payload }
         if let icmpv6 { return icmpv6.payload }
         for candidate in overflow.reversed() {
-            if let udpLite = candidate as? UDPLite { return udpLite.payload }
-            if let sctp = candidate as? SCTP { return sctp.layerContents }
+            if let udpLite = cast(candidate, to: UDPLite.self) { return udpLite.payload }
+            if let sctp = cast(candidate, to: SCTP.self) { return sctp.layerContents }
         }
         return nil
     }
@@ -356,10 +356,10 @@ public struct DecodedStack: Sendable {
             return Flow(source: Endpoint(port: udp.sourcePort), destination: Endpoint(port: udp.destinationPort))
         }
         for candidate in overflow.reversed() {
-            if let sctp = candidate as? SCTP {
+            if let sctp = cast(candidate, to: SCTP.self) {
                 return Flow(source: Endpoint(port: sctp.sourcePort), destination: Endpoint(port: sctp.destinationPort))
             }
-            if let udpLite = candidate as? UDPLite {
+            if let udpLite = cast(candidate, to: UDPLite.self) {
                 return Flow(source: Endpoint(port: udpLite.sourcePort), destination: Endpoint(port: udpLite.destinationPort))
             }
         }
@@ -377,16 +377,9 @@ public struct DecodedStack: Sendable {
     /// including Corelight ICMPv4/ICMPv6 type pairing; `nil` without an IP layer.
     public func communityID(seed: UInt16 = 0) -> String? {
         guard let networkFlow, let proto = ipProtocol else { return nil }
-        let ports = transportFlow
+        let icmp = icmpv4.map { ($0.type, $0.code) } ?? icmpv6.map { ($0.type, $0.code) }
         return CommunityID.compute(
-            proto: proto,
-            sourceIP: networkFlow.source.bytes,
-            destinationIP: networkFlow.destination.bytes,
-            sourcePort: ports?.source.port,
-            destinationPort: ports?.destination.port,
-            icmpType: icmpv4?.type ?? icmpv6?.type,
-            icmpCode: icmpv4?.code ?? icmpv6?.code,
-            seed: seed)
+            proto: proto, network: networkFlow, transport: transportFlow, icmp: icmp, seed: seed)
     }
 
     /// Whether the transport checksum (TCP, UDP, UDP-Lite, ICMPv4, ICMPv6,
@@ -395,17 +388,20 @@ public struct DecodedStack: Sendable {
     /// transport. VRRP follows the same rules as
     /// ``Packet/isTransportChecksumValid``.
     public var isTransportChecksumValid: Bool? {
+        if ipv4?.isFragment == true || outerIPv4?.isFragment == true { return nil }
         if lastIPVersion == 6, let ipv6 {
-            if let tcp { return tcp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
-            if let udp { return udp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
-            if let icmpv6 { return icmpv6.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
+            let destination = finalDestination(of: ipv6)
+            if let tcp { return tcp.isChecksumValid(source: ipv6.sourceAddress, destination: destination) }
+            if let udp { return udp.isChecksumValid(source: ipv6.sourceAddress, destination: destination) }
+            if let icmpv6 { return icmpv6.isChecksumValid(source: ipv6.sourceAddress, destination: destination) }
+            if let icmpv4 { return icmpv4.isChecksumValid }
             for candidate in overflow.reversed() {
-                if let sctp = candidate as? SCTP { return sctp.isChecksumValid }
-                if let udpLite = candidate as? UDPLite {
-                    return udpLite.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress)
+                if let sctp = cast(candidate, to: SCTP.self) { return sctp.isChecksumValid }
+                if let udpLite = cast(candidate, to: UDPLite.self) {
+                    return udpLite.isChecksumValid(source: ipv6.sourceAddress, destination: destination)
                 }
-                if let vrrp = candidate as? VRRP {
-                    return vrrp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress)
+                if let vrrp = cast(candidate, to: VRRP.self) {
+                    return vrrp.isChecksumValid(source: ipv6.sourceAddress, destination: destination)
                 }
             }
             return nil
@@ -415,36 +411,54 @@ public struct DecodedStack: Sendable {
             if let udp { return udp.isChecksumValid(source: ipv4.sourceAddress, destination: ipv4.destinationAddress) }
             if let icmpv4 { return icmpv4.isChecksumValid }
             for candidate in overflow.reversed() {
-                if let sctp = candidate as? SCTP { return sctp.isChecksumValid }
-                if let udpLite = candidate as? UDPLite {
+                if let sctp = cast(candidate, to: SCTP.self) { return sctp.isChecksumValid }
+                if let udpLite = cast(candidate, to: UDPLite.self) {
                     return udpLite.isChecksumValid(source: ipv4.sourceAddress, destination: ipv4.destinationAddress)
                 }
-                if let vrrp = candidate as? VRRP {
+                if let vrrp = cast(candidate, to: VRRP.self) {
                     return vrrp.isChecksumAcceptable(source: ipv4.sourceAddress, destination: ipv4.destinationAddress)
                 }
             }
             return nil
         }
         if let ipv6 {
-            if let tcp { return tcp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
-            if let udp { return udp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
-            if let icmpv6 { return icmpv6.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress) }
+            let destination = finalDestination(of: ipv6)
+            if let tcp { return tcp.isChecksumValid(source: ipv6.sourceAddress, destination: destination) }
+            if let udp { return udp.isChecksumValid(source: ipv6.sourceAddress, destination: destination) }
+            if let icmpv6 { return icmpv6.isChecksumValid(source: ipv6.sourceAddress, destination: destination) }
+            if let icmpv4 { return icmpv4.isChecksumValid }
             for candidate in overflow.reversed() {
-                if let sctp = candidate as? SCTP { return sctp.isChecksumValid }
-                if let udpLite = candidate as? UDPLite {
-                    return udpLite.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress)
+                if let sctp = cast(candidate, to: SCTP.self) { return sctp.isChecksumValid }
+                if let udpLite = cast(candidate, to: UDPLite.self) {
+                    return udpLite.isChecksumValid(source: ipv6.sourceAddress, destination: destination)
                 }
-                if let vrrp = candidate as? VRRP {
-                    return vrrp.isChecksumValid(source: ipv6.sourceAddress, destination: ipv6.destinationAddress)
+                if let vrrp = cast(candidate, to: VRRP.self) {
+                    return vrrp.isChecksumValid(source: ipv6.sourceAddress, destination: destination)
                 }
             }
             return nil
         }
         if let icmpv4 { return icmpv4.isChecksumValid }
         for candidate in overflow.reversed() {
-            if let sctp = candidate as? SCTP { return sctp.isChecksumValid }
+            if let sctp = cast(candidate, to: SCTP.self) { return sctp.isChecksumValid }
         }
         return nil
+    }
+
+    /// The destination that transport checksums inside `ipv6`, the innermost
+    /// IPv6 header, cover (``IPv6Routing/finalDestination``).
+    private func finalDestination(of ipv6: IPv6) -> IPv6Address {
+        guard !overflow.isEmpty, let start = layerTypes.lastIndex(of: .ipv6) else {
+            return ipv6.destinationAddress
+        }
+        // Routing headers of an outer IPv6 packet are in `overflow` too.
+        var headers = layerTypes[start...].filter { $0 == .ipv6Routing }.count
+        for candidate in overflow.reversed() where headers > 0 {
+            guard let routing = cast(candidate, to: IPv6Routing.self) else { continue }
+            if let final = routing.finalDestination { return final }
+            headers -= 1
+        }
+        return ipv6.destinationAddress
     }
 
     /// Whether the IPv4 header checksum is correct, or `nil` without an IPv4

@@ -150,7 +150,17 @@ public struct GREDecoder: LayerDecoder {
 extension GRE: SerializableLayer {
     public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
         if !layerContents.isEmpty {
-            buffer.prepend(layerContents)
+            // A decoded header replays its bytes; with checksums on, only the
+            // checksum is recomputed.
+            var out = Data(layerContents)
+            if version == 0, checksumPresent, options.computeChecksums {
+                out[4] = 0
+                out[5] = 0
+                let value = internetChecksum(header: out, payload: buffer)
+                out[4] = UInt8(value >> 8)
+                out[5] = UInt8(value & 0xFF)
+            }
+            buffer.prepend(out)
             return
         }
         var flags: UInt16 = UInt16(version & 0x07)

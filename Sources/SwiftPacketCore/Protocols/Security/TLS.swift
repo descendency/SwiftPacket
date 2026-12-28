@@ -310,15 +310,26 @@ public struct TLSClientHello: Sendable {
     /// The JA3 fingerprint input string
     /// (`version,ciphers,extensions,groups,pointFormats`, GREASE excluded).
     public var ja3String: String {
-        let ciphers = dashJoined(cipherSuites.filter { !isGREASE($0) })
-        let extensions = dashJoined(extensionTypes.filter { !isGREASE($0) })
-        let groups = dashJoined(supportedGroups.filter { !isGREASE($0) })
-        let formats = ecPointFormats.map { String($0) }.joined(separator: "-")
-        return "\(legacyVersion),\(ciphers),\(extensions),\(groups),\(formats)"
+        BufferWriter.string(capacity: ja3Capacity, writeJA3)
     }
 
     /// The JA3 fingerprint: the MD5 of ``ja3String``, as lowercase hex.
-    public var ja3: String { md5Hex(ja3String) }
+    public var ja3: String { BufferWriter.md5(capacity: ja3Capacity, writeJA3) }
+
+    /// Room for at most five digits and a separator per value.
+    private var ja3Capacity: Int {
+        6 * (1 + cipherSuites.count + extensionTypes.count + supportedGroups.count + ecPointFormats.count) + 4
+    }
+
+    private func writeJA3(to text: inout BufferWriter) {
+        text.appendDecimal(UInt64(legacyVersion))
+        for values in [cipherSuites, extensionTypes, supportedGroups] {
+            text.append(",")
+            text.append(values.lazy.filter { !isGREASE($0) }, separator: "-") { $0.appendDecimal(UInt64($1)) }
+        }
+        text.append(",")
+        text.append(ecPointFormats, separator: "-") { $0.appendDecimal(UInt64($1)) }
+    }
 
     /// Human-readable name of the highest offered version (or ``legacyVersion``).
     public var versionName: String {
@@ -379,11 +390,21 @@ public struct TLSServerHello: Sendable {
 
     /// The JA3S fingerprint input string (`version,cipher,extensions`).
     public var ja3sString: String {
-        "\(legacyVersion),\(cipherSuite),\(dashJoined(extensionTypes))"
+        BufferWriter.string(capacity: ja3sCapacity, writeJA3S)
     }
 
     /// The JA3S fingerprint: the MD5 of ``ja3sString``, as lowercase hex.
-    public var ja3s: String { md5Hex(ja3sString) }
+    public var ja3s: String { BufferWriter.md5(capacity: ja3sCapacity, writeJA3S) }
+
+    private var ja3sCapacity: Int { 6 * (2 + extensionTypes.count) }
+
+    private func writeJA3S(to text: inout BufferWriter) {
+        text.appendDecimal(UInt64(legacyVersion))
+        text.append(",")
+        text.appendDecimal(UInt64(cipherSuite))
+        text.append(",")
+        text.append(extensionTypes, separator: "-") { $0.appendDecimal(UInt64($1)) }
+    }
 }
 
 /// TLS records and whatever plaintext handshake content they carry (RFC 8446).
@@ -825,10 +846,6 @@ func isGREASE(_ value: UInt16) -> Bool {
     value >> 8 == value & 0xFF && value & 0x0F == 0x0A
 }
 
-func dashJoined(_ values: [UInt16]) -> String {
-    values.map { String($0) }.joined(separator: "-")
-}
-
 func md5Hex(_ string: String) -> String {
-    LowercaseHex.string(Array(Insecure.MD5.hash(data: Data(string.utf8))))
+    BufferWriter.md5(capacity: string.utf8.count) { $0.append(string) }
 }

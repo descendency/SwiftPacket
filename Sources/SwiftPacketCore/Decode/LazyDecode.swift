@@ -119,7 +119,7 @@ extension CapturedPacket {
         layerLimit: Int = 32
     ) -> L? {
         for layer in lazyLayers(using: registry, layerLimit: layerLimit) {
-            if let match = layer as? L { return match }
+            if let match = cast(layer, to: L.self) { return match }
         }
         return nil
     }

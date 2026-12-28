@@ -109,6 +109,32 @@ public struct Endpoint: Hashable, Sendable, CustomStringConvertible {
         }
     }
 
+    /// How many bytes ``bytes`` has.
+    var byteCount: Int {
+        switch storage {
+        case .mac: return 6
+        case .ipv4: return 4
+        case .ipv6: return 16
+        case .port: return 2
+        case let .other(_, bytes): return bytes.count
+        }
+    }
+
+    /// Writes ``bytes``.
+    func write(to writer: inout BufferWriter) {
+        switch storage {
+        case let .ipv4(address):
+            writer.append(bigEndian: address.rawValue)
+        case let .ipv6(address):
+            writer.append(bigEndian: address.high)
+            writer.append(bigEndian: address.low)
+        case let .port(port):
+            writer.append(bigEndian: port)
+        case .mac, .other:
+            for byte in bytes { writer.append(byte) }
+        }
+    }
+
     /// Byte-lexicographic ordering (kind, then length, then bytes), used to
     /// canonicalize flows into a direction-insensitive form without allocating
     /// for standard inline endpoints.
@@ -215,43 +241,128 @@ public struct Flow: Hashable, Sendable, CustomStringConvertible {
 /// Build one with ``Packet/connectionKey``; use it to correlate the two halves
 /// of a TCP/UDP/SCTP conversation in a flow table.
 public struct ConnectionKey: Hashable, Sendable, CustomStringConvertible {
-    public let network: Flow
-    public let transport: Flow?
-    /// The L4 IP protocol (TCP, UDP, SCTP, ICMP, …), preventing collisions
-    /// between different protocols sharing the same endpoints (e.g. TCP/443 vs
-    /// UDP/443 QUIC).
-    public let proto: IPProtocol?
+    /// Flow tables copy, hash and compare a key for every packet, so the
+    /// common ones, IP addresses with or without ports, are plain words: the
+    /// high and low half of either address (see ``Endpoint/ipWords``).
+    private let sourceHigh: UInt64
+    private let sourceLow: UInt64
+    private let destinationHigh: UInt64
+    private let destinationLow: UInt64
+    /// Both ports, then the protocol, then the flags below.
+    private let tail: UInt64
+    /// The flows of any other key.
+    private let general: GeneralFlows?
+
+    private static let hasProto: UInt64 = 1 << 40
+    private static let hasPorts: UInt64 = 1 << 41
+    private static let isIPv6: UInt64 = 1 << 42
+
+    private final class GeneralFlows: Hashable, Sendable {
+        let network: Flow
+        let transport: Flow?
+
+        init(network: Flow, transport: Flow?) {
+            self.network = network
+            self.transport = transport
+        }
+
+        static func == (lhs: GeneralFlows, rhs: GeneralFlows) -> Bool {
+            lhs.network == rhs.network && lhs.transport == rhs.transport
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(network)
+            hasher.combine(transport)
+        }
+    }
 
     public init(network: Flow, transport: Flow?, proto: IPProtocol? = nil) {
         // Canonicalize the network and transport flows *together* so both
         // directions map equal AND each address stays paired with its own
         // port. (Canonicalizing them independently could pair a source address
         // with the peer's port when the two flows sort in opposite orders.)
-        let flip: Bool
-        if Endpoint.precedes(network.destination, network.source) {
-            flip = true
-        } else if network.source == network.destination,
-            let transport, Endpoint.precedes(transport.destination, transport.source)
+        let protoBits = proto.map { Self.hasProto | UInt64($0.rawValue) << 32 } ?? 0
+        let ports = transport.map(\.ports)
+        if let source = network.source.ipWords, let destination = network.destination.ipWords,
+            source.isIPv6 == destination.isIPv6, ports != .some(nil)
         {
-            flip = true
-        } else {
-            flip = false
+            var portBits: UInt64 = 0
+            var isReversed = (destination.high, destination.low) < (source.high, source.low)
+            if case let .some(.some(ports)) = ports {
+                let (from, to) = (ports >> 16, ports & 0xFFFF)
+                if source.high == destination.high, source.low == destination.low { isReversed = to < from }
+                portBits = Self.hasPorts | UInt64(isReversed ? to << 16 | from : ports)
+            }
+            let (first, second) = isReversed ? (destination, source) : (source, destination)
+            sourceHigh = first.high
+            sourceLow = first.low
+            destinationHigh = second.high
+            destinationLow = second.low
+            tail = protoBits | portBits | (source.isIPv6 ? Self.isIPv6 : 0)
+            general = nil
+            return
         }
-        self.network = flip ? network.reversed : network
-        self.transport = flip ? transport?.reversed : transport
-        self.proto = proto
+
+        let isReversed: Bool
+        if Endpoint.precedes(network.destination, network.source) {
+            isReversed = true
+        } else if network.source == network.destination, let transport {
+            isReversed = Endpoint.precedes(transport.destination, transport.source)
+        } else {
+            isReversed = false
+        }
+        sourceHigh = 0
+        sourceLow = 0
+        destinationHigh = 0
+        destinationLow = 0
+        tail = protoBits
+        general = GeneralFlows(
+            network: isReversed ? network.reversed : network,
+            transport: isReversed ? transport?.reversed : transport)
     }
 
-    /// Hashes the ports and protocol as one word (see ``Flow/hash(into:)``).
+    public var network: Flow {
+        if let general { return general.network }
+        func endpoint(_ high: UInt64, _ low: UInt64) -> Endpoint {
+            tail & Self.isIPv6 != 0
+                ? Endpoint(IPv6Address(high: high, low: low))
+                : Endpoint(IPv4Address(rawValue: UInt32(truncatingIfNeeded: low)))
+        }
+        return Flow(
+            source: endpoint(sourceHigh, sourceLow), destination: endpoint(destinationHigh, destinationLow))
+    }
+
+    public var transport: Flow? {
+        if let general { return general.transport }
+        guard tail & Self.hasPorts != 0 else { return nil }
+        return Flow(
+            source: Endpoint(port: UInt16(truncatingIfNeeded: tail >> 16)),
+            destination: Endpoint(port: UInt16(truncatingIfNeeded: tail)))
+    }
+
+    /// The L4 IP protocol (TCP, UDP, SCTP, ICMP, …), preventing collisions
+    /// between different protocols sharing the same endpoints (e.g. TCP/443 vs
+    /// UDP/443 QUIC).
+    public var proto: IPProtocol? {
+        tail & Self.hasProto != 0 ? IPProtocol(rawValue: UInt8(truncatingIfNeeded: tail >> 32)) : nil
+    }
+
+    public static func == (lhs: ConnectionKey, rhs: ConnectionKey) -> Bool {
+        lhs.sourceLow == rhs.sourceLow && lhs.destinationLow == rhs.destinationLow && lhs.tail == rhs.tail
+            && lhs.sourceHigh == rhs.sourceHigh && lhs.destinationHigh == rhs.destinationHigh
+            && (lhs.general === rhs.general || lhs.general == rhs.general)
+    }
+
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(network)
-        let tail = UInt64(proto.map { 0x100 | UInt16($0.rawValue) } ?? 0) << 32
-        if let transport {
-            if let ports = transport.ports {
-                hasher.combine(tail | UInt64(ports))
-                return
-            }
-            hasher.combine(transport)
+        if let general {
+            hasher.combine(general)
+        } else if tail & Self.isIPv6 != 0 {
+            hasher.combine(sourceHigh)
+            hasher.combine(sourceLow)
+            hasher.combine(destinationHigh)
+            hasher.combine(destinationLow)
+        } else {
+            hasher.combine(sourceLow << 32 | destinationLow)
         }
         hasher.combine(tail)
     }
@@ -273,40 +384,81 @@ extension Packet {
         return Flow(source: Endpoint(ethernet.source), destination: Endpoint(ethernet.destination))
     }
 
-    /// The network-layer flow (source → destination IP), for IPv4 or IPv6.
+    /// The network-layer flow (source → destination IP) of the outermost IPv4
+    /// or IPv6 layer.
     public var networkFlow: Flow? {
-        if let ip = layer(IPv4.self) {
+        for layer in layers {
+            if let flow = Self.networkFlow(of: layer) { return flow }
+        }
+        return nil
+    }
+
+    private static func networkFlow(of layer: any Layer) -> Flow? {
+        if let ip = cast(layer, to: IPv4.self) {
             return Flow(source: Endpoint(ip.sourceAddress), destination: Endpoint(ip.destinationAddress))
         }
-        if let ip = layer(IPv6.self) {
+        if let ip = cast(layer, to: IPv6.self) {
             return Flow(source: Endpoint(ip.sourceAddress), destination: Endpoint(ip.destinationAddress))
         }
         return nil
     }
 
+    /// The transport of ``transportFlow`` (or an ICMP message) together with
+    /// the addresses and protocol of the IP header that directly encloses it.
+    ///
+    /// In a tunnel, ``networkFlow`` and ``transportFlow`` can describe
+    /// different packets, the outer and the inner one. Use this wherever
+    /// addresses and ports identify one connection. Without a transport it
+    /// describes the outermost IP header; `nil` without an IP layer.
+    package var pairedFlow: (network: Flow, transport: Flow?, proto: IPProtocol?)? {
+        guard let outermost = outermostIPIndex else { return nil }
+        let transport = firstTransport(from: outermost)
+        var enclosing = outermost
+        if let inner = transport?.index ?? layers.firstIndex(where: { type(of: $0) == ICMPv4.self || type(of: $0) == ICMPv6.self }) {
+            enclosing = layers[..<inner].lastIndex { isIP($0) } ?? outermost
+        }
+        guard let network = Self.networkFlow(of: layers[enclosing]) else { return nil }
+        return (network, transport?.flow, ipProtocol(ofIPLayerAt: enclosing))
+    }
+
     /// The transport-layer flow (source → destination port), for TCP, UDP,
     /// SCTP, or UDP-Lite.
     public var transportFlow: Flow? {
-        if let tcp = layer(TCP.self) {
-            return Flow(source: Endpoint(port: tcp.sourcePort), destination: Endpoint(port: tcp.destinationPort))
+        firstTransport(from: 0)?.flow
+    }
+
+    /// The first layer at or after `start` that has ports, looking for TCP,
+    /// then UDP, SCTP and UDP-Lite.
+    private func firstTransport(from start: Int) -> (index: Int, flow: Flow)? {
+        if let tcp = first(TCP.self, from: start) {
+            return (tcp.index, Flow(source: Endpoint(port: tcp.layer.sourcePort), destination: Endpoint(port: tcp.layer.destinationPort)))
         }
-        if let udp = layer(UDP.self) {
-            return Flow(source: Endpoint(port: udp.sourcePort), destination: Endpoint(port: udp.destinationPort))
+        if let udp = first(UDP.self, from: start) {
+            return (udp.index, Flow(source: Endpoint(port: udp.layer.sourcePort), destination: Endpoint(port: udp.layer.destinationPort)))
         }
-        if let sctp = layer(SCTP.self) {
-            return Flow(source: Endpoint(port: sctp.sourcePort), destination: Endpoint(port: sctp.destinationPort))
+        if let sctp = first(SCTP.self, from: start) {
+            return (sctp.index, Flow(source: Endpoint(port: sctp.layer.sourcePort), destination: Endpoint(port: sctp.layer.destinationPort)))
         }
-        if let udpLite = layer(UDPLite.self) {
-            return Flow(source: Endpoint(port: udpLite.sourcePort), destination: Endpoint(port: udpLite.destinationPort))
+        if let udpLite = first(UDPLite.self, from: start) {
+            return (udpLite.index, Flow(source: Endpoint(port: udpLite.layer.sourcePort), destination: Endpoint(port: udpLite.layer.destinationPort)))
+        }
+        return nil
+    }
+
+    private func first<L: Layer>(_ type: L.Type, from start: Int) -> (index: Int, layer: L)? {
+        for index in start..<layers.count {
+            if let layer = cast(layers[index], to: L.self) { return (index, layer) }
         }
         return nil
     }
 
     /// A bidirectional connection key (canonical 5-tuple: network flow,
     /// transport flow, and IP protocol), or `nil` if the packet has no network
-    /// layer. Both directions of a conversation produce equal keys.
+    /// layer. Both directions of a conversation produce equal keys. In a
+    /// tunnel, the addresses and protocol are those of the IP header around the
+    /// transport.
     public var connectionKey: ConnectionKey? {
-        guard let networkFlow else { return nil }
-        return ConnectionKey(network: networkFlow, transport: transportFlow, proto: ipProtocol)
+        guard let flow = pairedFlow else { return nil }
+        return ConnectionKey(network: flow.network, transport: flow.transport, proto: flow.proto)
     }
 }

@@ -127,14 +127,20 @@ extension Geneve: SerializableLayer {
         var optWriter = ByteWriter()
         for opt in self.options {
             var val = opt.value
+            guard val.count <= 124 else {
+                throw SerializationError.valueTooLarge(.geneve, field: "option length")
+            }
             let pad = (4 - val.count % 4) % 4
             if pad > 0 { val.append(Data(repeating: 0, count: pad)) }
             optWriter.writeUInt16(opt.optionClass)
             optWriter.writeUInt8(opt.type)
-            optWriter.writeUInt8(UInt8((val.count / 4) & 0x1F))
+            optWriter.writeUInt8(UInt8(val.count / 4))
             optWriter.writeBytes(val)
         }
-        let optWords = UInt8((optWriter.data.count / 4) & 0x3F)
+        guard optWriter.data.count <= 252 else {
+            throw SerializationError.valueTooLarge(.geneve, field: "options length")
+        }
+        let optWords = UInt8(optWriter.data.count / 4)
         var writer = ByteWriter(capacity: 8 + optWriter.data.count)
         writer.writeUInt8(((version & 0x03) << 6) | optWords)
         var flags: UInt8 = 0
