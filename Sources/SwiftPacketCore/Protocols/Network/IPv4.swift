@@ -31,6 +31,7 @@ public struct IPv4: Layer {
     public var layerPayload: Data { payload }
 
     /// Whether this packet holds only part of its datagram.
+    @inline(__always)
     var isFragment: Bool { moreFragments || fragmentOffset > 0 }
 
     /// Creates an IPv4 header for packet crafting / serialization.
@@ -247,4 +248,9 @@ extension IPv4: SerializableLayer {
             }
         }
     }
+}
+
+extension IPv4 {
+    /// How many bytes of the payload the header announces but the capture lacks.
+    package var uncapturedBytes: Int { max(0, Int(totalLength) - layerContents.count - payload.count) }
 }

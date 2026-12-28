@@ -154,11 +154,15 @@ struct InternetChecksumAccumulator {
     }
 }
 
+// The checks of the common headers are inlined into `DecodedStack`, where they
+// read the two buffers they need out of the stack instead of copying the layer.
+
 extension IPv4 {
     /// Whether the header checksum is correct.
     ///
     /// Self-contained: the IPv4 checksum covers only the header, so no
     /// pseudo-header (and thus no enclosing context) is needed.
+    @inline(__always)
     public var isChecksumValid: Bool {
         var acc = InternetChecksumAccumulator()
         acc.update(layerContents)
@@ -169,6 +173,7 @@ extension IPv4 {
 extension TCP {
     /// Whether the segment checksum is correct, given the IPv4 addresses of the
     /// enclosing network layer (needed for the pseudo-header).
+    @inline(__always)
     public func isChecksumValid(source: IPv4Address, destination: IPv4Address) -> Bool {
         var acc = InternetChecksumAccumulator()
         acc.updateIPv4PseudoHeader(
@@ -181,6 +186,7 @@ extension TCP {
 
     /// Whether the segment checksum is correct, given the IPv6 addresses of the
     /// enclosing network layer.
+    @inline(__always)
     public func isChecksumValid(source: IPv6Address, destination: IPv6Address) -> Bool {
         var acc = InternetChecksumAccumulator()
         acc.updateIPv6PseudoHeader(
@@ -199,6 +205,7 @@ extension UDP {
     /// A zero checksum means "not computed" for UDP over IPv4 (RFC 768), so it
     /// is treated as valid. Over IPv6 the checksum is mandatory, so use the
     /// IPv6 overload, which rejects zero.
+    @inline(__always)
     public func isChecksumValid(source: IPv4Address, destination: IPv4Address) -> Bool {
         if checksum == 0 { return true }  // UDP/IPv4: 0 == "no checksum"
         var acc = InternetChecksumAccumulator()
@@ -212,6 +219,7 @@ extension UDP {
 
     /// Whether the datagram checksum is correct, given the enclosing IPv6
     /// addresses. Per RFC 8200 §8.1, a zero checksum is invalid over IPv6.
+    @inline(__always)
     public func isChecksumValid(source: IPv6Address, destination: IPv6Address) -> Bool {
         if checksum == 0 { return false }
         var acc = InternetChecksumAccumulator()
@@ -263,6 +271,7 @@ extension UDPLite {
 extension ICMPv4 {
     /// Whether the ICMPv4 message checksum is correct (RFC 792: covers header
     /// plus payload, with no pseudo-header).
+    @inline(__always)
     public var isChecksumValid: Bool {
         var acc = InternetChecksumAccumulator()
         acc.update(layerContents)
@@ -274,6 +283,7 @@ extension ICMPv4 {
 extension ICMPv6 {
     /// Whether the ICMPv6 message checksum is correct (RFC 4443 §2.3: covers
     /// the IPv6 pseudo-header with next-header 58 plus the ICMPv6 message).
+    @inline(__always)
     public func isChecksumValid(source: IPv6Address, destination: IPv6Address) -> Bool {
         var acc = InternetChecksumAccumulator()
         acc.updateIPv6PseudoHeader(

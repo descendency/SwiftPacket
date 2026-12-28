@@ -60,26 +60,27 @@ struct TCPInput {
     /// `nil` when `stack` has no TCP layer.
     @inline(__always)
     init?(_ stack: DecodedStack) {
-        guard stack.tcp != nil else { return nil }
-        let ports = (source: stack.tcp!.sourcePort, destination: stack.tcp!.destinationPort)
-        let transport = Flow(source: Endpoint(port: ports.source), destination: Endpoint(port: ports.destination))
-        if stack.ipv4 != nil {
-            let addresses = (source: stack.ipv4!.sourceAddress, destination: stack.ipv4!.destinationAddress)
-            self.init(
-                stack.tcp!,
-                Flow(source: Endpoint(addresses.source), destination: Endpoint(addresses.destination)), transport,
-                StreamAddress(stack.ipv4!, sourcePort: ports.source, destinationPort: ports.destination),
-                uncaptured: stack.tcp!.fin ? stack.ipv4!.uncapturedBytes : 0)
-        } else if stack.ipv6 != nil {
-            let addresses = (source: stack.ipv6!.sourceAddress, destination: stack.ipv6!.destinationAddress)
-            self.init(
-                stack.tcp!,
-                Flow(source: Endpoint(addresses.source), destination: Endpoint(addresses.destination)), transport,
-                StreamAddress(stack.ipv6!, sourcePort: ports.source, destinationPort: ports.destination),
-                uncaptured: stack.tcp!.fin ? stack.ipv6!.uncapturedBytes : 0)
-        } else {
-            return nil
-        }
+        guard let segment = stack.tcpSegment else { return nil }
+        address = StreamAddress(
+            segment.source, segment.destination,
+            ports: UInt32(segment.sourcePort) << 16 | UInt32(segment.destinationPort), isIPv6: segment.isIPv6)
+        stream = TCPStreamKey(
+            network: segment.isIPv6
+                ? Flow(
+                    source: Endpoint(IPv6Address(high: segment.source.high, low: segment.source.low)),
+                    destination: Endpoint(IPv6Address(high: segment.destination.high, low: segment.destination.low)))
+                : Flow(
+                    source: Endpoint(IPv4Address(rawValue: UInt32(truncatingIfNeeded: segment.source.low))),
+                    destination: Endpoint(IPv4Address(rawValue: UInt32(truncatingIfNeeded: segment.destination.low)))),
+            transport: Flow(
+                source: Endpoint(port: segment.sourcePort), destination: Endpoint(port: segment.destinationPort)))
+        sequenceNumber = segment.sequenceNumber
+        payload = segment.payload
+        syn = segment.flags.contains(.syn)
+        ack = segment.flags.contains(.ack)
+        fin = segment.flags.contains(.fin)
+        rst = segment.flags.contains(.rst)
+        uncaptured = segment.uncaptured
     }
 
     @inline(__always)
@@ -123,7 +124,7 @@ struct StreamAddress: Hashable, Sendable {
     private let ports: UInt32
     private let isIPv6: Bool
 
-    private init(
+    fileprivate init(
         _ source: (high: UInt64, low: UInt64), _ destination: (high: UInt64, low: UInt64), ports: UInt32, isIPv6: Bool
     ) {
         sourceHigh = source.high
@@ -132,18 +133,6 @@ struct StreamAddress: Hashable, Sendable {
         destinationLow = destination.low
         self.ports = ports
         self.isIPv6 = isIPv6
-    }
-
-    init(_ ip: borrowing IPv4, sourcePort: UInt16, destinationPort: UInt16) {
-        self.init(
-            (0, UInt64(ip.sourceAddress.rawValue)), (0, UInt64(ip.destinationAddress.rawValue)),
-            ports: UInt32(sourcePort) << 16 | UInt32(destinationPort), isIPv6: false)
-    }
-
-    init(_ ip: borrowing IPv6, sourcePort: UInt16, destinationPort: UInt16) {
-        self.init(
-            (ip.sourceAddress.high, ip.sourceAddress.low), (ip.destinationAddress.high, ip.destinationAddress.low),
-            ports: UInt32(sourcePort) << 16 | UInt32(destinationPort), isIPv6: true)
     }
 
     /// `nil` unless the flows are between IP addresses of one version, and
@@ -194,16 +183,6 @@ struct StreamAddress: Hashable, Sendable {
 extension TCPStreamKey {
     /// This key as plain words; `nil` for one that no packet can have.
     var address: StreamAddress? { StreamAddress(network: network, transport: transport) }
-}
-
-extension IPv4 {
-    /// How many bytes of the payload the header announces but the capture lacks.
-    var uncapturedBytes: Int { max(0, Int(totalLength) - layerContents.count - payload.count) }
-}
-
-extension IPv6 {
-    /// How many bytes of the payload the header announces but the capture lacks.
-    var uncapturedBytes: Int { max(0, Int(payloadLength) - payload.count) }
 }
 
 // MARK: - Time

@@ -498,9 +498,9 @@ extension IPDefragmenter {
         /// The same for a stack, which holds the outermost and the innermost IP
         /// header only: a fragment that belongs to one between is not found.
         private static func fragment(in stack: DecodedStack) -> Fragment? {
-            if let outer = stack.outerIPv4, isFragment(outer) { return .ipv4(outer) }
-            if let ipv4 = stack.ipv4, isFragment(ipv4) { return .ipv4(ipv4) }
-            guard stack.ipv6 != nil || stack.outerIPv6 != nil, let fragment = stack.layer(IPv6Fragment.self) else {
+            if stack.outerIPv4 != nil, isFragment(stack.outerIPv4!) { return .ipv4(stack.outerIPv4!) }
+            if stack.ipv4 != nil, isFragment(stack.ipv4!) { return .ipv4(stack.ipv4!) }
+            guard stack.ipv6 != nil || stack.outerIPv6 != nil, !stack.overflow.isEmpty, let fragment = stack.layer(IPv6Fragment.self) else {
                 return nil
             }
             let isIP = { (type: LayerType) in type == .ipv4 || type == .ipv6 }
@@ -512,7 +512,8 @@ extension IPDefragmenter {
             return enclosing.map { .ipv6($0, fragment) }
         }
 
-        private static func isFragment(_ ipv4: IPv4) -> Bool { ipv4.moreFragments || ipv4.fragmentOffset > 0 }
+        @inline(__always)
+        private static func isFragment(_ ipv4: borrowing IPv4) -> Bool { ipv4.moreFragments || ipv4.fragmentOffset > 0 }
 
         private mutating func core(_ fragment: Fragment?, now: Int64, copy: Bool) -> CoreResult {
             switch fragment {

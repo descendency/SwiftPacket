@@ -145,6 +145,22 @@ func filterAndDecode(_ harness: inout Harness, _ traffic: [CapturedPacket]) thro
             return stack.layerTypes.count
         }
     }
+    // Not how it is meant to be used, but it should not be a trap.
+    let frame = sampleFrames().first { $0.name == "TCP ACK, IPv4" }!
+    harness.measure("StackDecoder", "TCP ACK, IPv4, new stack each time") {
+        var stack = DecodedStack()
+        decoder.decode(frame.bytes, startingAt: .ethernet, into: &stack)
+        return stack.layerTypes.count
+    }
+    harness.measure("StackDecoder", "TCP ACK, IPv4, stack copied to an array", operations: 64) {
+        var stacks: [DecodedStack] = []
+        stacks.reserveCapacity(64)
+        for _ in 0..<64 {
+            decoder.decode(frame.bytes, startingAt: .ethernet, into: &stack)
+            stacks.append(stack)
+        }
+        return stacks.count
+    }
     for frame in sampleFrames() {
         harness.measure("Packet.decode", frame.name) {
             Packet.decode(frame.bytes, startingAt: .ethernet, using: .standard).layers.count

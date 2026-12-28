@@ -4,6 +4,17 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.6] — 2026-12-27
+
+`DecodedStack` keeps its layers behind one reference. A pipeline that decodes, checks, tracks and reassembles packets takes 16–27% less time. No API changes.
+
+### Performance
+
+- Capturing a `DecodedStack` in a closure, storing it or passing it on takes one reference count. It used to copy more than a kilobyte, with a reference count for every buffer in it, each time a field was read from a captured stack.
+- Copies share their storage until one is changed. Decoding into a stack that has been copied takes new storage.
+- TCP tracking reads the fields it needs in one call: 15% less time per segment for `TCPReassembler`, 30% for `TCPConnectionAssembler`.
+- Slower: making a new `DecodedStack` for each packet costs about 30 ns more, so keep reusing one. `isNetworkChecksumValid` and `isTransportChecksumValid` cost about 10 ns more on a stack that no closure has captured.
+
 ## [0.5.5] — 2026-12-27
 
 Fixes over 30 bugs in application protocols, 802.11 and Linux capture. HPACK, HTTP heads and SSH key exchanges are parsed 1.5 to 6 times faster.

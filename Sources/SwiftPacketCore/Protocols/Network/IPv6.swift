@@ -144,3 +144,8 @@ extension IPv6: SerializableLayer {
         }
     }
 }
+
+extension IPv6 {
+    /// How many bytes of the payload the header announces but the capture lacks.
+    package var uncapturedBytes: Int { max(0, Int(payloadLength) - payload.count) }
+}
