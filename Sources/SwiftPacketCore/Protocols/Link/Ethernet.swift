@@ -61,29 +61,44 @@ extension Ethernet {
     static func decodeValue<Router: NextLayerRouter>(
         _ data: Data, routing: Router
     ) throws -> (Ethernet, NextDecode) {
-        try data.withByteReader { (reader: inout RawByteReader) -> (Ethernet, NextDecode) in
-            let destination = try reader.readMACAddress()
-            let source = try reader.readMACAddress()
-            let etherType = EtherType(rawValue: try reader.readUInt16())
-            let payload = reader.readRemaining(of: data)
-
-            let layer = Ethernet(
-                destination: destination,
-                source: source,
-                etherType: etherType,
-                payload: payload,
-                decodedBytes: data
-            )
-
-            if payload.isEmpty {
-                return (layer, .done)
+        let (destination, source, etherType): (MACAddress, MACAddress, EtherType) = try data.withUnsafeBytes { raw in
+            guard raw.count >= 14, let base = raw.baseAddress else {
+                throw DecodingError.insufficientBytes(needed: 14, available: raw.count)
             }
-            // A type field below 1536 is an 802.3 length, not an EtherType.
-            if etherType.rawValue < 1536 {
-                return (layer, .next(.llc, etherType.lengthFramed(payload)))
-            }
-            return (layer, routing.etherType(etherType, payload))
+            let dst = MACAddress(
+                base.load(fromByteOffset: 0, as: UInt8.self),
+                base.load(fromByteOffset: 1, as: UInt8.self),
+                base.load(fromByteOffset: 2, as: UInt8.self),
+                base.load(fromByteOffset: 3, as: UInt8.self),
+                base.load(fromByteOffset: 4, as: UInt8.self),
+                base.load(fromByteOffset: 5, as: UInt8.self))
+            let src = MACAddress(
+                base.load(fromByteOffset: 6, as: UInt8.self),
+                base.load(fromByteOffset: 7, as: UInt8.self),
+                base.load(fromByteOffset: 8, as: UInt8.self),
+                base.load(fromByteOffset: 9, as: UInt8.self),
+                base.load(fromByteOffset: 10, as: UInt8.self),
+                base.load(fromByteOffset: 11, as: UInt8.self))
+            let et = EtherType(rawValue: UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 12, as: UInt16.self)))
+            return (dst, src, et)
         }
+        let payload = data[(data.startIndex + 14)..<data.endIndex]
+        let layer = Ethernet(
+            destination: destination,
+            source: source,
+            etherType: etherType,
+            payload: payload,
+            decodedBytes: data
+        )
+
+        if payload.isEmpty {
+            return (layer, .done)
+        }
+        // A type field below 1536 is an 802.3 length, not an EtherType.
+        if etherType.rawValue < 1536 {
+            return (layer, .next(.llc, etherType.lengthFramed(payload)))
+        }
+        return (layer, routing.etherType(etherType, payload))
     }
 }
 

@@ -13,7 +13,7 @@ public struct UDP: Layer {
 
     /// The bytes this layer was decoded from (empty when crafted); the
     /// header is sliced from it on demand rather than at decode time.
-    fileprivate let decodedBytes: Data
+    let decodedBytes: Data
     public var layerContents: Data { decodedBytes.headSlice(8) }
     public var layerPayload: Data { payload }
 
@@ -101,31 +101,36 @@ extension UDP {
     static func decodeValue<Router: NextLayerRouter>(
         _ data: Data, routing: Router
     ) throws -> (UDP, NextDecode) {
-        try data.withByteReader { (reader: inout RawByteReader) -> (UDP, NextDecode) in
-            let sourcePort = try reader.readUInt16()
-            let destinationPort = try reader.readUInt16()
-            let length = Int(try reader.readUInt16())
-            let checksum = try reader.readUInt16()
-
-            let base = data.startIndex
-            let available = data.count
-            let end = (length >= 8 && length <= available) ? base + length : data.endIndex
-            let payload = data[(base + 8)..<end]
-
-            let layer = UDP(
-                sourcePort: sourcePort,
-                destinationPort: destinationPort,
-                length: length,
-                checksum: checksum,
-                payload: payload,
-                decodedBytes: data
-            )
-
-            if payload.isEmpty {
-                return (layer, .done)
+        let (sourcePort, destinationPort, length, checksum): (UInt16, UInt16, Int, UInt16) =
+            try data.withUnsafeBytes { raw in
+                guard raw.count >= 8, let base = raw.baseAddress else {
+                    throw DecodingError.insufficientBytes(needed: 8, available: raw.count)
+                }
+                let sourcePort = UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 0, as: UInt16.self))
+                let destinationPort = UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 2, as: UInt16.self))
+                let length = Int(UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 4, as: UInt16.self)))
+                let checksum = UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 6, as: UInt16.self))
+                return (sourcePort, destinationPort, length, checksum)
             }
-            return (layer, routing.udpPorts(source: sourcePort, destination: destinationPort, payload))
+
+        let base = data.startIndex
+        let available = data.count
+        let end = (length >= 8 && length <= available) ? base + length : data.endIndex
+        let payload = data[(base + 8)..<end]
+
+        let layer = UDP(
+            sourcePort: sourcePort,
+            destinationPort: destinationPort,
+            length: length,
+            checksum: checksum,
+            payload: payload,
+            decodedBytes: data
+        )
+
+        if payload.isEmpty {
+            return (layer, .done)
         }
+        return (layer, routing.udpPorts(source: sourcePort, destination: destinationPort, payload))
     }
 }
 

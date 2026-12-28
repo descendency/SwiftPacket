@@ -115,9 +115,15 @@ struct InternetChecksumAccumulator {
         }
     }
 
+    @inline(__always)
     mutating func updateIPv4PseudoHeader(
         source: IPv4Address, destination: IPv4Address, protocolNumber: UInt8, transportLength: Int
     ) {
+        if _fastPath(!hasPendingByte) {
+            add(UInt64(source.rawValue) &+ UInt64(destination.rawValue)
+                &+ UInt64(protocolNumber) &+ UInt64(UInt16(truncatingIfNeeded: transportLength)))
+            return
+        }
         update(uint16: UInt16(source.rawValue >> 16))
         update(uint16: UInt16(source.rawValue & 0xFFFF))
         update(uint16: UInt16(destination.rawValue >> 16))
@@ -126,15 +132,24 @@ struct InternetChecksumAccumulator {
         update(uint16: UInt16(truncatingIfNeeded: transportLength))
     }
 
+    @inline(__always)
     mutating func updateIPv6PseudoHeader(
         source: IPv6Address, destination: IPv6Address, protocolNumber: UInt8, transportLength: Int
     ) {
+        let len = UInt32(truncatingIfNeeded: transportLength)
+        if _fastPath(!hasPendingByte) {
+            add(source.high)
+            add(source.low)
+            add(destination.high)
+            add(destination.low)
+            add(UInt64(len) &+ UInt64(protocolNumber))
+            return
+        }
         // Address halves directly: no `bytes` array allocation per call.
         update(uint64: source.high)
         update(uint64: source.low)
         update(uint64: destination.high)
         update(uint64: destination.low)
-        let len = UInt32(truncatingIfNeeded: transportLength)
         update(uint16: UInt16(len >> 16))
         update(uint16: UInt16(len & 0xFFFF))
         update(uint16: UInt16(protocolNumber))
@@ -164,9 +179,26 @@ extension IPv4 {
     /// pseudo-header (and thus no enclosing context) is needed.
     @inline(__always)
     public var isChecksumValid: Bool {
-        var acc = InternetChecksumAccumulator()
-        acc.update(layerContents)
-        return acc.finalize() == 0
+        guard !decodedBytes.isEmpty else { return false }
+        return decodedBytes.withUnsafeBytes { raw in
+            let count = min(max(headerLength, 0), raw.count)
+            guard count > 0, let base = raw.baseAddress else { return false }
+            if _fastPath(count == 20) {
+                let w0 = UInt64(bigEndian: base.loadUnaligned(fromByteOffset: 0, as: UInt64.self))
+                let w1 = UInt64(bigEndian: base.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
+                let w2 = UInt64(UInt32(bigEndian: base.loadUnaligned(fromByteOffset: 16, as: UInt32.self)))
+                let (s0, o0) = w0.addingReportingOverflow(w1)
+                let (s1, o1) = s0.addingReportingOverflow(w2 &+ (o0 ? 1 : 0))
+                var total = s1 &+ (o1 ? 1 : 0)
+                while total > 0xFFFF {
+                    total = (total & 0xFFFF) &+ (total >> 16)
+                }
+                return UInt16(truncatingIfNeeded: total) == 0xFFFF
+            }
+            var acc = InternetChecksumAccumulator()
+            acc.update(base.assumingMemoryBound(to: UInt8.self), count: count)
+            return acc.finalize() == 0
+        }
     }
 }
 
@@ -176,10 +208,18 @@ extension TCP {
     @inline(__always)
     public func isChecksumValid(source: IPv4Address, destination: IPv4Address) -> Bool {
         var acc = InternetChecksumAccumulator()
+        if _fastPath(!decodedBytes.isEmpty && decodedBytes.count == headerLength + payload.count) {
+            acc.updateIPv4PseudoHeader(
+                source: source, destination: destination, protocolNumber: 6,
+                transportLength: decodedBytes.count)
+            acc.update(decodedBytes)
+            return acc.finalize() == 0
+        }
+        let header = layerContents
         acc.updateIPv4PseudoHeader(
             source: source, destination: destination, protocolNumber: 6,
-            transportLength: layerContents.count + payload.count)
-        acc.update(layerContents)
+            transportLength: header.count + payload.count)
+        acc.update(header)
         acc.update(payload)
         return acc.finalize() == 0
     }
@@ -189,10 +229,18 @@ extension TCP {
     @inline(__always)
     public func isChecksumValid(source: IPv6Address, destination: IPv6Address) -> Bool {
         var acc = InternetChecksumAccumulator()
+        if _fastPath(!decodedBytes.isEmpty && decodedBytes.count == headerLength + payload.count) {
+            acc.updateIPv6PseudoHeader(
+                source: source, destination: destination, protocolNumber: 6,
+                transportLength: decodedBytes.count)
+            acc.update(decodedBytes)
+            return acc.finalize() == 0
+        }
+        let header = layerContents
         acc.updateIPv6PseudoHeader(
             source: source, destination: destination, protocolNumber: 6,
-            transportLength: layerContents.count + payload.count)
-        acc.update(layerContents)
+            transportLength: header.count + payload.count)
+        acc.update(header)
         acc.update(payload)
         return acc.finalize() == 0
     }
@@ -209,10 +257,22 @@ extension UDP {
     public func isChecksumValid(source: IPv4Address, destination: IPv4Address) -> Bool {
         if checksum == 0 { return true }  // UDP/IPv4: 0 == "no checksum"
         var acc = InternetChecksumAccumulator()
+        let total = 8 + payload.count
+        if _fastPath(!decodedBytes.isEmpty && total <= decodedBytes.count) {
+            acc.updateIPv4PseudoHeader(
+                source: source, destination: destination, protocolNumber: 17,
+                transportLength: total)
+            decodedBytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                acc.update(base.assumingMemoryBound(to: UInt8.self), count: total)
+            }
+            return acc.finalize() == 0
+        }
+        let header = layerContents
         acc.updateIPv4PseudoHeader(
             source: source, destination: destination, protocolNumber: 17,
-            transportLength: layerContents.count + payload.count)
-        acc.update(layerContents)
+            transportLength: header.count + payload.count)
+        acc.update(header)
         acc.update(payload)
         return acc.finalize() == 0
     }
@@ -223,10 +283,22 @@ extension UDP {
     public func isChecksumValid(source: IPv6Address, destination: IPv6Address) -> Bool {
         if checksum == 0 { return false }
         var acc = InternetChecksumAccumulator()
+        let total = 8 + payload.count
+        if _fastPath(!decodedBytes.isEmpty && total <= decodedBytes.count) {
+            acc.updateIPv6PseudoHeader(
+                source: source, destination: destination, protocolNumber: 17,
+                transportLength: total)
+            decodedBytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                acc.update(base.assumingMemoryBound(to: UInt8.self), count: total)
+            }
+            return acc.finalize() == 0
+        }
+        let header = layerContents
         acc.updateIPv6PseudoHeader(
             source: source, destination: destination, protocolNumber: 17,
-            transportLength: layerContents.count + payload.count)
-        acc.update(layerContents)
+            transportLength: header.count + payload.count)
+        acc.update(header)
         acc.update(payload)
         return acc.finalize() == 0
     }

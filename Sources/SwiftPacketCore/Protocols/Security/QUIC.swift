@@ -208,7 +208,7 @@ public struct QUICDecoder: LayerDecoder {
                 tokenLen <= UInt64(reader.remaining),
                 let tokenBytes = try? reader.readBytes(Int(tokenLen))
             {
-                token = Data(tokenBytes)
+                token = tokenLen > 0 ? Data(tokenBytes) : Data()
                 if let payloadLen = Self.readVarInt(&reader) {
                     let pnOffset = reader.bytesRead
                     let packetEnd = pnOffset + Int(min(payloadLen, UInt64(reader.remaining)))
@@ -217,7 +217,7 @@ public struct QUICDecoder: LayerDecoder {
                         let decrypted = Self.decryptInitial(
                             packet: data[data.startIndex..<(data.startIndex + packetEnd)],
                             pnOffset: pnOffset,
-                            dcid: Data(dcid),
+                            dcid: dcid,
                             version: version,
                             isClient: true)
                     {
@@ -479,59 +479,75 @@ public struct QUICDecoder: LayerDecoder {
     /// `ACK` / `ACK_ECN` (`0x02`/`0x03`), and `CONNECTION_CLOSE` (`0x1c`/`0x1d`)
     /// frames, and halting cleanly on any unknown frame type.
     static func extractCryptoFragments(from plaintext: Data) -> [QUICCryptoFragment] {
-        var reader = ByteReader(plaintext)
         var fragments: [QUICCryptoFragment] = []
+        plaintext.withUnsafeBytes { bytes in
+            var cursor = 0
+            let count = bytes.count
+            let base = plaintext.startIndex
 
-        frameLoop: while !reader.isAtEnd {
-            // PADDING fills most of a client's first datagram.
-            reader.skipZeros()
-            guard let frameType = readVarInt(&reader) else { break frameLoop }
-            switch frameType {
-            case 0x00, 0x01:  // PADDING (in a longer encoding), PING
-                continue
-            case 0x02, 0x03:  // ACK / ACK_ECN (RFC 9000 §19.3)
-                guard readVarInt(&reader) != nil,  // Largest Acknowledged
-                    readVarInt(&reader) != nil,  // ACK Delay
-                    let ackRangeCount = readVarInt(&reader),
-                    ackRangeCount <= 4096,
-                    readVarInt(&reader) != nil  // First ACK Range
-                else { break frameLoop }
-                for _ in 0..<ackRangeCount {
-                    guard readVarInt(&reader) != nil,  // Gap
-                        readVarInt(&reader) != nil  // ACK Range Length
-                    else { break frameLoop }
+            @inline(__always)
+            func nextVarInt() -> UInt64? {
+                guard cursor < count else { return nil }
+                let first = bytes[cursor]
+                let extra = (1 << (first >> 6)) - 1
+                guard cursor + extra < count else { return nil }
+                var value = UInt64(first & 0x3F)
+                cursor += 1
+                for _ in 0..<extra {
+                    value = (value << 8) | UInt64(bytes[cursor])
+                    cursor += 1
                 }
-                if frameType == 0x03 {
-                    // ECN Counts: ECT(0), ECT(1), ECN-CE
-                    guard readVarInt(&reader) != nil,
-                        readVarInt(&reader) != nil,
-                        readVarInt(&reader) != nil
-                    else { break frameLoop }
+                return value
+            }
+
+            frameLoop: while cursor < count {
+                // PADDING fills most of a client's first datagram.
+                while cursor + 8 <= count, bytes.loadUnaligned(fromByteOffset: cursor, as: UInt64.self) == 0 {
+                    cursor += 8
                 }
-            case 0x06:  // CRYPTO (RFC 9000 §19.6)
-                guard let offset = readVarInt(&reader),
-                    let length = readVarInt(&reader),
-                    offset <= 65_536, length <= UInt64(reader.remaining),
-                    let bytes = try? reader.readBytes(Int(length))
-                else { break frameLoop }
-                fragments.append(QUICCryptoFragment(offset: Int(offset), data: Data(bytes)))
-            case 0x1C:  // CONNECTION_CLOSE (transport, RFC 9000 §19.19)
-                guard readVarInt(&reader) != nil,  // Error Code
-                    readVarInt(&reader) != nil,  // Frame Type
-                    let reasonLen = readVarInt(&reader),
-                    reasonLen <= UInt64(reader.remaining),
-                    (try? reader.skip(Int(reasonLen))) != nil
-                else { break frameLoop }
-            case 0x1D:  // CONNECTION_CLOSE (application, RFC 9000 §19.19)
-                guard readVarInt(&reader) != nil,  // Error Code
-                    let reasonLen = readVarInt(&reader),
-                    reasonLen <= UInt64(reader.remaining),
-                    (try? reader.skip(Int(reasonLen))) != nil
-                else { break frameLoop }
-            default:
-                // Unknown or unsupported frame type: cannot determine length,
-                // so stop scanning the entire frame loop immediately.
-                break frameLoop
+                while cursor < count, bytes[cursor] == 0 { cursor += 1 }
+                guard let frameType = nextVarInt() else { break frameLoop }
+                switch frameType {
+                case 0x00, 0x01:  // PADDING (in a longer encoding), PING
+                    continue
+                case 0x02, 0x03:  // ACK / ACK_ECN (RFC 9000 §19.3)
+                    guard nextVarInt() != nil,
+                        nextVarInt() != nil,
+                        let ackRangeCount = nextVarInt(),
+                        ackRangeCount <= 4096,
+                        nextVarInt() != nil
+                    else { break frameLoop }
+                    for _ in 0..<ackRangeCount {
+                        guard nextVarInt() != nil, nextVarInt() != nil else { break frameLoop }
+                    }
+                    if frameType == 0x03 {
+                        guard nextVarInt() != nil, nextVarInt() != nil, nextVarInt() != nil else { break frameLoop }
+                    }
+                case 0x06:  // CRYPTO (RFC 9000 §19.6)
+                    guard let offset = nextVarInt(),
+                        let length = nextVarInt(),
+                        offset <= 65_536, length <= UInt64(count - cursor)
+                    else { break frameLoop }
+                    let len = Int(length)
+                    let slice = plaintext[(base + cursor)..<(base + cursor + len)]
+                    cursor += len
+                    fragments.append(QUICCryptoFragment(offset: Int(offset), data: slice))
+                case 0x1C:  // CONNECTION_CLOSE (transport, RFC 9000 §19.19)
+                    guard nextVarInt() != nil,
+                        nextVarInt() != nil,
+                        let reasonLen = nextVarInt(),
+                        reasonLen <= UInt64(count - cursor)
+                    else { break frameLoop }
+                    cursor += Int(reasonLen)
+                case 0x1D:  // CONNECTION_CLOSE (application, RFC 9000 §19.19)
+                    guard nextVarInt() != nil,
+                        let reasonLen = nextVarInt(),
+                        reasonLen <= UInt64(count - cursor)
+                    else { break frameLoop }
+                    cursor += Int(reasonLen)
+                default:
+                    break frameLoop
+                }
             }
         }
         return fragments
@@ -558,12 +574,12 @@ public struct QUICDecoder: LayerDecoder {
     }
 
     private static func parseClientHelloFromCrypto(_ crypto: Data) -> TLSClientHello? {
-        var reader = ByteReader(crypto)
-        guard let msgType = try? reader.readUInt8(), msgType == 1,  // ClientHello
-            let length = try? reader.readUInt24(),
-            let body = try? reader.readBytes(Int(length))
-        else { return nil }
-        return TLSClientHello.parse(body)
+        guard crypto.count >= 4 else { return nil }
+        let base = crypto.startIndex
+        guard crypto[base] == 1 else { return nil }  // ClientHello
+        let length = Int(crypto[base + 1]) << 16 | Int(crypto[base + 2]) << 8 | Int(crypto[base + 3])
+        guard 4 + length <= crypto.count else { return nil }
+        return TLSClientHello.parse(crypto[(base + 4)..<(base + 4 + length)])
     }
 
     private static func parseServerHelloFromCrypto(_ crypto: Data) -> TLSServerHello? {

@@ -276,6 +276,66 @@ public struct ConnectionKey: Hashable, Sendable, CustomStringConvertible {
         }
     }
 
+    /// Direct IPv4 initializer for ``DecodedStack/connectionKey``, avoiding
+    /// intermediate ``Endpoint`` and ``Flow`` enum construction.
+    @inline(__always)
+    init(
+        ipv4Source: UInt32, ipv4Destination: UInt32,
+        sourcePort: UInt16?, destinationPort: UInt16?,
+        proto: IPProtocol?
+    ) {
+        let protoBits = proto.map { Self.hasProto | UInt64($0.rawValue) << 32 } ?? 0
+        var isReversed = ipv4Destination < ipv4Source
+        var portBits: UInt64 = 0
+        if let sp = sourcePort, let dp = destinationPort {
+            if ipv4Source == ipv4Destination { isReversed = dp < sp }
+            portBits = Self.hasPorts | UInt64(isReversed ? UInt32(dp) << 16 | UInt32(sp) : UInt32(sp) << 16 | UInt32(dp))
+        }
+        sourceHigh = 0
+        destinationHigh = 0
+        if isReversed {
+            sourceLow = UInt64(ipv4Destination)
+            destinationLow = UInt64(ipv4Source)
+        } else {
+            sourceLow = UInt64(ipv4Source)
+            destinationLow = UInt64(ipv4Destination)
+        }
+        tail = protoBits | portBits
+        general = nil
+    }
+
+    /// Direct IPv6 initializer for ``DecodedStack/connectionKey``, avoiding
+    /// intermediate ``Endpoint`` and ``Flow`` enum construction.
+    @inline(__always)
+    init(
+        ipv6Source: IPv6Address, ipv6Destination: IPv6Address,
+        sourcePort: UInt16?, destinationPort: UInt16?,
+        proto: IPProtocol?
+    ) {
+        let protoBits = proto.map { Self.hasProto | UInt64($0.rawValue) << 32 } ?? 0
+        var isReversed = (ipv6Destination.high, ipv6Destination.low) < (ipv6Source.high, ipv6Source.low)
+        var portBits: UInt64 = 0
+        if let sp = sourcePort, let dp = destinationPort {
+            if ipv6Source.high == ipv6Destination.high && ipv6Source.low == ipv6Destination.low {
+                isReversed = dp < sp
+            }
+            portBits = Self.hasPorts | UInt64(isReversed ? UInt32(dp) << 16 | UInt32(sp) : UInt32(sp) << 16 | UInt32(dp))
+        }
+        if isReversed {
+            sourceHigh = ipv6Destination.high
+            sourceLow = ipv6Destination.low
+            destinationHigh = ipv6Source.high
+            destinationLow = ipv6Source.low
+        } else {
+            sourceHigh = ipv6Source.high
+            sourceLow = ipv6Source.low
+            destinationHigh = ipv6Destination.high
+            destinationLow = ipv6Destination.low
+        }
+        tail = protoBits | portBits | Self.isIPv6
+        general = nil
+    }
+
     public init(network: Flow, transport: Flow?, proto: IPProtocol? = nil) {
         // Canonicalize the network and transport flows *together* so both
         // directions map equal AND each address stays paired with its own

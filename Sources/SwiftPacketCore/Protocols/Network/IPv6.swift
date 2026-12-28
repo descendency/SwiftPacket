@@ -78,50 +78,62 @@ extension IPv6 {
     static func decodeValue<Router: NextLayerRouter>(
         _ data: Data, routing: Router
     ) throws -> (IPv6, NextDecode) {
-        try data.withByteReader { (reader: inout RawByteReader) -> (IPv6, NextDecode) in
-
-            let word = try reader.readUInt32()
-            let version = UInt8(word >> 28)
-            guard version == 6 else {
-                throw DecodingError.invalidValue(field: "IP version", value: UInt64(version))
+        let (version, trafficClass, flowLabel, payloadLength, nextHeader, hopLimit, source, destination):
+            (UInt8, UInt8, UInt32, Int, IPProtocol, UInt8, IPv6Address, IPv6Address) =
+            try data.withUnsafeBytes { raw in
+                guard raw.count >= 40, let base = raw.baseAddress else {
+                    if raw.count >= 4 {
+                        let v = UInt8(UInt32(bigEndian: raw.loadUnaligned(as: UInt32.self)) >> 28)
+                        if v != 6 { throw DecodingError.invalidValue(field: "IP version", value: UInt64(v)) }
+                    }
+                    throw DecodingError.insufficientBytes(needed: 40, available: raw.count)
+                }
+                let word = UInt32(bigEndian: base.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
+                let version = UInt8(word >> 28)
+                guard version == 6 else {
+                    throw DecodingError.invalidValue(field: "IP version", value: UInt64(version))
+                }
+                let trafficClass = UInt8((word >> 20) & 0xFF)
+                let flowLabel = word & 0x000F_FFFF
+                let payloadLength = Int(UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 4, as: UInt16.self)))
+                let nextHeader = IPProtocol(rawValue: base.load(fromByteOffset: 6, as: UInt8.self))
+                let hopLimit = base.load(fromByteOffset: 7, as: UInt8.self)
+                let source = IPv6Address(
+                    high: UInt64(bigEndian: base.loadUnaligned(fromByteOffset: 8, as: UInt64.self)),
+                    low: UInt64(bigEndian: base.loadUnaligned(fromByteOffset: 16, as: UInt64.self)))
+                let destination = IPv6Address(
+                    high: UInt64(bigEndian: base.loadUnaligned(fromByteOffset: 24, as: UInt64.self)),
+                    low: UInt64(bigEndian: base.loadUnaligned(fromByteOffset: 32, as: UInt64.self)))
+                return (version, trafficClass, flowLabel, payloadLength, nextHeader, hopLimit, source, destination)
             }
-            let trafficClass = UInt8((word >> 20) & 0xFF)
-            let flowLabel = word & 0x000F_FFFF
 
-            let payloadLength = Int(try reader.readUInt16())
-            let nextHeader = IPProtocol(rawValue: try reader.readUInt8())
-            let hopLimit = try reader.readUInt8()
-            let source = try reader.readIPv6Address()
-            let destination = try reader.readIPv6Address()
+        let base = data.startIndex
+        let available = data.count
+        let declaredEnd = 40 + payloadLength
+        // Clamp to declared payload length so trailing link padding is stripped.
+        // Only a jumbogram (payloadLength == 0 with Hop-by-Hop) runs to `available`.
+        let isPossibleJumbogram = (payloadLength == 0 && nextHeader == .hopByHop)
+        let end = (!isPossibleJumbogram && declaredEnd <= available) ? declaredEnd : available
+        let payload = data[(base + 40)..<(base + end)]
 
-            let base = data.startIndex
-            let available = data.count
-            let declaredEnd = 40 + payloadLength
-            // Clamp to declared payload length so trailing link padding is stripped.
-            // Only a jumbogram (payloadLength == 0 with Hop-by-Hop) runs to `available`.
-            let isPossibleJumbogram = (payloadLength == 0 && nextHeader == .hopByHop)
-            let end = (!isPossibleJumbogram && declaredEnd <= available) ? declaredEnd : available
-            let payload = data[(base + 40)..<(base + end)]
+        let layer = IPv6(
+            version: version,
+            trafficClass: trafficClass,
+            flowLabel: flowLabel,
+            payloadLength: payloadLength,
+            nextHeader: nextHeader,
+            hopLimit: hopLimit,
+            sourceAddress: source,
+            destinationAddress: destination,
+            payload: payload,
+            decodedBytes: data
+        )
 
-            let layer = IPv6(
-                version: version,
-                trafficClass: trafficClass,
-                flowLabel: flowLabel,
-                payloadLength: payloadLength,
-                nextHeader: nextHeader,
-                hopLimit: hopLimit,
-                sourceAddress: source,
-                destinationAddress: destination,
-                payload: payload,
-                decodedBytes: data
-            )
-
-            // Bytes after "no next header" have no route, so they become payload.
-            if payload.isEmpty {
-                return (layer, .done)
-            }
-            return (layer, routing.ipProtocol(nextHeader, payload))
+        // Bytes after "no next header" have no route, so they become payload.
+        if payload.isEmpty {
+            return (layer, .done)
         }
+        return (layer, routing.ipProtocol(nextHeader, payload))
     }
 }
 

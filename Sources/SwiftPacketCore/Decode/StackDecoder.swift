@@ -532,8 +532,71 @@ public struct DecodedStack: Sendable {
     /// A canonical bidirectional connection key (5-tuple), or `nil` without a
     /// network layer.
     public var connectionKey: ConnectionKey? {
-        guard let networkFlow else { return nil }
-        return ConnectionKey(network: networkFlow, transport: transportFlow, proto: ipProtocol)
+        defer { withExtendedLifetime(storage) {} }
+        var sourcePort: UInt16?
+        var destinationPort: UInt16?
+        if let tcp = slot(\.tcp) {
+            sourcePort = tcp.pointee.sourcePort
+            destinationPort = tcp.pointee.destinationPort
+        } else if let udp = slot(\.udp) {
+            sourcePort = udp.pointee.sourcePort
+            destinationPort = udp.pointee.destinationPort
+        } else if !storage.fields.pointee.overflow.isEmpty {
+            for candidate in storage.fields.pointee.overflow.reversed() {
+                if let sctp = cast(candidate, to: SCTP.self) {
+                    sourcePort = sctp.sourcePort
+                    destinationPort = sctp.destinationPort
+                    break
+                }
+                if let udpLite = cast(candidate, to: UDPLite.self) {
+                    sourcePort = udpLite.sourcePort
+                    destinationPort = udpLite.destinationPort
+                    break
+                }
+            }
+        }
+        let ipVer = storage.fields.pointee.lastIPVersion
+        if ipVer == 4, let ipv4 = slot(\.ipv4) {
+            return ConnectionKey(
+                ipv4Source: ipv4.pointee.sourceAddress.rawValue,
+                ipv4Destination: ipv4.pointee.destinationAddress.rawValue,
+                sourcePort: sourcePort, destinationPort: destinationPort,
+                proto: ipv4.pointee.proto)
+        }
+        if ipVer == 6, let ipv6 = slot(\.ipv6) {
+            return ConnectionKey(
+                ipv6Source: ipv6.pointee.sourceAddress,
+                ipv6Destination: ipv6.pointee.destinationAddress,
+                sourcePort: sourcePort, destinationPort: destinationPort,
+                proto: storage.fields.pointee.resolvedIPv6Protocol ?? ipv6.pointee.nextHeader)
+        }
+        if let ipv4 = slot(\.ipv4) {
+            return ConnectionKey(
+                ipv4Source: ipv4.pointee.sourceAddress.rawValue,
+                ipv4Destination: ipv4.pointee.destinationAddress.rawValue,
+                sourcePort: sourcePort, destinationPort: destinationPort,
+                proto: ipv4.pointee.proto)
+        }
+        if let ipv6 = slot(\.ipv6) {
+            return ConnectionKey(
+                ipv6Source: ipv6.pointee.sourceAddress,
+                ipv6Destination: ipv6.pointee.destinationAddress,
+                sourcePort: sourcePort, destinationPort: destinationPort,
+                proto: storage.fields.pointee.resolvedIPv6Protocol ?? ipv6.pointee.nextHeader)
+        }
+        return nil
+    }
+
+    /// Fast, zero-copy pre-check for ``IPDefragmenter``: returns `false` when
+    /// the stack definitely holds neither an IPv4 fragment nor an IPv6 fragment.
+    package var mayHaveFragment: Bool {
+        defer { withExtendedLifetime(storage) {} }
+        if let ipv4 = slot(\.ipv4), ipv4.pointee.isFragment { return true }
+        if let outer = slot(\.outerIPv4), outer.pointee.isFragment { return true }
+        if !storage.fields.pointee.overflow.isEmpty, slot(\.ipv6) != nil || slot(\.outerIPv6) != nil {
+            return true
+        }
+        return false
     }
 
     /// The Community ID v1 flow hash for the innermost decoded connection,
@@ -552,64 +615,57 @@ public struct DecodedStack: Sendable {
     /// ``Packet/isTransportChecksumValid``.
     public var isTransportChecksumValid: Bool? {
         defer { withExtendedLifetime(storage) {} }
-        if let ipv4 = slot(\.ipv4), ipv4.pointee.isFragment { return nil }
         if let outerIPv4 = slot(\.outerIPv4), outerIPv4.pointee.isFragment { return nil }
-        if lastIPVersion == 6, let ipv6 = slot(\.ipv6) {
-            let source = ipv6.pointee.sourceAddress
-            let destination = finalDestination(ipv6.pointee.destinationAddress)
-            if let tcp = slot(\.tcp) { return tcp.pointee.isChecksumValid(source: source, destination: destination) }
-            if let udp = slot(\.udp) { return udp.pointee.isChecksumValid(source: source, destination: destination) }
-            if let icmpv6 = slot(\.icmpv6) { return icmpv6.pointee.isChecksumValid(source: source, destination: destination) }
-            if let icmpv4 = slot(\.icmpv4) { return icmpv4.pointee.isChecksumValid }
-            for candidate in overflow.reversed() {
-                if let sctp = cast(candidate, to: SCTP.self) { return sctp.isChecksumValid }
-                if let udpLite = cast(candidate, to: UDPLite.self) {
-                    return udpLite.isChecksumValid(source: source, destination: destination)
-                }
-                if let vrrp = cast(candidate, to: VRRP.self) {
-                    return vrrp.isChecksumValid(source: source, destination: destination)
-                }
-            }
-            return nil
-        }
-        if let ipv4 = slot(\.ipv4) {
+        let ipVer = storage.fields.pointee.lastIPVersion
+        if ipVer != 6, let ipv4 = slot(\.ipv4) {
+            if ipv4.pointee.isFragment { return nil }
             let source = ipv4.pointee.sourceAddress
             let destination = ipv4.pointee.destinationAddress
             if let tcp = slot(\.tcp) { return tcp.pointee.isChecksumValid(source: source, destination: destination) }
             if let udp = slot(\.udp) { return udp.pointee.isChecksumValid(source: source, destination: destination) }
             if let icmpv4 = slot(\.icmpv4) { return icmpv4.pointee.isChecksumValid }
-            for candidate in overflow.reversed() {
-                if let sctp = cast(candidate, to: SCTP.self) { return sctp.isChecksumValid }
-                if let udpLite = cast(candidate, to: UDPLite.self) {
-                    return udpLite.isChecksumValid(source: source, destination: destination)
-                }
-                if let vrrp = cast(candidate, to: VRRP.self) {
-                    return vrrp.isChecksumAcceptable(source: source, destination: destination)
+            if !storage.fields.pointee.overflow.isEmpty {
+                for candidate in storage.fields.pointee.overflow.reversed() {
+                    if let sctp = cast(candidate, to: SCTP.self) { return sctp.isChecksumValid }
+                    if let udpLite = cast(candidate, to: UDPLite.self) {
+                        return udpLite.isChecksumValid(source: source, destination: destination)
+                    }
+                    if let vrrp = cast(candidate, to: VRRP.self) {
+                        return vrrp.isChecksumAcceptable(source: source, destination: destination)
+                    }
                 }
             }
             return nil
         }
+        if let ipv4 = slot(\.ipv4), ipv4.pointee.isFragment { return nil }
         if let ipv6 = slot(\.ipv6) {
             let source = ipv6.pointee.sourceAddress
-            let destination = finalDestination(ipv6.pointee.destinationAddress)
+            let destination =
+                storage.fields.pointee.overflow.isEmpty
+                ? ipv6.pointee.destinationAddress
+                : finalDestination(ipv6.pointee.destinationAddress)
             if let tcp = slot(\.tcp) { return tcp.pointee.isChecksumValid(source: source, destination: destination) }
             if let udp = slot(\.udp) { return udp.pointee.isChecksumValid(source: source, destination: destination) }
             if let icmpv6 = slot(\.icmpv6) { return icmpv6.pointee.isChecksumValid(source: source, destination: destination) }
             if let icmpv4 = slot(\.icmpv4) { return icmpv4.pointee.isChecksumValid }
-            for candidate in overflow.reversed() {
-                if let sctp = cast(candidate, to: SCTP.self) { return sctp.isChecksumValid }
-                if let udpLite = cast(candidate, to: UDPLite.self) {
-                    return udpLite.isChecksumValid(source: source, destination: destination)
-                }
-                if let vrrp = cast(candidate, to: VRRP.self) {
-                    return vrrp.isChecksumValid(source: source, destination: destination)
+            if !storage.fields.pointee.overflow.isEmpty {
+                for candidate in storage.fields.pointee.overflow.reversed() {
+                    if let sctp = cast(candidate, to: SCTP.self) { return sctp.isChecksumValid }
+                    if let udpLite = cast(candidate, to: UDPLite.self) {
+                        return udpLite.isChecksumValid(source: source, destination: destination)
+                    }
+                    if let vrrp = cast(candidate, to: VRRP.self) {
+                        return vrrp.isChecksumValid(source: source, destination: destination)
+                    }
                 }
             }
             return nil
         }
         if let icmpv4 = slot(\.icmpv4) { return icmpv4.pointee.isChecksumValid }
-        for candidate in overflow.reversed() {
-            if let sctp = cast(candidate, to: SCTP.self) { return sctp.isChecksumValid }
+        if !storage.fields.pointee.overflow.isEmpty {
+            for candidate in storage.fields.pointee.overflow.reversed() {
+                if let sctp = cast(candidate, to: SCTP.self) { return sctp.isChecksumValid }
+            }
         }
         return nil
     }

@@ -63,7 +63,7 @@ public struct TCP: Layer {
 
     /// The bytes this layer was decoded from (empty when crafted); the
     /// header is sliced from it on demand rather than at decode time.
-    fileprivate let decodedBytes: Data
+    let decodedBytes: Data
     public var layerContents: Data { decodedBytes.headSlice(headerLength) }
     public var layerPayload: Data { payload }
 
@@ -233,48 +233,59 @@ extension TCP {
     static func decodeValue<Router: NextLayerRouter>(
         _ data: Data, routing: Router
     ) throws -> (TCP, NextDecode) {
-        try data.withByteReader { (reader: inout RawByteReader) -> (TCP, NextDecode) in
-            let sourcePort = try reader.readUInt16()
-            let destinationPort = try reader.readUInt16()
-            let sequence = try reader.readUInt32()
-            let acknowledgment = try reader.readUInt32()
-            let offsetAndFlags = try reader.readUInt16()
-            let window = try reader.readUInt16()
-            let checksum = try reader.readUInt16()
-            let urgentPointer = try reader.readUInt16()
-
-            let dataOffset = Int((offsetAndFlags >> 12) & 0x0F)
-            guard dataOffset >= 5 else {
-                throw DecodingError.malformed("TCP data offset < 5")
+        let (
+            sourcePort, destinationPort, sequence, acknowledgment,
+            offsetAndFlags, window, checksum, urgentPointer, headerLength
+        ): (UInt16, UInt16, UInt32, UInt32, UInt16, UInt16, UInt16, UInt16, Int) =
+            try data.withUnsafeBytes { raw in
+                guard raw.count >= 20, let base = raw.baseAddress else {
+                    throw DecodingError.insufficientBytes(needed: 20, available: raw.count)
+                }
+                let sourcePort = UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 0, as: UInt16.self))
+                let destinationPort = UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 2, as: UInt16.self))
+                let sequence = UInt32(bigEndian: base.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+                let acknowledgment = UInt32(bigEndian: base.loadUnaligned(fromByteOffset: 8, as: UInt32.self))
+                let offsetAndFlags = UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 12, as: UInt16.self))
+                let dataOffset = Int((offsetAndFlags >> 12) & 0x0F)
+                guard dataOffset >= 5 else {
+                    throw DecodingError.malformed("TCP data offset < 5")
+                }
+                let headerLength = dataOffset * 4
+                guard headerLength <= raw.count else {
+                    throw DecodingError.insufficientBytes(needed: headerLength - 20, available: raw.count - 20)
+                }
+                let window = UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 14, as: UInt16.self))
+                let checksum = UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 16, as: UInt16.self))
+                let urgentPointer = UInt16(bigEndian: base.loadUnaligned(fromByteOffset: 18, as: UInt16.self))
+                return (
+                    sourcePort, destinationPort, sequence, acknowledgment,
+                    offsetAndFlags, window, checksum, urgentPointer, headerLength
+                )
             }
-            let headerLength = dataOffset * 4
-            let optionsLength = headerLength - 20
-            guard optionsLength >= 0 else {
-                throw DecodingError.malformed("TCP header length underflow")
-            }
-            let options = optionsLength > 0 ? try reader.readBytes(of: data, optionsLength) : Data()
-            let payload = reader.readRemaining(of: data)
 
-            let layer = TCP(
-                sourcePort: sourcePort,
-                destinationPort: destinationPort,
-                sequenceNumber: sequence,
-                acknowledgmentNumber: acknowledgment,
-                headerLength: headerLength,
-                window: window,
-                checksum: checksum,
-                urgentPointer: urgentPointer,
-                options: options,
-                payload: payload,
-                flags: TCPFlags(rawValue: offsetAndFlags & 0x01FF),
-                decodedBytes: data
-            )
+        let base = data.startIndex
+        let options = headerLength > 20 ? data[(base + 20)..<(base + headerLength)] : Data()
+        let payload = data[(base + headerLength)..<data.endIndex]
 
-            if payload.isEmpty {
-                return (layer, .done)
-            }
-            return (layer, routing.tcpPorts(source: sourcePort, destination: destinationPort, payload))
+        let layer = TCP(
+            sourcePort: sourcePort,
+            destinationPort: destinationPort,
+            sequenceNumber: sequence,
+            acknowledgmentNumber: acknowledgment,
+            headerLength: headerLength,
+            window: window,
+            checksum: checksum,
+            urgentPointer: urgentPointer,
+            options: options,
+            payload: payload,
+            flags: TCPFlags(rawValue: offsetAndFlags & 0x01FF),
+            decodedBytes: data
+        )
+
+        if payload.isEmpty {
+            return (layer, .done)
         }
+        return (layer, routing.tcpPorts(source: sourcePort, destination: destinationPort, payload))
     }
 }
 

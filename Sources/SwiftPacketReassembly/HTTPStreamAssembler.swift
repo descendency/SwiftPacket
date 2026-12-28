@@ -383,7 +383,9 @@ extension HTTPStreamAssembler {
         private mutating func ingest(
             _ segment: TCPInput, now: Int64, copyRetained: Bool, into events: inout [HTTPStreamEvent]
         ) {
-            if tcp.endConnection(reusedBy: segment, now: now, into: &scratch) {
+            if segment.syn && !segment.ack && !segment.rst,
+                tcp.endConnection(reusedBy: segment, now: now, into: &scratch)
+            {
                 consumeScratch(now: now, into: &events)
                 forgetRequests(of: segment.stream)
             }
@@ -399,6 +401,45 @@ extension HTTPStreamAssembler {
 
         // MARK: Composition (used by `StreamAssembler.Engine`, which has its
         // own clock and TCP engine, and leaves the ones here unused)
+
+        /// Handles a single delivery for ``StreamAssembler/Engine``, removing
+        /// ignored or ended slots immediately and returning whether HTTP still
+        /// needs future non-end segments on `delivery.slot`.
+        mutating func handleForComposite(
+            _ delivery: TCPSegmentDelivery, now: Int64, into events: inout [HTTPStreamEvent]
+        ) -> Bool {
+            let slot = delivery.slot
+            if delivery.isEnd || delivery.hasGap { unanswered.forget(delivery.stream) }
+            if delivery.hasGap || (delivery.isEnd && delivery.data.isEmpty) {
+                end(delivery.stream, slot: slot, isCut: delivery.hasGap, events: &events)
+                return false
+            }
+            if !states.contains(slot) { states.insert(StreamState(), at: slot) }
+            states.states[slot]!.receive(
+                delivery, maximumBodyBytes: configuration.maximumBodyBytes, requests: &unanswered, now: now,
+                events: &events)
+            if delivery.isEnd || states.states[slot]!.isIgnored {
+                states.remove(at: slot)
+                return false
+            }
+            return true
+        }
+
+        /// Forgets unanswered requests waiting for responses on `stream`.
+        @inline(__always)
+        mutating func forgetUnanswered(for stream: TCPStreamKey) {
+            unanswered.forget(stream)
+        }
+
+        /// Handles streams evicted by the shared TCP engine's cap.
+        mutating func evict(
+            _ evicted: [TCPReassembler.Engine.StreamPlace], into events: inout [HTTPStreamEvent]
+        ) {
+            for stream in evicted {
+                end(stream.key, slot: stream.slot, isCut: true, events: &events)
+                forgetRequests(of: stream.key)
+            }
+        }
 
         /// Handles what one call on a TCP engine produced: its deliveries, and
         /// the streams its cap evicted.
@@ -564,10 +605,9 @@ extension HTTPStreamAssembler.Engine.StreamState {
                     window = Data()
                     return
                 }
-                if !owned {
-                    window = Data(window)
-                    owned = true
-                }
+                // `HTTPFramer.parse` reads via `UnsafeRawBufferPointer` and
+                // produces owned strings and `rawHeaderBlock`, so borrowing
+                // `window` here is safe without a full-segment copy.
                 switch HTTPFramer.parse(window, resuming: &progress.head) {
                 case .incomplete:
                     return

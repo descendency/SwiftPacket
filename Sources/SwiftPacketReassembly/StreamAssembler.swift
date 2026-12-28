@@ -134,6 +134,11 @@ extension StreamAssembler {
     /// input and ownership rules are those of ``TCPReassembler/Engine``;
     /// events never alias the input.
     public struct Engine: Sendable {
+        private static let bitHTTP: UInt8 = 1 << 0
+        private static let bitTLS: UInt8 = 1 << 1
+        private static let bitSSH: UInt8 = 1 << 2
+        private static let bitInitialized: UInt8 = 1 << 7
+
         /// The protocols being recovered, and their limits.
         public let configuration: Configuration
         private var tcp: TCPReassembler.Engine
@@ -141,6 +146,13 @@ extension StreamAssembler {
         private var http: HTTPStreamAssembler.Engine?
         private var tls: TLSStreamAssembler.Engine?
         private var ssh: SSHStreamAssembler.Engine?
+        private let initialMask: UInt8
+        /// Per-TCP-slot bitmask of protocols still interested in that stream
+        /// (`0` = untracked, `bitInitialized` = all protocols ignored/done).
+        /// Slots 0..<8 live inline in `inlineMask` (zero allocation for small
+        /// engines); slots >= 8 spill into `activeMaskOverflow`.
+        private var inlineMask: UInt64 = 0
+        private var activeMaskOverflow: [UInt8] = []
         private var scratch: [TCPSegmentDelivery] = []
         private var httpEvents: [HTTPStreamEvent] = []
         private var tlsEvents: [TLSHandshakeEvent] = []
@@ -164,6 +176,11 @@ extension StreamAssembler {
             self.ssh = configuration.ssh.map {
                 .init(configuration: $0, reassemblerConfiguration: reassemblerConfiguration)
             }
+            var mask = Self.bitInitialized
+            if configuration.http != nil { mask |= Self.bitHTTP }
+            if configuration.tls != nil { mask |= Self.bitTLS }
+            if configuration.ssh != nil { mask |= Self.bitSSH }
+            self.initialMask = mask
         }
 
         /// The number of TCP half-streams currently tracked, whatever they
@@ -238,6 +255,8 @@ extension StreamAssembler {
             http?.finish(streams, into: &httpEvents)
             tls?.finish()
             ssh?.finish()
+            inlineMask = 0
+            activeMaskOverflow.removeAll()
             collect(into: &events)
         }
 
@@ -263,7 +282,9 @@ extension StreamAssembler {
         private mutating func ingest(
             _ segment: TCPInput, now: Int64, copyRetained: Bool, into events: inout [StreamEvent]
         ) {
-            if tcp.endConnection(reusedBy: segment, now: now, into: &scratch) {
+            if segment.syn && !segment.ack && !segment.rst,
+                tcp.endConnection(reusedBy: segment, now: now, into: &scratch)
+            {
                 dispatchScratch(now: now)
                 http?.forgetRequests(of: segment.stream)
             }
@@ -276,14 +297,72 @@ extension StreamAssembler {
             collect(into: &events)
         }
 
-        /// Hands the TCP deliveries in `scratch` to every protocol, then
-        /// clears them.
+        @inline(__always)
+        private func mask(at slot: Int) -> UInt8 {
+            if slot < 8 {
+                return UInt8(truncatingIfNeeded: inlineMask &>> (slot &* 8))
+            }
+            let idx = slot - 8
+            return idx < activeMaskOverflow.count ? activeMaskOverflow[idx] : 0
+        }
+
+        @inline(__always)
+        private mutating func setMask(_ value: UInt8, at slot: Int) {
+            if slot < 8 {
+                let shift = slot &* 8
+                inlineMask = (inlineMask & ~(UInt64(0xFF) &<< shift)) | (UInt64(value) &<< shift)
+                return
+            }
+            let idx = slot - 8
+            if idx >= activeMaskOverflow.count {
+                activeMaskOverflow.append(contentsOf: repeatElement(0, count: idx - activeMaskOverflow.count + 1))
+            }
+            activeMaskOverflow[idx] = value
+        }
+
+        /// Hands the TCP deliveries in `scratch` to every protocol that is
+        /// still active on each stream's slot, then clears them.
         private mutating func dispatchScratch(now: Int64) {
             let evicted = tcp.takeEvicted()
             if scratch.isEmpty && evicted.isEmpty { return }
-            http?.consume(scratch, evicted: evicted, now: now, into: &httpEvents)
-            tls?.consume(scratch, evicted: evicted, into: &tlsEvents)
-            ssh?.consume(scratch, evicted: evicted, into: &sshEvents)
+            for delivery in scratch {
+                let slot = delivery.slot
+                var currentMask = mask(at: slot)
+                if !delivery.isEnd && !delivery.hasGap && currentMask == Self.bitInitialized {
+                    continue
+                }
+                if currentMask == 0 {
+                    currentMask = initialMask
+                }
+                if currentMask & Self.bitHTTP != 0 {
+                    if !http!.handleForComposite(delivery, now: now, into: &httpEvents) {
+                        currentMask &= ~Self.bitHTTP
+                    }
+                } else if delivery.isEnd || delivery.hasGap {
+                    http?.forgetUnanswered(for: delivery.stream)
+                }
+                if currentMask & Self.bitTLS != 0 {
+                    if !tls!.handleForComposite(delivery, into: &tlsEvents) {
+                        currentMask &= ~Self.bitTLS
+                    }
+                }
+                if currentMask & Self.bitSSH != 0 {
+                    if !ssh!.handleForComposite(delivery, into: &sshEvents) {
+                        currentMask &= ~Self.bitSSH
+                    }
+                }
+                setMask(delivery.isEnd ? 0 : currentMask, at: slot)
+            }
+            if !evicted.isEmpty {
+                for stream in evicted {
+                    if stream.slot < 8 || stream.slot - 8 < activeMaskOverflow.count {
+                        setMask(0, at: stream.slot)
+                    }
+                }
+                http?.evict(evicted, into: &httpEvents)
+                tls?.evict(evicted)
+                ssh?.evict(evicted)
+            }
             scratch.removeAll(keepingCapacity: true)
         }
 
