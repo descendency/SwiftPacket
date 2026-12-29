@@ -21,6 +21,23 @@ allocate and in how you get at the layers.
 `StackDecoder CapturedPacket`. Run `swift run -c release packet-bench` to
 measure your own machine.
 
+### Selecting application layers
+
+Build the registry once and share it across decode paths.
+
+```swift
+let registry = DecoderRegistry.standard.selectingApplications(.only([.dns, .quic]))
+let decoder = StackDecoder(registry: registry)
+```
+
+The default is `.all`. Use `.none` to stop at application boundaries or
+`.excluding([.tls])` to defer TLS to stream reassembly. Disabled application
+decoders leave the original payload opaque, including malformed bytes.
+You lose packet-level fields and validation for those protocols. Tunnel
+decoding and layer limits still apply. A selection replaces any previous
+selection on the returned copy. Custom routes and sniffers retain priority,
+and a disabled custom application leaves payload without retrying other routes.
+
 ### Packet.decode
 
 The general path. Each layer is boxed as `any Layer` in `Packet.layers`, so

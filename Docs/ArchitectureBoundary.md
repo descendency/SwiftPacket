@@ -22,6 +22,11 @@ SwiftPM targets, all re-exported by the `SwiftPacket` umbrella module:
 - **`SwiftPacketReassembly`**: the standalone reassembly actors described
   below, and the synchronous engines behind them. Depends on the core only.
 
+The `SwiftPacket` umbrella also provides `ParallelPipeline`, `ContinuousArchive`
+and `QueueProfiler`. The pipeline orchestrates the standalone engines and
+keeps bounded, per-run counters. Connection lifecycle policies and persistent
+telemetry remain in SwiftFlow. See [Parallel monitoring](ParallelPipeline.md).
+
 ## Layer Ownership Matrix
 
 | Capability | Owner | Rationale |

@@ -155,6 +155,16 @@ public final class CaptureFileReader: ClosablePacketSource, Sendable {
         try engine.forEachBorrowedPacketSynchronously(maxCount: maxCount, body)
     }
 
+    /// Retain the underlying file storage, never the borrowed pointer.
+    package func takeClassic(maxCount: Int, precision: TimestampPrecision,
+                             _ body: (borrowing BorrowedPacketView, Int) -> Bool) -> (Data, Bool)? {
+        engine.takeClassic(maxCount: maxCount, precision: precision, body)
+    }
+
+    package func lendForCopy(maxCount: Int, _ body: (borrowing BorrowedPacketView) throws -> Void) rethrows {
+        _ = try engine.forEachBorrowedPacketSynchronously(maxCount: maxCount, includeBacking: false, body)
+    }
+
     /// Releases the file mapping (or in-memory buffer). Idempotent. Reads
     /// after this report end of source; ``parsedPackets`` is empty and the
     /// pcapng metadata properties return only what was scanned before.

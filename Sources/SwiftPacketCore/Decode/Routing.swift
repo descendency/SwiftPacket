@@ -458,7 +458,8 @@ extension DecoderRegistry {
         if customizedRoutes.contains(.udp) {
             return routeStorage.udp.layerType(source: source, destination: destination, payload: payload)
         }
-        return UDPDecoder.nextLayerType(source: source, destination: destination, payload: payload)
+        return UDPDecoder.nextLayerType(
+            source: source, destination: destination, payload: payload, inspectSecurity: inspectUDPForSecurity)
     }
 
     /// Routes UDP `port` to `type`.
@@ -515,7 +516,7 @@ extension DecoderRegistry {
         if customizedRoutes.contains(.tcp) {
             return routeStorage.tcp.layerType(source: source, destination: destination, payload: payload)
         }
-        return TLSDecoder.looksLikeTLSRecord(payload) ? .tls : .payload
+        return inspectTCPForTLS && TLSDecoder.looksLikeTLSRecord(payload) ? .tls : .payload
     }
 
     /// Routes TCP `port` to `type`, with the same replace-or-insert-first

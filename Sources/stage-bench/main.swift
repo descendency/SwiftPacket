@@ -4,7 +4,7 @@ import SwiftPacket
 // Times every stage of the packet pipeline on its own, then the whole pipeline
 // built up one stage at a time over a realistic mix of traffic.
 //
-//   swift run -c release stage-bench [filter] [--quick] [--rounds n] [--json file]
+//   swift run -c release stage-bench [filter | --parallel | --scale | --selection | --io | --dispatch | --decode | --streams | --tls] [--quick] [--rounds n] [--json file]
 //
 // `filter` runs only the stages whose "group / name" contains it. `--quick`
 // only checks that everything runs; its timings mean nothing. It uses public
@@ -31,7 +31,44 @@ func run(arguments: [String]) async throws {
     }
     harness.filter = arguments.first
 
-    try await runStages(&harness)
+    if harness.filter == "--parallel" {
+        harness.filter = nil
+        try await parallelProfile(&harness, arguments: arguments)
+    } else if harness.filter == "--scale" {
+        harness.filter = nil
+        try await scaleProfile(&harness, count: arguments.contains("--large") ? 100_000 : 20_000)
+    } else if harness.filter == "--selection" {
+        harness.filter = nil
+        let traffic = Traffic.frames(count: 20_000)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let modes: [(String, DecoderRegistry.ApplicationDecoding)] = [
+            ("Full", .all), ("Defer TLS", .excluding([.tls])), ("DNS and TLS", .only([.dns, .tls])),
+            ("DNS only", .only([.dns])), ("No packet applications", .none),
+        ]
+        try selectionProfile(&harness, traffic: traffic, modes: modes)
+        for (label, selection) in modes {
+            try pipeline(&harness, traffic, directory, mode: label, registry: .standard.selectingApplications(selection))
+        }
+    } else if harness.filter == "--io" {
+        harness.filter = nil
+        try ioProfile(&harness)
+    } else if harness.filter == "--decode" {
+        harness.filter = nil
+        decodeProfile(&harness)
+    } else if harness.filter == "--tls" {
+        harness.filter = nil
+        try tlsProfile(&harness)
+    } else if harness.filter == "--dispatch" {
+        harness.filter = nil
+        dispatchProfile(&harness)
+    } else if harness.filter == "--streams" {
+        harness.filter = nil
+        streamProfile(&harness)
+    } else {
+        try await runStages(&harness)
+    }
 
     if let jsonPath {
         let encoder = JSONEncoder()
@@ -342,7 +379,10 @@ func protocols(_ harness: inout Harness) throws {
 /// Reads a capture of mixed traffic and does everything a network monitor
 /// would, adding one stage at a time. A stage's cost is the difference between
 /// its line and the one before.
-func pipeline(_ harness: inout Harness, _ traffic: [CapturedPacket], _ directory: URL) throws {
+func pipeline(
+    _ harness: inout Harness, _ traffic: [CapturedPacket], _ directory: URL,
+    mode: String? = nil, registry: DecoderRegistry = .standard
+) throws {
     let file = CaptureFileWriter.encode(packets: traffic, linkType: .ethernet, format: .pcap)
     let output = directory.appendingPathComponent("pipeline.pcap")
     let stages = [
@@ -350,9 +390,10 @@ func pipeline(_ harness: inout Harness, _ traffic: [CapturedPacket], _ directory
         "+ write",
     ]
     for (last, name) in stages.enumerated() {
-        try harness.measure("Pipeline, traffic mix, per packet", name, operations: traffic.count) {
+        if mode != nil && last != 1 && last != 5 && last != 7 { continue }
+        try harness.measure(mode ?? "Pipeline, traffic mix, per packet", name, operations: traffic.count) {
             let reader = try CaptureFileReader(data: file)
-            let decoder = StackDecoder()
+            let decoder = StackDecoder(registry: registry)
             let writer = last >= 7 ? try CaptureFileWriter(url: output, linkType: .ethernet, format: .pcap) : nil
             var stack = DecodedStack()
             var inner = DecodedStack()
@@ -361,7 +402,7 @@ func pipeline(_ harness: inout Harness, _ traffic: [CapturedPacket], _ directory
             var streams = StreamAssembler.Engine()
             var events: [StreamEvent] = []
             var total = 0
-            reader.forEachBorrowedPacket { view in
+            try reader.forEachBorrowedPacket { view in
                 total &+= view.count
                 guard last >= 1 else { return }
                 decoder.decode(view, into: &stack)
@@ -383,7 +424,7 @@ func pipeline(_ harness: inout Harness, _ traffic: [CapturedPacket], _ directory
                     total &+= events.count
                 }
                 if last >= 6 { for event in events { total &+= fingerprint(event) } }
-                if let writer { try? writer.write(borrowed: view) }
+                if let writer { try writer.write(borrowed: view) }
             }
             try writer?.flush()
             writer?.close()

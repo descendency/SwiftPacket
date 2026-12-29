@@ -205,6 +205,30 @@ struct StackDecoderTests: PrivateAddresses {
         }
     }
 
+    @Test("Layer storage grows beyond four entries and preserves copies through reuse")
+    func layerCapacity() {
+        let plain = Self.tcpPacket()
+        var tagged = plain
+        for _ in 0..<5 {
+            tagged.insert(contentsOf: [0x81, 0, 0, 5], at: 12)
+        }
+        for limit in 0...10 {
+            let decoder = StackDecoder(layerLimit: limit)
+            var stack = DecodedStack()
+            var retained: [DecodedStack] = []
+            let frames = [plain, tagged, Data(), tagged, plain]
+            for frame in frames {
+                decoder.decode(frame, startingAt: .ethernet, into: &stack)
+                retained.append(stack)
+            }
+            stack.reset()
+            for (frame, saved) in zip(frames, retained) {
+                let reference = Packet.decode(frame, startingAt: .ethernet, using: .standard, layerLimit: limit)
+                #expect(saved.layerTypes == reference.layers.map(\.layerType))
+            }
+        }
+    }
+
     @Test("StackDecoder respects custom registry overrides")
     func stackDecoderCustomRegistry() {
         let custom = DecoderRegistry.empty  // No Ethernet decoder registered!

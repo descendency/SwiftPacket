@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -31,8 +32,8 @@ public enum CaptureFileWriteError: Error, Sendable, Equatable {
 /// dependency.
 ///
 /// Records are written little-endian and incrementally, so a writer streams to
-/// disk without holding the whole capture. The most recent packets (up to
-/// 64 KiB) wait in memory so that each one does not cost a system call:
+/// disk without holding the whole capture. Once pending records reach 256 KiB,
+/// the next append writes them out together to reduce system calls.
 /// ``flush()`` writes them out and reports any error, and ``close()`` (or
 /// releasing the writer) writes them out silently. For pcapng, additional interfaces
 /// may be added with ``addInterface(linkType:snapshotLength:name:)``, per-packet
@@ -45,6 +46,41 @@ public enum CaptureFileWriteError: Error, Sendable, Equatable {
 /// writer.close()
 /// ```
 public final class CaptureFileWriter: @unchecked Sendable {
+    /// Cumulative timings for successful and failed storage operations.
+    public struct StorageStats: Sendable {
+        public fileprivate(set) var bytes: UInt64 = 0
+        public fileprivate(set) var writes = 0
+        public fileprivate(set) var writeNs: UInt64 = 0
+        public fileprivate(set) var syncs = 0
+        public fileprivate(set) var syncNs: UInt64 = 0
+        public fileprivate(set) var reservedBytes: Int64 = 0
+        public fileprivate(set) var reserveNs: UInt64 = 0
+    }
+    private var io = StorageStats()
+    public var storageStats: StorageStats { lock.withLock { io } }
+
+    /// Best-effort allocation for a newly opened file. This never extends
+    /// the logical length or appends padding. Unsupported platforms return zero.
+    @discardableResult
+    public func reserveStorage(bytes: Int64) throws -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { throw CaptureFileWriteError.closed }
+        guard bytes > 0, io.reservedBytes == 0 else { return io.reservedBytes }
+        #if canImport(Darwin)
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer { io.reserveNs += DispatchTime.now().uptimeNanoseconds - start }
+        var store = fstore_t()
+        store.fst_flags = UInt32(F_ALLOCATEALL)
+        store.fst_posmode = Int32(F_PEOFPOSMODE)
+        store.fst_length = bytes
+        if fcntl(handle.fileDescriptor, F_PREALLOCATE, &store) == 0 {
+            io.reservedBytes = store.fst_bytesalloc
+        }
+        #endif
+        return io.reservedBytes
+    }
+
     private let handle: FileHandle
     private let format: CaptureFileFormat
     private let precision: TimestampPrecision
@@ -55,12 +91,15 @@ public final class CaptureFileWriter: @unchecked Sendable {
     private var pending: [UInt8] = []
     /// How many bytes of the file have been written.
     private var fileLength: UInt64 = 0
-    private static let bufferSize = 64 << 10
+    private static let bufferSize = 256 << 10
 
     /// The primary link type stamped into the file header (interface ID 0 for pcapng).
     public let linkType: LinkType
 
     /// Creates a capture file at `url`, writing its header immediately.
+    /// On Darwin, uncached requests F_NOCACHE on this file descriptor only.
+    /// Other platforms reject this option before opening the file.
+    /// Use exclusive to reject an existing destination instead of replacing it.
     /// - Throws: if the file cannot be created or the header cannot be written.
     public init(
         url: URL,
@@ -68,10 +107,36 @@ public final class CaptureFileWriter: @unchecked Sendable {
         format: CaptureFileFormat = .pcap,
         snapshotLength: UInt32 = 262_144,
         timestampPrecision: TimestampPrecision = .microsecond,
-        interfaceName: String? = nil
+        interfaceName: String? = nil,
+        exclusive: Bool = false,
+        uncached: Bool = false
     ) throws {
-        _ = FileManager.default.createFile(atPath: url.path, contents: nil)
-        self.handle = try FileHandle(forWritingTo: url)
+        #if !canImport(Darwin)
+        if uncached { throw CocoaError(.featureUnsupported) }
+        #endif
+        if exclusive {
+            #if canImport(Darwin) || canImport(Glibc)
+            let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { return -1 }
+                return open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode_t(0o600))
+            }
+            guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            self.handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            #else
+            try Data().write(to: url, options: .withoutOverwriting)
+            self.handle = try FileHandle(forWritingTo: url)
+            #endif
+        } else {
+            _ = FileManager.default.createFile(atPath: url.path, contents: nil)
+            self.handle = try FileHandle(forWritingTo: url)
+        }
+        #if canImport(Darwin)
+        if uncached && fcntl(handle.fileDescriptor, F_NOCACHE, 1) != 0 {
+            let code = errno
+            try? handle.close()
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+        }
+        #endif
         self.linkType = linkType
         self.format = format
         self.precision = timestampPrecision
@@ -83,36 +148,46 @@ public final class CaptureFileWriter: @unchecked Sendable {
         try writePending()
     }
 
+    #if canImport(Darwin) || canImport(Glibc)
+    private func writeBytes(_ raw: UnsafeRawBufferPointer) -> (Int, Int32) {
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer { io.writeNs += DispatchTime.now().uptimeNanoseconds - start }
+        let fd = handle.fileDescriptor
+        let total = raw.count
+        var written = 0
+        var writeErrno: Int32 = 0
+        guard let base = raw.baseAddress else { return (0, 0) }
+        while written < total {
+            io.writes += 1
+            #if canImport(Darwin)
+            let n = Darwin.write(fd, base.advanced(by: written), total - written)
+            #else
+            let n = Glibc.write(fd, base.advanced(by: written), total - written)
+            #endif
+            if n > 0 {
+                written += n
+            } else if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                writeErrno = err
+                break
+            } else {
+                writeErrno = EIO
+                break
+            }
+        }
+        io.bytes += UInt64(written)
+        return (written, writeErrno)
+    }
+    #endif
+
     /// Writes `pending` to the file and empties it. If that fails partway,
     /// what did not reach the file stays, so a retry does not repeat bytes.
     private func writePending() throws {
         guard !pending.isEmpty else { return }
         #if canImport(Darwin) || canImport(Glibc)
-        let fd = handle.fileDescriptor
         let total = pending.count
-        var written = 0
-        var writeErrno: Int32 = 0
-        pending.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            while written < total {
-                #if canImport(Darwin)
-                let n = Darwin.write(fd, base.advanced(by: written), total - written)
-                #else
-                let n = Glibc.write(fd, base.advanced(by: written), total - written)
-                #endif
-                if n > 0 {
-                    written += n
-                } else if n < 0 {
-                    let err = errno
-                    if err == EINTR { continue }
-                    writeErrno = err
-                    break
-                } else {
-                    writeErrno = EIO
-                    break
-                }
-            }
-        }
+        let (written, writeErrno) = pending.withUnsafeBytes(writeBytes)
         fileLength += UInt64(written)
         if written == total {
             pending.removeAll(keepingCapacity: true)
@@ -121,6 +196,12 @@ public final class CaptureFileWriter: @unchecked Sendable {
         if written > 0 { pending.removeFirst(written) }
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(writeErrno))
         #else
+        let start = DispatchTime.now().uptimeNanoseconds
+        io.writes += 1
+        defer {
+            io.writeNs += DispatchTime.now().uptimeNanoseconds - start
+            io.bytes = fileLength
+        }
         do {
             try handle.write(contentsOf: pending)
         } catch {
@@ -138,7 +219,7 @@ public final class CaptureFileWriter: @unchecked Sendable {
     /// Runs `encode`, which appends one record, with the lock held. The buffer
     /// is written out first when it is full: if that throws, the new record
     /// was not taken, and a writer whose disk is full does not keep growing.
-    private func append(pcapngOnly: Bool, _ encode: (inout [UInt8]) -> Void) throws {
+    @inline(__always) private func append(pcapngOnly: Bool, _ encode: (inout [UInt8]) -> Void) throws {
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { throw CaptureFileWriteError.closed }
@@ -198,6 +279,94 @@ public final class CaptureFileWriter: @unchecked Sendable {
         let info = packet.info
         try packet.withUnsafeBytes { bytes in
             try write(bytes, info: info, interfaceID: interfaceID, comment: comment)
+        }
+    }
+
+    package var classicPrecision: TimestampPrecision? { format == .pcap ? precision : nil }
+
+    /// Submit bounded vectors of already validated records. Each pointer
+    /// stays inside its own withUnsafeBytes scope until writev returns.
+    package func writeClassicGroup(_ chunks: [Data]) throws {
+        guard chunks.count > 1 else {
+            if let first = chunks.first { try writeClassicRecords(first) }
+            return
+        }
+        #if canImport(Darwin) || canImport(Glibc)
+        precondition(chunks.count <= 16)
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { throw CaptureFileWriteError.closed }
+        try writePending()
+        let fd = handle.fileDescriptor
+        var vectors: [iovec] = []
+        vectors.reserveCapacity(chunks.count)
+        var code = EIO
+        func submit(_ i: Int) -> Int {
+            if i < chunks.count {
+                return chunks[i].withUnsafeBytes { raw in
+                    vectors.append(iovec(iov_base: UnsafeMutableRawPointer(mutating: raw.baseAddress),
+                                         iov_len: raw.count))
+                    return submit(i + 1)
+                }
+            }
+            return vectors.withUnsafeBufferPointer { ptr in
+                var n: Int
+                repeat {
+                    io.writes += 1
+                    n = writev(fd, ptr.baseAddress!, Int32(ptr.count))
+                } while n < 0 && errno == EINTR
+                if n < 0 { code = errno }
+                return n
+            }
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let n = submit(0)
+        io.writeNs += DispatchTime.now().uptimeNanoseconds - start
+        let written = max(n, 0)
+        fileLength += UInt64(written)
+        io.bytes += UInt64(written)
+        if written == chunks.reduce(0, { $0 + $1.count }) { return }
+        // On a short write retain only the unwritten suffix, including
+        // the remainder of a partially written vector, for normal recovery.
+        var skip = written
+        for chunk in chunks {
+            if skip >= chunk.count { skip -= chunk.count; continue }
+            pending.append(contentsOf: chunk.dropFirst(skip))
+            skip = 0
+        }
+        guard n > 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+        try writePending()
+        #else
+        for chunk in chunks { try writeClassicRecords(chunk) }
+        #endif
+    }
+
+    /// Only for validated contiguous records in this writer's on-disk format.
+    /// Keep normal pending-buffer error recovery, including partial writes.
+    package func writeClassicRecords(_ records: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { throw CaptureFileWriteError.closed }
+        if pending.count >= Self.bufferSize { try writePending() }
+        #if canImport(Darwin) || canImport(Glibc)
+        if records.count >= Self.bufferSize {
+            try writePending()
+            let (written, error) = records.withUnsafeBytes(writeBytes)
+            fileLength += UInt64(written)
+            guard written == records.count else {
+                pending.append(contentsOf: records.dropFirst(written))
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
+            }
+            return
+        }
+        #endif
+        records.withUnsafeBytes { pending.appendRawBytes($0) }
+    }
+
+    /// Encode directly from a worker block without retaining a Data slice.
+    package func writeSlice(_ block: Data, range: Range<Int>, info: CaptureInfo) throws {
+        try block.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            try write(UnsafeRawBufferPointer(rebasing: raw[range]), info: info, interfaceID: 0, comment: nil)
         }
     }
 
@@ -263,18 +432,32 @@ public final class CaptureFileWriter: @unchecked Sendable {
         decryptionSecrets: [PcapNGDecryptionSecrets] = []
     ) -> Data {
         var out: [UInt8] = []
-        // Room for the longest fixed parts, so most encodes allocate once.
-        out.reserveCapacity(packets.reduce(256) { $0 + $1.data.count + 48 })
+        switch format {
+        case .pcap: out.reserveCapacity(24)
+        case .pcapng: out.reserveCapacity(packets.reduce(256) { $0 + $1.data.count + 48 })
+        }
         appendFileHeader(
             to: &out, format: format, linkType: linkType, snapshotLength: snapshotLength,
             precision: timestampPrecision, interfaceName: interfaceName)
         switch format {
         case .pcap:
-            for packet in packets {
-                packet.data.withUnsafeBytes {
-                    appendClassicRecord(to: &out, $0, packet.info, precision: timestampPrecision)
+            // Classic records have no options or padding. Fill the final
+            // Data directly instead of copying a second capture-sized array.
+            let size = packets.reduce(out.count) { $0 + 16 + $1.data.count }
+            var result = Data(count: size)
+            result.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                raw.copyBytes(from: out)
+                var offset = out.count
+                for packet in packets {
+                    let header = classicHeader(count: packet.data.count, info: packet.info, precision: timestampPrecision)
+                    withUnsafeBytes(of: header) { raw[offset..<(offset + 16)].copyBytes(from: $0) }
+                    offset += 16
+                    let end = offset + packet.data.count
+                    packet.data.withUnsafeBytes { raw[offset..<end].copyBytes(from: $0) }
+                    offset = end
                 }
             }
+            return result
         case .pcapng:
             for secrets in decryptionSecrets { appendDecryptionSecrets(to: &out, secrets) }
             if !nameRecords.isEmpty { appendNameResolution(to: &out, nameRecords) }
@@ -297,6 +480,9 @@ public final class CaptureFileWriter: @unchecked Sendable {
         defer { lock.unlock() }
         guard !closed else { return }
         try writePending()
+        let start = DispatchTime.now().uptimeNanoseconds
+        io.syncs += 1
+        defer { io.syncNs += DispatchTime.now().uptimeNanoseconds - start }
         try handle.synchronize()
     }
 
@@ -353,15 +539,20 @@ public final class CaptureFileWriter: @unchecked Sendable {
         to out: inout [UInt8], _ bytes: UnsafeRawBufferPointer, _ info: CaptureInfo,
         precision: TimestampPrecision
     ) {
-        let (seconds, subseconds) = ticks(
-            forNanoseconds: info.timestampNanoseconds, precision: precision)
-        let header = (
-            seconds.littleEndian, subseconds.littleEndian,
-            UInt32(truncatingIfNeeded: bytes.count).littleEndian,
-            UInt32(truncatingIfNeeded: max(bytes.count, info.originalLength)).littleEndian
-        )
+        let header = classicHeader(count: bytes.count, info: info, precision: precision)
         withUnsafeBytes(of: header) { out.appendRawBytes($0) }
         out.appendRawBytes(bytes)
+    }
+
+    private static func classicHeader(
+        count: Int, info: CaptureInfo, precision: TimestampPrecision
+    ) -> (UInt32, UInt32, UInt32, UInt32) {
+        let (seconds, subseconds) = ticks(forNanoseconds: info.timestampNanoseconds, precision: precision)
+        return (
+            seconds.littleEndian, subseconds.littleEndian,
+            UInt32(truncatingIfNeeded: count).littleEndian,
+            UInt32(truncatingIfNeeded: max(count, info.originalLength)).littleEndian
+        )
     }
 
     // MARK: pcapng
@@ -376,6 +567,10 @@ public final class CaptureFileWriter: @unchecked Sendable {
         out.appendLittleEndian(UInt32(0))  // the length, once known
         appendBody(&out)
         out.appendPadding(since: start)
+        finishBlock(in: &out, start: start)
+    }
+
+    private static func finishBlock(in out: inout [UInt8], start: Int) {
         let total = UInt32(truncatingIfNeeded: out.count - start + 4)
         out.appendLittleEndian(total)
         for index in 0..<4 { out[start + 4 + index] = UInt8(truncatingIfNeeded: total >> (8 * index)) }
@@ -429,21 +624,23 @@ public final class CaptureFileWriter: @unchecked Sendable {
     ) {
         let totalTicks = combinedTicks(
             forNanoseconds: info.timestampNanoseconds, precision: precision)
-        appendBlock(to: &out, type: 0x0000_0006) { out in
-            let header = (
-                interfaceID.littleEndian,
-                UInt32(totalTicks >> 32).littleEndian,
-                UInt32(totalTicks & 0xFFFF_FFFF).littleEndian,
-                UInt32(truncatingIfNeeded: bytes.count).littleEndian,
-                UInt32(truncatingIfNeeded: max(bytes.count, info.originalLength)).littleEndian
-            )
-            withUnsafeBytes(of: header) { out.appendRawBytes($0) }
-            let start = out.count
-            out.appendRawBytes(bytes)
-            out.appendPadding(since: start)
-
-            let options = out.count
-            if let comment = comment ?? info.comment, !comment.isEmpty {
+        // With no options the block length is known up front. Write the
+        // fixed fields together and avoid backpatching the length.
+        let start = out.count
+        let comment = comment ?? info.comment
+        let hasOptions = comment?.isEmpty == false || info.direction != nil
+        let length = UInt32(truncatingIfNeeded: 32 + ((bytes.count + 3) & ~3))
+        let header = (
+            UInt32(6).littleEndian, length.littleEndian, interfaceID.littleEndian,
+            UInt32(totalTicks >> 32).littleEndian, UInt32(truncatingIfNeeded: totalTicks).littleEndian,
+            UInt32(truncatingIfNeeded: bytes.count).littleEndian,
+            UInt32(truncatingIfNeeded: max(bytes.count, info.originalLength)).littleEndian
+        )
+        withUnsafeBytes(of: header) { out.appendRawBytes($0) }
+        out.appendRawBytes(bytes)
+        out.appendPadding(since: start)
+        if hasOptions {
+            if let comment, !comment.isEmpty {
                 appendOption(to: &out, code: 1) { $0.append(contentsOf: optionText(comment)) }  // opt_comment
             }
             if let direction = info.direction {
@@ -452,7 +649,10 @@ public final class CaptureFileWriter: @unchecked Sendable {
                     $0.appendLittleEndian(UInt32(direction == .inbound ? 1 : 2))
                 }
             }
-            if out.count > options { out.appendLittleEndian(UInt32(0)) }  // opt_endofopt
+            out.appendLittleEndian(UInt32(0))  // opt_endofopt
+            finishBlock(in: &out, start: start)
+        } else {
+            out.appendLittleEndian(length)
         }
     }
 

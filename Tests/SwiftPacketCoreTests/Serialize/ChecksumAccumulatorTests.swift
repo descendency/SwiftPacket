@@ -3,7 +3,7 @@ import Testing
 
 @testable import SwiftPacketCore
 
-/// The accumulator sums 8 bytes at a time in 64-bit lanes; these check it
+/// Check the streaming and vectorized paths
 /// against a plain RFC 1071 reference (16-bit words, 64-bit sum, no wrap).
 @Suite("Checksum accumulator")
 struct ChecksumAccumulatorTests {
@@ -71,6 +71,37 @@ struct ChecksumAccumulatorTests {
         #expect(internetChecksum(Data(input)) == Self.reference(input))
         let mixed = Self.bytes(count: 300_001, seed: 7)
         #expect(internetChecksum(Data(mixed)) == Self.reference(mixed))
+    }
+
+    @Test("Vector blocks agree with a byte-wise sum for every alignment and tail")
+    func vectorBoundaries() {
+        let input = Self.bytes(count: 1600, seed: 719)
+        input.withUnsafeBytes { raw in
+            for offset in 0..<16 {
+                for length in 63...191 {
+                    let range = offset..<(offset + length)
+                    var sum = InternetChecksumAccumulator()
+                    sum.update(UnsafeRawBufferPointer(rebasing: raw[range]))
+                    #expect(sum.finalize() == Self.reference(Array(input[range])))
+                }
+            }
+        }
+    }
+
+    @Test("Horizontal reductions preserve carries across large, oddly split chunks")
+    func chunkBoundaries() {
+        for source in [Self.bytes(count: 131_139, seed: 43), [UInt8](repeating: 255, count: 131_139)] {
+            for count in [65_535, 65_536, 65_537, 131_071, 131_072, 131_139] {
+                let bytes = Data(source.prefix(count))
+                let expected = Self.reference(Array(bytes))
+                for split in [0, 1, 63, 64, 65, 65_533, 65_535] {
+                    var sum = InternetChecksumAccumulator()
+                    sum.update(bytes.prefix(split))
+                    sum.update(bytes.dropFirst(split))
+                    #expect(sum.finalize() == expected, "length \(count), split \(split)")
+                }
+            }
+        }
     }
 
     @Test("IPv6 pseudo-header from address halves matches the byte form")

@@ -302,7 +302,13 @@ extension X509Certificate {
         guard let subject = fields.next() else {
             throw DecodingError.malformed("certificate subject missing")
         }
-        self.subject = try Self.parseName(subject)
+        // Self-issued certificates commonly repeat the entire encoded name.
+        // Compare the full DER (including tags) before sharing its attributes.
+        if subject.raw.elementsEqual(issuer.raw) {
+            self.subject = self.issuer
+        } else {
+            self.subject = try Self.parseName(subject)
+        }
 
         // subjectPublicKeyInfo SEQUENCE { algorithm, subjectPublicKey }
         guard let spki = fields.next() else {
@@ -377,7 +383,11 @@ extension X509Certificate {
                     }
                 case "2.5.29.37":  // extKeyUsage ::= SEQUENCE OF KeyPurposeId (OID)
                     if let inner = try? BorrowedASN1Element(parsing: value.content).children() {
-                        extendedKeyUsage = inner.compactMap(\.oidValue)
+                        extendedKeyUsage.removeAll(keepingCapacity: true)
+                        extendedKeyUsage.reserveCapacity(min(inner.count, 8))
+                        for usage in inner {
+                            if let oid = usage.oidValue { extendedKeyUsage.append(oid) }
+                        }
                     }
                 default:
                     continue

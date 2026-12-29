@@ -289,6 +289,10 @@ struct CaptureFileCursor: Sendable {
     /// The buffer being parsed (the whole capture).
     var data: Data { reader.data }
 
+    func matchesClassic(_ precision: TimestampPrecision) -> Bool {
+        format == .pcap && !reader.bigEndian && classicNanosecondsPerTick == precision.nanosecondsPerTick
+    }
+
     mutating func next() -> CapturedPacket? {
         guard let record = nextRecord() else { return nil }
         let payload = reader.slice(at: record.offset, count: record.length)

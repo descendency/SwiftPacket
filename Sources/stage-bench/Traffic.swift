@@ -183,13 +183,18 @@ enum Wire {
 /// Interleaved sessions of DNS, TLS, QUIC, HTTP, SSH, ARP, ICMP and fragments.
 enum Traffic {
     static func frames(count: Int) -> [CapturedPacket] {
+        var frames: [CapturedPacket] = []
+        frames.reserveCapacity(count)
+        emit(count: count) { frames.append($0) }
+        return frames
+    }
+
+    static func emit(count: Int, _ body: (CapturedPacket) throws -> Void) rethrows {
         var random = Random(state: 42)
         var active: [(frames: [[UInt8]], next: Int)] = []
         var sessions = 0
         var time: Int64 = 1_766_800_000_000_000_000
-        var out: [CapturedPacket] = []
-        out.reserveCapacity(count)
-        while out.count < count {
+        for _ in 0..<count {
             while active.count < 400 {
                 active.append((session(&random, sessions), 0))
                 sessions += 1
@@ -197,7 +202,7 @@ enum Traffic {
             let pick = random.int(0...399)
             let bytes = active[pick].frames[active[pick].next]
             time += Int64(random.int(1_000...19_000))
-            out.append(
+            try body(
                 CapturedPacket(
                     data: Data(bytes),
                     info: CaptureInfo(
@@ -209,7 +214,6 @@ enum Traffic {
                 active.removeLast()
             }
         }
-        return out
     }
 
     /// Both directions of a TCP connection: handshake, data with delayed

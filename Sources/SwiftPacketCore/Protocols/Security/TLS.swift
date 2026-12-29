@@ -167,7 +167,11 @@ public struct QUICTransportParameters: Sendable, Hashable {
     /// Parses RFC 9000 §18.2 QUIC transport parameters from the body of TLS
     /// extension `0x0039` (or draft `0xFFA5`).
     public static func parse(_ data: Data) -> QUICTransportParameters {
-        var reader = ByteReader(data)
+        data.withByteReader { parse($0) }
+    }
+
+    fileprivate static func parse(_ content: RawByteReader) -> QUICTransportParameters {
+        var reader = content
         var ids: [UInt64] = []
         var raw: [RawParameter] = []
         var origDCID: Data?
@@ -186,47 +190,49 @@ public struct QUICTransportParameters: Sendable, Hashable {
         var initSCID: Data?
         var retrySCID: Data?
 
-        func readVarInt(_ r: inout ByteReader) -> UInt64? {
-            guard let first = try? r.readUInt8() else { return nil }
+        func readVarInt(_ r: inout RawByteReader) -> UInt64? {
+            guard let first = r.nextUInt8() else { return nil }
             let prefix = first >> 6
             let length = 1 << prefix
             var value = UInt64(first & 0x3F)
             for _ in 1..<length {
-                guard let b = try? r.readUInt8() else { return nil }
+                guard let b = r.nextUInt8() else { return nil }
                 value = (value << 8) | UInt64(b)
             }
             return value
         }
 
-        func varIntValue(_ slice: Data) -> UInt64? {
-            var r = ByteReader(slice)
-            return readVarInt(&r)
-        }
-
-        while !reader.isAtEnd {
+        while reader.remaining > 0 {
             guard let id = readVarInt(&reader),
                 let len = readVarInt(&reader),
                 len <= UInt64(reader.remaining),
-                let value = try? reader.readBytes(Int(len))
+                var value = reader.nextReader(Int(len))
             else { break }
-            let valData = Data(value)
+            let valData = Data(value.rest)
+            // Each parameter takes at least two bytes. Reserve only after
+            // the first valid entry, with a fixed cap for untrusted input.
+            if ids.isEmpty {
+                let capacity = min(16, 1 + reader.remaining / 2)
+                ids.reserveCapacity(capacity)
+                raw.reserveCapacity(capacity)
+            }
             ids.append(id)
             raw.append(RawParameter(id: id, value: valData))
 
             switch id {
             case 0x00: origDCID = valData
-            case 0x01: maxIdle = varIntValue(valData)
-            case 0x03: maxUDP = varIntValue(valData)
-            case 0x04: maxData = varIntValue(valData)
-            case 0x05: maxBidiLocal = varIntValue(valData)
-            case 0x06: maxBidiRemote = varIntValue(valData)
-            case 0x07: maxUni = varIntValue(valData)
-            case 0x08: maxStreamsBidi = varIntValue(valData)
-            case 0x09: maxStreamsUni = varIntValue(valData)
-            case 0x0A: ackDelayExp = varIntValue(valData)
-            case 0x0B: maxAckDelay = varIntValue(valData)
+            case 0x01: maxIdle = readVarInt(&value)
+            case 0x03: maxUDP = readVarInt(&value)
+            case 0x04: maxData = readVarInt(&value)
+            case 0x05: maxBidiLocal = readVarInt(&value)
+            case 0x06: maxBidiRemote = readVarInt(&value)
+            case 0x07: maxUni = readVarInt(&value)
+            case 0x08: maxStreamsBidi = readVarInt(&value)
+            case 0x09: maxStreamsUni = readVarInt(&value)
+            case 0x0A: ackDelayExp = readVarInt(&value)
+            case 0x0B: maxAckDelay = readVarInt(&value)
             case 0x0C: disableMigration = true
-            case 0x0E: activeCIDLimit = varIntValue(valData)
+            case 0x0E: activeCIDLimit = readVarInt(&value)
             case 0x0F: initSCID = valData
             case 0x10: retrySCID = valData
             default: break
@@ -441,6 +447,26 @@ public struct TLS: Layer {
     /// Total bytes consumed from the input buffer by the parsed TLS records.
     public var consumedBytes: Int { bytes.count }
 
+    /// Reuse a packet parse only when it covers exactly the assembled bytes.
+    /// Packet decoding already copies handshake storage, including the DERs
+    /// and hello fields. Only the record fragments and layer bytes can still
+    /// refer to a borrowed capture. Rebase those on the assembler's buffer.
+    package func reusingHandshake(in owned: Data) -> TLS? {
+        guard !isTruncated, bytes == owned else { return nil }
+        var offset = owned.startIndex
+        let rebased = records.map { record in
+            let start = offset + 5
+            offset = start + record.declaredLength
+            return TLSRecord(
+                contentType: record.contentType, legacyVersion: record.legacyVersion,
+                declaredLength: record.declaredLength, fragment: owned[start..<offset])
+        }
+        return TLS(
+            records: rebased, clientHello: clientHello, serverHello: serverHello,
+            certificateDERs: certificateDERs, certificates: certificates, alerts: alerts,
+            isTruncated: false, bytes: owned)
+    }
+
     /// Human-readable name for a 16-bit TLS protocol version (`0x0300`…`0x0304`),
     /// falling back to uppercase hex (`"0xXXXX"`). Delegates to ``TLSVersion/name(for:)``.
     public static func versionName(for version: UInt16) -> String {
@@ -459,6 +485,22 @@ public struct TLS: Layer {
 public struct TLSDecoder: LayerDecoder {
     public init() {}
 
+    // Reuse immutable storage for common short lists. Other values
+    // stay independent, and Swift detaches a shared array on mutation.
+    // ServerHello commonly advertises supported_versions and key_share
+    // together, or just renegotiation_info on older connections.
+    private static let renegotiation: [UInt16] = [0xFF01]
+    private static let serverPair: [UInt16] = [43, 51]
+    private static let modernVersions: [UInt16] = [0x0304, 0x0303]
+    private static let httpOfferBytes = Array("\u{02}h2\u{08}http/1.1".utf8)
+    private static let httpOffers = ["h2", "http/1.1"]
+    private static let singleZero: [UInt8] = [0]
+    private static let singleX25519: [UInt16] = [29]
+
+    private static func byteList(_ bytes: UnsafeRawBufferPointer) -> [UInt8] {
+        bytes.count == 1 && bytes[0] == 0 ? singleZero : Array(bytes)
+    }
+
     /// Maximum legal TLS record fragment length (RFC 5246 §6.2.3: 2^14 + 2048).
     private static let maxRecordLength = 18_432
 
@@ -467,12 +509,12 @@ public struct TLSDecoder: LayerDecoder {
     public static func looksLikeTLSRecord(_ data: Data) -> Bool {
         guard data.count >= 5 else { return false }
         let base = data.startIndex
-        let contentType = data[base]
-        let major = data[base + 1]
-        let minor = data[base + 2]
+        // Most TCP segments start mid-record or carry another protocol.
+        guard (20...23).contains(data[base]), data[base + 1] == 3, data[base + 2] <= 4 else {
+            return false
+        }
         let length = Int(data[base + 3]) << 8 | Int(data[base + 4])
-        return (20...23).contains(contentType) && major == 3 && minor <= 4
-            && length > 0 && length <= maxRecordLength
+        return length > 0 && length <= maxRecordLength
     }
 
     /// Parses TLS content from `data`, which must start at a record boundary.
@@ -486,11 +528,18 @@ public struct TLSDecoder: LayerDecoder {
 
     /// Decodes `data` as a concrete ``TLS`` value (no boxing, no cast).
     func decodeValue(_ data: Data) throws -> TLS {
-        try data.withByteReader { try Self.decode(&$0, of: data) }
+        try data.withByteReader { try Self.decode(&$0, of: data, owned: false) }
     }
 
-    private static func decode(_ reader: inout RawByteReader, of data: Data) throws -> TLS {
+    /// Only for the assembler's owned buffer. A capture view may expire as
+    /// soon as its callback returns and must use the copying path instead.
+    package static func parseOwnedStream(_ data: Data) throws -> TLS {
+        try data.withByteReader { try decode(&$0, of: data, owned: true) }
+    }
+
+    private static func decode(_ reader: inout RawByteReader, of data: Data, owned: Bool) throws -> TLS {
         var records: [TLSRecord] = []
+        var messages = HandshakeMessages()
         var handshakeData = Data()
         var handshakeDataAfterCCS = Data()
         var sawChangeCipherSpec = false
@@ -513,6 +562,9 @@ public struct TLSDecoder: LayerDecoder {
 
             if declaredLength > reader.remaining { truncated = true }
             let fragment = try reader.readBytes(of: data, min(declaredLength, reader.remaining))
+            // A typical multi-record flight has two to four records. Leave
+            // single-record packets alone and bound the initial reservation.
+            if records.isEmpty && reader.remaining >= 5 { records.reserveCapacity(4) }
             records.append(
                 TLSRecord(
                     contentType: contentType,
@@ -521,12 +573,25 @@ public struct TLSDecoder: LayerDecoder {
                     fragment: fragment
                 ))
             consumed = reader.bytesRead
-            // Handshake messages may span records; coalesce their fragments.
-            // Even a single one is copied, so that a hello taken from borrowed
-            // bytes can be kept.
+            // Keep pre- and post-CCS handshakes separate. For owned input
+            // the first fragment can share storage. Appending another
+            // fragment detaches it via Data's copy-on-write semantics.
             if contentType == 22 {
                 if sawChangeCipherSpec {
-                    handshakeDataAfterCCS.append(fragment)
+                    if owned && handshakeDataAfterCCS.isEmpty { handshakeDataAfterCCS = fragment }
+                    else { handshakeDataAfterCCS.append(fragment) }
+                } else if owned && handshakeData.isEmpty {
+                    // A whole message at a record boundary needs no joining
+                    // with a later record (often ServerHello then Certificate).
+                    // Keep partial or packed messages on the coalescing path.
+                    if fragment.count >= 4, fragment.withByteReader({ header in
+                        _ = header.nextUInt8()
+                        return header.nextUInt24() == fragment.count - 4
+                    }) {
+                        _ = messages.parse(fragment)
+                    } else {
+                        handshakeData = fragment
+                    }
                 } else {
                     handshakeData.append(fragment)
                 }
@@ -545,7 +610,6 @@ public struct TLSDecoder: LayerDecoder {
         }
         if reader.remaining > 0 { truncated = true }
 
-        var messages = HandshakeMessages()
         if !handshakeData.isEmpty, !messages.parse(handshakeData) { truncated = true }
         // After a ChangeCipherSpec, handshake records are normally encrypted
         // (RFC 5246 §7.1), so bytes that do not frame as messages are no sign
@@ -554,12 +618,19 @@ public struct TLSDecoder: LayerDecoder {
         // and a ChangeCipherSpec (RFC 8446 Appendix D.4).
         if !handshakeDataAfterCCS.isEmpty { _ = messages.parse(handshakeDataAfterCCS) }
 
+        var certificates: [X509Certificate] = []
+        // Reserve for a short chain without scaling raw DER counts into a
+        // large allocation when most entries are malformed.
+        certificates.reserveCapacity(min(messages.certificateDERs.count, 4))
+        for der in messages.certificateDERs {
+            if let certificate = try? X509Certificate(der: der) { certificates.append(certificate) }
+        }
         return TLS(
             records: records,
             clientHello: messages.clientHello,
             serverHello: messages.serverHello,
             certificateDERs: messages.certificateDERs,
-            certificates: messages.certificateDERs.compactMap { try? X509Certificate(der: $0) },
+            certificates: certificates,
             alerts: alerts,
             isTruncated: truncated,
             bytes: data.headSlice(consumed)
@@ -577,7 +648,9 @@ public struct TLSDecoder: LayerDecoder {
         mutating func parse(_ bytes: Data) -> Bool {
             bytes.withByteReader { reader in
                 while let messageType = reader.nextUInt8() {
-                    guard let length = reader.nextUInt24(),
+                    // A capture or TCP segment often ends mid-message. Check
+                    // before the throwing read so this normal case stays cheap.
+                    guard let length = reader.nextUInt24(), length <= reader.remaining,
                         let body = try? reader.readBytes(of: bytes, length)
                     else { return false }
                     switch messageType {
@@ -655,8 +728,9 @@ public struct TLSDecoder: LayerDecoder {
         var keyShareGroups: [UInt16] = []
         var quicTransportParams: QUICTransportParameters?
 
-        extensionTypes.reserveCapacity(24)
         var extensions = extensionsReader(&reader)
+        // Avoid allocating for absent, empty or incomplete extension headers.
+        if extensions.remaining >= 4 { extensionTypes.reserveCapacity(24) }
         while let (type, content) = nextExtension(&extensions) {
             extensionTypes.append(type)
             var ext = content
@@ -669,6 +743,7 @@ public struct TLSDecoder: LayerDecoder {
                     {
                         if nameType == 0 && serverName == nil {
                             serverName = String(decoding: name.rest, as: UTF8.self)
+                            break
                         }
                     }
                 }
@@ -676,20 +751,33 @@ public struct TLSDecoder: LayerDecoder {
                 supportedGroups = readUInt16List(&ext)
             case 11:  // ec_point_formats: length(1), bytes
                 if let count = ext.nextUInt8(), let formats = ext.nextReader(Int(count)) {
-                    ecPointFormats = Array(formats.rest)
+                    ecPointFormats = byteList(formats.rest)
                 }
             case 13:  // signature_algorithms
                 signatureAlgorithms = readUInt16List(&ext)
             case 16:  // ALPN: list length(2), then length(1)-prefixed names
                 if let listLen = ext.nextUInt16(), var list = ext.nextReader(Int(listLen)) {
+                    // Match the complete length-prefixed list only. Later
+                    // extensions can still append via array copy-on-write.
+                    if alpnProtocols.isEmpty, list.rest.elementsEqual(httpOfferBytes) {
+                        firstALPNValue = Data("h2".utf8)
+                        alpnProtocols = httpOffers
+                        continue
+                    }
                     while let length = list.nextUInt8(), let name = list.nextReader(Int(length)) {
-                        if alpnProtocols.isEmpty { firstALPNValue = Data(name.rest) }
+                        if alpnProtocols.isEmpty {
+                            firstALPNValue = Data(name.rest)
+                            // A second offer is common. Keep the reservation bounded
+                            // even for a very long or malformed list.
+                            if list.remaining > 0 { alpnProtocols.reserveCapacity(2) }
+                        }
                         alpnProtocols.append(String(decoding: name.rest, as: UTF8.self))
                     }
                 }
             case 43:  // supported_versions (client form): length(1), UInt16s
                 if let listLen = ext.nextUInt8(), var list = ext.nextReader(Int(listLen)) {
-                    let versions = readUInt16s(&list)
+                    let versions = list.rest.elementsEqual([3, 4, 3, 3])
+                        ? modernVersions : readUInt16s(&list)
                     supportedVersions = supportedVersions.isEmpty ? versions : supportedVersions + versions
                 }
             case 51:  // key_share (client form): client_shares length(2), then (group(2), key_exchange_len(2), bytes)
@@ -698,11 +786,15 @@ public struct TLSDecoder: LayerDecoder {
                         let keyLen = list.nextUInt16(),
                         list.nextReader(Int(keyLen)) != nil
                     {
-                        keyShareGroups.append(group)
+                        if keyShareGroups.isEmpty && group == 29 && list.remaining == 0 {
+                            keyShareGroups = singleX25519
+                        } else {
+                            keyShareGroups.append(group)
+                        }
                     }
                 }
             case 0x0039, 0xFFA5:  // quic_transport_parameters (RFC 9001 / legacy draft)
-                quicTransportParams = QUICTransportParameters.parse(Data(content.rest))
+                quicTransportParams = QUICTransportParameters.parse(content)
             default:
                 break
             }
@@ -713,7 +805,7 @@ public struct TLSDecoder: LayerDecoder {
             random: prefix.random,
             sessionID: prefix.sessionID,
             cipherSuites: cipherSuites,
-            compressionMethods: Array(compressionMethods.rest),
+            compressionMethods: byteList(compressionMethods.rest),
             extensionTypes: extensionTypes,
             serverName: serverName,
             alpnProtocols: alpnProtocols,
@@ -747,8 +839,20 @@ public struct TLSDecoder: LayerDecoder {
         var quicTransportParams: QUICTransportParameters?
 
         var extensions = extensionsReader(&reader)
+        // Defer allocating until the second type so both common shapes
+        // can reuse immutable storage. Preserve wire order and duplicates.
+        var firstType: UInt16?
         while let (type, content) = nextExtension(&extensions) {
-            extensionTypes.append(type)
+            if let firstType {
+                if extensionTypes.isEmpty {
+                    extensionTypes = firstType == 43 && type == 51 && extensions.remaining == 0
+                        ? serverPair : [firstType, type]
+                } else {
+                    extensionTypes.append(type)
+                }
+            } else {
+                firstType = type
+            }
             var ext = content
             switch type {
             case 16:
@@ -763,12 +867,15 @@ public struct TLSDecoder: LayerDecoder {
             case 51:  // key_share (server form): group(2) [+ key_exchange_len(2) + bytes]
                 keyShareGroup = ext.nextUInt16()
             case 0x0039, 0xFFA5:
-                quicTransportParams = QUICTransportParameters.parse(Data(content.rest))
+                quicTransportParams = QUICTransportParameters.parse(content)
             default:
                 break
             }
         }
 
+        if extensionTypes.isEmpty, let firstType {
+            extensionTypes = firstType == 0xFF01 ? renegotiation : [firstType]
+        }
         return TLSServerHello(
             legacyVersion: prefix.version,
             random: prefix.random,
@@ -798,6 +905,7 @@ public struct TLSDecoder: LayerDecoder {
             guard let length = try? list.readUInt24(),
                 let der = try? list.readBytes(Int(length))
             else { break }
+            if certificates.isEmpty && list.remaining >= 3 { certificates.reserveCapacity(2) }
             certificates.append(der)
         }
         return certificates

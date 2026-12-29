@@ -166,7 +166,9 @@ extension HTTPStreamAssembler {
             }
 
             private struct Queue: Sendable {
-                /// Oldest first, from `next` on.
+                /// Most connections have one outstanding request. Only
+                /// pipelining needs the tail, oldest first from `next`.
+                var first: Method
                 var methods: [Method] = []
                 var next = 0
                 /// Too many requests went unanswered (a capture of one
@@ -209,11 +211,12 @@ extension HTTPStreamAssembler {
                     queues[slot].lastActivity = now
                     queues.touch(slot)
                 } else {
-                    slot = queues.insert(responses, Queue(lastActivity: now))
+                    queues.insert(responses, Queue(first: method, lastActivity: now))
                     while queues.count > max(maximumStreams, 1) { queues.removeOldest() }
+                    return
                 }
                 if queues[slot].lostTrack { return }
-                if queues[slot].methods.count - queues[slot].next >= Self.limit {
+                if 1 + queues[slot].methods.count - queues[slot].next >= Self.limit {
                     queues[slot].lostTrack = true
                     queues[slot].methods = []
                     queues[slot].next = 0
@@ -226,12 +229,14 @@ extension HTTPStreamAssembler {
             private mutating func answered(on stream: TCPStreamKey, now: Int64) -> Method? {
                 guard !queues.isEmpty, let address = stream.address, let slot = queues.slot(for: address),
                     !queues[slot].lostTrack else { return nil }
-                let method = queues[slot].methods[queues[slot].next]
-                queues[slot].next += 1
+                let method = queues[slot].first
                 if queues[slot].next == queues[slot].methods.count {
                     queues.remove(at: slot)
                     return method
                 }
+                let next = queues[slot].next
+                queues[slot].first = queues[slot].methods[next]
+                queues[slot].next += 1
                 if queues[slot].next >= Self.limit {
                     queues[slot].methods.removeFirst(queues[slot].next)
                     queues[slot].next = 0
@@ -414,7 +419,14 @@ extension HTTPStreamAssembler {
                 end(delivery.stream, slot: slot, isCut: delivery.hasGap, events: &events)
                 return false
             }
-            if !states.contains(slot) { states.insert(StreamState(), at: slot) }
+            if !states.contains(slot) {
+                // Match the header parser's first-byte test before growing
+                // the slot table. CR may start a split leading empty line.
+                if let byte = delivery.data.first, byte != 0x0D, !HTTPFramer.canBegin(with: byte) {
+                    return false
+                }
+                states.insert(StreamState(), at: slot)
+            }
             states.states[slot]!.receive(
                 delivery, maximumBodyBytes: configuration.maximumBodyBytes, requests: &unanswered, now: now,
                 events: &events)

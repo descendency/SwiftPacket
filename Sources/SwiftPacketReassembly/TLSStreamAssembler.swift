@@ -222,7 +222,8 @@ extension TLSStreamAssembler {
 
             /// Takes in the next bytes of the stream.
             mutating func receive(
-                _ delivery: TCPSegmentDelivery, maximumHandshakeBytes: Int, events: inout [TLSHandshakeEvent]
+                _ delivery: TCPSegmentDelivery, maximumHandshakeBytes: Int, events: inout [TLSHandshakeEvent],
+                packetTLS: () -> TLS?
             ) {
                 // Decide whether this even looks like TLS once we have a
                 // record header, before copying anything that is not.
@@ -246,7 +247,12 @@ extension TLSStreamAssembler {
                 // Re-parse only when the new bytes completed a handshake
                 // message or revealed an application-data record; otherwise a
                 // parse would report exactly what the previous one did.
-                guard scanner.scan(buffer), let tls = try? TLSDecoder.parse(buffer) else { return }
+                guard scanner.scan(buffer) else { return }
+                // Look up a packet layer lazily, only at the first delivery.
+                // Never bypass the scanner, gap handling or the byte limit.
+                let reused = buffer.count == delivery.data.count
+                    ? packetTLS()?.reusingHandshake(in: buffer) : nil
+                guard let tls = reused ?? (try? TLSDecoder.parseOwnedStream(buffer)) else { return }
                 func report(_ discovery: TLSHandshakeEvent.Discovery) {
                     events.append(TLSHandshakeEvent(stream: delivery.stream, discovery: discovery, tls: tls))
                 }
@@ -314,7 +320,9 @@ extension TLSStreamAssembler {
         ) {
             guard let segment = TCPInput(packet) else { return }
             let now = resolve(nowNanoseconds, packet.timestampNanoseconds)
-            ingest(segment, now: now, copyRetained: false, into: &events)
+            ingest(segment, now: now, copyRetained: false, into: &events) {
+                packet.layers.last as? TLS
+            }
         }
 
         /// Processes one packet and returns the handshake facts it completed.
@@ -334,7 +342,9 @@ extension TLSStreamAssembler {
         ) {
             guard let segment = TCPInput(stack) else { return }
             let now = resolve(nowNanoseconds, stack.timestampNanoseconds)
-            ingest(segment, now: now, copyRetained: ownership == .borrowed, into: &events)
+            ingest(segment, now: now, copyRetained: ownership == .borrowed, into: &events) {
+                stack.overflow.last as? TLS
+            }
         }
 
         /// Processes a stack filled by `StackDecoder` and returns the handshake
@@ -392,15 +402,18 @@ extension TLSStreamAssembler {
         }
 
         private mutating func ingest(
-            _ segment: TCPInput, now: Int64, copyRetained: Bool, into events: inout [TLSHandshakeEvent]
+            _ segment: TCPInput, now: Int64, copyRetained: Bool, into events: inout [TLSHandshakeEvent],
+            packetTLS: () -> TLS?
         ) {
             tcp.ingest(segment, now: now, copyRetained: copyRetained, into: &scratch)
-            consumeScratch(into: &events)
+            consumeScratch(into: &events, packetTLS: packetTLS)
         }
 
         /// Handles and then clears the TCP deliveries in `scratch`.
-        private mutating func consumeScratch(into events: inout [TLSHandshakeEvent]) {
-            consume(scratch, evicted: tcp.takeEvicted(), into: &events)
+        private mutating func consumeScratch(
+            into events: inout [TLSHandshakeEvent], packetTLS: () -> TLS? = { nil }
+        ) {
+            consume(scratch, evicted: tcp.takeEvicted(), into: &events, packetTLS: packetTLS)
             scratch.removeAll(keepingCapacity: true)
         }
 
@@ -411,7 +424,7 @@ extension TLSStreamAssembler {
         /// finished or non-TLS slots immediately and returning whether TLS
         /// still needs future segments on `delivery.slot`.
         mutating func handleForComposite(
-            _ delivery: TCPSegmentDelivery, into events: inout [TLSHandshakeEvent]
+            _ delivery: TCPSegmentDelivery, into events: inout [TLSHandshakeEvent], packetTLS: () -> TLS?
         ) -> Bool {
             let slot = delivery.slot
             if delivery.hasGap || (delivery.isEnd && delivery.data.isEmpty) {
@@ -420,7 +433,8 @@ extension TLSStreamAssembler {
             }
             if !states.contains(slot) { states.insert(StreamState(), at: slot) }
             states.states[slot]!.receive(
-                delivery, maximumHandshakeBytes: configuration.maximumHandshakeBytes, events: &events)
+                delivery, maximumHandshakeBytes: configuration.maximumHandshakeBytes, events: &events,
+                packetTLS: packetTLS)
             if delivery.isEnd || states.states[slot]!.isTLS == false {
                 states.remove(at: slot)
                 return false
@@ -437,10 +451,10 @@ extension TLSStreamAssembler {
         /// the streams its cap evicted.
         mutating func consume(
             _ deliveries: [TCPSegmentDelivery], evicted: [TCPReassembler.Engine.StreamPlace],
-            into events: inout [TLSHandshakeEvent]
+            into events: inout [TLSHandshakeEvent], packetTLS: () -> TLS? = { nil }
         ) {
             for delivery in deliveries {
-                handle(delivery, events: &events)
+                handle(delivery, events: &events, packetTLS: packetTLS)
             }
             // Keep only streams the TCP engine still tracks: it bounds them,
             // and a stream picked up again after eviction has bytes missing.
@@ -452,7 +466,9 @@ extension TLSStreamAssembler {
             states.removeAll()
         }
 
-        private mutating func handle(_ delivery: TCPSegmentDelivery, events: inout [TLSHandshakeEvent]) {
+        private mutating func handle(
+            _ delivery: TCPSegmentDelivery, events: inout [TLSHandshakeEvent], packetTLS: () -> TLS?
+        ) {
             let slot = delivery.slot
             // Release state as soon as a stream ends, so closed streams
             // neither leak memory nor leave it for the slot's next stream.
@@ -467,7 +483,8 @@ extension TLSStreamAssembler {
                 states.states[slot]!.giveUp()
             } else if states.states[slot]!.isTLS != false {
                 states.states[slot]!.receive(
-                    delivery, maximumHandshakeBytes: configuration.maximumHandshakeBytes, events: &events)
+                    delivery, maximumHandshakeBytes: configuration.maximumHandshakeBytes, events: &events,
+                    packetTLS: packetTLS)
             }
             if delivery.isEnd { states.remove(at: slot) }
         }

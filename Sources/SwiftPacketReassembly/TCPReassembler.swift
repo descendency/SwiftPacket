@@ -346,6 +346,12 @@ extension TCPReassembler {
         /// The number of half-streams currently tracked.
         public var streamCount: Int { streams.count }
 
+        mutating func reserveCapacity(_ count: Int) {
+            let limit = min(count, configuration.maximumStreams)
+            streams.reserveCapacity(limit)
+            closed.reserveCapacity(limit)
+        }
+
         // MARK: Public entry points
 
         /// Processes one packet, appending any deliveries it made possible to
@@ -437,6 +443,8 @@ extension TCPReassembler {
             streams.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) }
             closed.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) }
         }
+
+        var hasEvictions: Bool { !evicted.isEmpty }
 
         /// The streams evicted by the cap since the last call.
         mutating func takeEvicted() -> [StreamPlace] {

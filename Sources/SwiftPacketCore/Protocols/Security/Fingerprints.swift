@@ -533,18 +533,24 @@ extension HTTPMessage {
         var hasCookie = false
         var hasReferer = false
         var headerNames: [String] = []
-        headerNames.reserveCapacity(headers.count)
-        for header in headers {
-            if header.name.equalsIgnoringASCIICase("Cookie") {
-                hasCookie = true
-                cookies.add(header: header.value)
-            } else if header.name.equalsIgnoringASCIICase("Referer") {
-                hasReferer = true
-            } else {
-                headerNames.append(header.name)
-            }
+        // Only build a separate list when names must be sorted or excluded.
+        let collect = sortHeaders || headers.contains {
+            $0.name.equalsIgnoringASCIICase("Cookie") || $0.name.equalsIgnoringASCIICase("Referer")
         }
-        if sortHeaders { headerNames.sort() }
+        if collect {
+            headerNames.reserveCapacity(headers.count)
+            for header in headers {
+                if header.name.equalsIgnoringASCIICase("Cookie") {
+                    hasCookie = true
+                    cookies.add(header: header.value)
+                } else if header.name.equalsIgnoringASCIICase("Referer") {
+                    hasReferer = true
+                } else {
+                    headerNames.append(header.name)
+                }
+            }
+            if sortHeaders { headerNames.sort() }
+        }
 
         return BufferWriter.string(capacity: 51) { text in
             // The first two letters of the method, padded with zeros.
@@ -566,7 +572,7 @@ extension HTTPMessage {
             }
             text.append(hasCookie ? "c" : "n")
             text.append(hasReferer ? "r" : "n")
-            text.appendJA4Count(headerNames.count)
+            text.appendJA4Count(collect ? headerNames.count : headers.count)
 
             // The first four letters and digits of the preferred language,
             // padded with zeros.
@@ -582,7 +588,11 @@ extension HTTPMessage {
             for _ in 0..<padding { text.append("0") }
 
             text.append("_")
-            if headerNames.isEmpty {
+            if !collect && !headers.isEmpty {
+                text.appendSHA256Prefix(capacity: headers.reduce(0) { $0 + $1.name.utf8.count + 1 }) { names in
+                    names.append(headers, separator: ",") { $0.append($1.name) }
+                }
+            } else if headerNames.isEmpty {
                 text.append(ja4EmptyHash)
             } else {
                 text.appendSHA256Prefix(capacity: headerNames.reduce(0) { $0 + $1.utf8.count + 1 }) { names in

@@ -4,6 +4,24 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `ParallelPipeline` provides bounded, flow-affine workers, ordered stream events, per-run flow counts and optional capture output.
+- `ContinuousArchive` rotates classic PCAP segments across destinations and reports storage timings. Write-ahead, vectored writes, preallocation and macOS uncached output are opt-in.
+- `QueueProfiler` records batch transitions for offline analysis. See [Parallel monitoring](Docs/ParallelPipeline.md) for examples and benchmark commands.
+- Application selection on `DecoderRegistry` allows callers to limit application decoding.
+
+### Performance
+
+- Reduce copying and allocations in packet decoding, TLS, SSH and stream processing. Reuse decoded fields for checksums and flow tracking.
+- Batch compatible classic PCAP records and support native libpcap dispatch in the parallel pipeline.
+
+### Fixed
+
+- On macOS, classify generic libpcap activation failures accompanied by `EPERM` or `EACCES` as permission denials while retaining the libpcap status and message.
+
 ## [0.5.6] — 2026-12-27
 
 `DecodedStack` keeps its layers behind one reference. A pipeline that decodes, checks, tracks and reassembles packets takes 16–27% less time. No API changes.

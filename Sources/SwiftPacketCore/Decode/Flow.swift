@@ -522,3 +522,10 @@ extension Packet {
         return ConnectionKey(network: flow.network, transport: flow.transport, proto: flow.proto)
     }
 }
+
+extension ConnectionKey {
+    package var monitorHash: UInt64 {
+        MonitorRoute.mix(MonitorRoute.address(sourceHigh, sourceLow),
+                         MonitorRoute.address(destinationHigh, destinationLow))
+    }
+}

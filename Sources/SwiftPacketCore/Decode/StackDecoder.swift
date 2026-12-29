@@ -49,7 +49,10 @@ public struct DecodedStack: Sendable {
         /// Final L4 protocol after walking any IPv6 extension headers.
         var resolvedIPv6Protocol: IPProtocol?
 
-        init() {}
+        init() {
+            // Ethernet, network, transport and one terminal layer.
+            layerTypes.reserveCapacity(4)
+        }
 
         @inline(__always)
         mutating func clearCaptureMetadata() {
@@ -1042,5 +1045,42 @@ public struct StackDecoder: Sendable {
         default:
             return false
         }
+    }
+}
+
+extension StackDecoder {
+    /// Decode once, then inspect the same slots for checksums and flow identity.
+    /// Preserve the general path for nested stacks, fragments and extensions.
+    package func monitor(_ packet: CapturedPacket, into stack: inout DecodedStack)
+        -> (key: ConnectionKey?, network: Bool?, transport: Bool?)
+    {
+        decode(packet, into: &stack)
+        return stack.monitorFacts()
+    }
+}
+
+extension DecodedStack {
+    fileprivate func monitorFacts() -> (ConnectionKey?, Bool?, Bool?) {
+        defer { withExtendedLifetime(storage) {} }
+        if let ip = slot(\.ipv4), slot(\.outerIPv4) == nil, slot(\.outerIPv6) == nil,
+           !ip.pointee.isFragment {
+            let src = ip.pointee.sourceAddress, dst = ip.pointee.destinationAddress
+            let sp: UInt16, dp: UInt16, valid: Bool
+            if let tcp = slot(\.tcp) {
+                sp = tcp.pointee.sourcePort
+                dp = tcp.pointee.destinationPort
+                valid = tcp.pointee.isChecksumValid(source: src, destination: dst)
+            } else if let udp = slot(\.udp) {
+                sp = udp.pointee.sourcePort
+                dp = udp.pointee.destinationPort
+                valid = udp.pointee.isChecksumValid(source: src, destination: dst)
+            } else {
+                return (connectionKey, isNetworkChecksumValid, isTransportChecksumValid)
+            }
+            let key = ConnectionKey(ipv4Source: src.rawValue, ipv4Destination: dst.rawValue,
+                sourcePort: sp, destinationPort: dp, proto: ip.pointee.proto)
+            return (key, ip.pointee.isChecksumValid, valid)
+        }
+        return (connectionKey, isNetworkChecksumValid, isTransportChecksumValid)
     }
 }

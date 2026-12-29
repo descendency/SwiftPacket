@@ -265,6 +265,23 @@ extension ASN1Value {
         guard isUniversal(ASN1Element.tagObjectIdentifier) else { return nil }
         return withContent { content in
             guard let last = content.last, last & 0x80 == 0 else { return nil }  // empty, or cut off
+            // Common certificate identifiers exceed Swift's short-string
+            // storage. Match only their complete canonical encodings.
+            switch content.count {
+            case 7 where content.elementsEqual([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01]):
+                return "1.2.840.10045.4.1"
+            case 7 where content.elementsEqual([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]):
+                return "1.2.840.10045.2.1"
+            case 8 where content.elementsEqual([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]):
+                return "1.2.840.10045.4.3.2"
+            case 8 where content.elementsEqual([0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]):
+                return "1.3.6.1.5.5.7.3.1"
+            case 8 where content.elementsEqual([0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]):
+                return "1.3.6.1.5.5.7.3.2"
+            case 9 where content.elementsEqual([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]):
+                return "1.2.840.113549.1.1.1"
+            default: break
+            }
             // An octet holds seven bits, for which three digits and a dot are
             // plenty; the first one makes two components.
             return withUnsafeTemporaryAllocation(byteCount: 4 * content.count + 4, alignment: 1) { text in

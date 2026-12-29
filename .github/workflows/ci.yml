@@ -32,6 +32,8 @@ jobs:
           .build/release/packet-bench 2000
           swift build -c release --product stage-bench
           .build/release/stage-bench --quick
+          .build/release/stage-bench --parallel --rounds 1
+          .build/release/stage-bench --parallel --native --rounds 1
 
   linux:
     name: Linux (Swift 6, ${{ matrix.image }})
@@ -86,6 +88,8 @@ jobs:
           .build/release/packet-bench 2000
           swift build -c release --product stage-bench
           .build/release/stage-bench --quick
+          .build/release/stage-bench --parallel --rounds 1
+          .build/release/stage-bench --parallel --native --rounds 1
 
   # SwiftPacketCore promises no C dependencies. Build it (and its tests) on a
   # stock image *before* anything installs libpcap-dev, so a stray Cpcap

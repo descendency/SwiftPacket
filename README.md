@@ -15,18 +15,19 @@ Add SwiftPacket to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/yourname/SwiftPacket.git", from: "0.5.6")
+    .package(url: "https://github.com/descendency/SwiftPacket.git", from: "0.5.6")
 ]
 ```
 
 and list `"SwiftPacket"` among your target's dependencies. That umbrella
-product re-exports everything, so `import SwiftPacket` gives the whole library.
+product re-exports the core, capture and reassembly modules. Add the optional
+`SwiftPacketOUI` product separately for vendor lookup.
 
 To pull in less, depend on one of the focused products instead:
 
 | Product | Contents | Needs libpcap |
 |---|---|---|
-| `SwiftPacket` | Everything below, re-exported by `import SwiftPacket` | yes |
+| `SwiftPacket` | Core, capture and reassembly, plus `ParallelPipeline`, `ContinuousArchive` and `QueueProfiler` on the development branch | yes |
 | `SwiftPacketCore` | Byte readers/writers, addresses, `Packet` / `Layer` / `DecoderRegistry` / `StackDecoder`, every protocol decoder, serialization and checksums, fingerprints, TLS/QUIC decryption, `LinkType`, `CaptureInfo` / `CapturedPacket`, `PacketSource` / `PacketSequence`, and the pure-Swift pcap/pcapng `CaptureFileReader` / `CaptureFileWriter` | **no** (no C dependencies at all) |
 | `SwiftPacketCapture` | `LiveCapture`, `AFPacketCapture` (Linux), libpcap-backed `PcapFileReader` / `PcapFileWriter`, `BPFProgram` / `MultiLinkBPFProgram`, `Devices` / `Interface`, `CaptureConfig`, `CaptureStatistics`, `PcapError` | yes |
 | `SwiftPacketReassembly` | `IPDefragmenter`, `TCPReassembler`, `TCPConnectionAssembler`, `TLSStreamAssembler`, `HTTPStreamAssembler`, `SSHStreamAssembler`, `StreamAssembler` (actors, each with a synchronous `.Engine`) | no |
@@ -53,6 +54,33 @@ swift run dump-pcap capture.pcap "udp port 53"
 # Capture live, annotating MAC addresses with their OUI vendor (needs privileges).
 sudo swift run live-dump en0 "tcp port 443"
 ```
+
+## Parallel monitoring (unreleased)
+
+Use the `SwiftPacket` product from this checkout for parallel processing.
+The 0.5.6 release above predates these APIs. The serial readers and engines
+remain available.
+
+```swift
+import SwiftPacket
+
+func analyze(_ source: any PacketSource) async throws {
+    let pipeline = try ParallelPipeline()
+    let report = try await pipeline.run(source: source, transform: { $0 }) { batch, _ in
+        for event in batch { print(event.index, event.value.stream) }
+    }
+    print(report.packets, report.flows.count)
+}
+```
+
+The default pipeline runs four workers with four batches of up to 2,048
+packets in flight. Each worker owns its flow and reassembly state. The
+transform runs concurrently and the consumer receives events in capture order.
+Use a dedicated `CaptureFileWriter` for one output file or a `ContinuousArchive`
+for rotating PCAP segments. Call `finish()` on the archive even after a failure.
+
+See [Parallel monitoring](Docs/ParallelPipeline.md) for limits, failure
+handling, replay benchmarks and optional queue profiling.
 
 ## Vendor lookup
 
@@ -177,7 +205,7 @@ gives the same events as the separate assemblers but reassembles TCP only once:
 
 ```swift
 let all = StreamAssembler(configuration: .init(ssh: nil))   // HTTP and TLS
-for event in await all.process(packet) {
+for event in await all.process(captured) {
     switch event {
     case .http(let http): print(http.message.kind, http.body.count)
     case .tls(let tls): print(tls.tls.serverName ?? "-")
@@ -185,6 +213,14 @@ for event in await all.process(packet) {
     }
 }
 ```
+
+Pass a `CapturedPacket` directly for stream-only work. The engine also accepts
+a `BorrowedPacketView` inside the capture callback. Both use standard routes
+and skip packet application decoding. If you already decoded a packet or
+stack, pass it instead. The composite and TLS assemblers reuse a complete
+packet TLS parse when it exactly matches the first assembled bytes. Partial,
+overlapping or reordered input that changes those bytes goes through the
+stream parser.
 
 **Synchronous engines.** Each of the seven assemblers is an `actor` wrapping a
 synchronous value type, `IPDefragmenter.Engine`, `TCPReassembler.Engine`,
@@ -320,7 +356,10 @@ activation misuse, filter compile and install failures, closed handles,
 unsupported operations (statistics or injection on a savefile), missing,
 unreadable, or invalid files, I/O, and invalid configuration. `message` keeps
 libpcap's text and `code` the raw status (or, for `AF_PACKET`, the negated
-`errno`); `PcapError.Kind(pcapStatus:)` and `Kind(errno:)` expose the mapping.
+`errno`). On macOS, when libpcap reports a generic activation failure with
+`EPERM` or `EACCES`, `LiveCapture` reports `.permissionDenied` and preserves
+the original status. `PcapError.Kind(pcapStatus:)` alone maps generic errors
+to `.other`.
 The pure-Swift file I/O throws `CaptureFileError` (`.fileNotFound`,
 `.cannotOpen`, `.unrecognizedFormat`, `.truncatedHeader`, `.malformed`) and
 `CaptureFileWriteError`.
@@ -353,6 +392,18 @@ for try await captured in reader.packets() {
     if let tcp = stack.tcp { tally(tcp.destinationPort, at: stack.timestampNanoseconds!) }
 }
 ```
+
+To defer TLS to reassembly while keeping DNS, QUIC and other packet
+applications, configure the registry once outside the loop.
+
+```swift
+let registry = DecoderRegistry.standard.selectingApplications(.excluding([.tls]))
+let decoder = StackDecoder(registry: registry)
+```
+
+Use `.only([.dns])` for DNS plus lower layers or `.none` for headers and
+opaque payloads. The default remains `.all`. The same registry works with
+`captured.decoded(using:)` and `captured.lazyLayers(using:)`.
 
 For the last bit of speed, skip the copy out of the capture buffer as well:
 `forEachBorrowedPacket(maxCount:state:_:)` lends up to `maxCount` packets per
@@ -574,6 +625,14 @@ swift build
 swift test                                   # every test target
 swift test --filter SwiftPacketCoreTests     # one target (or a suite, e.g. VRRPTests)
 swift run -c release packet-bench            # decode / read / reassembly benchmarks
+swift run -c release stage-bench --parallel  # bounded pipeline, serial control and policy comparisons
+swift run -c release stage-bench --parallel --native   # libpcap borrowed batch comparison
+swift run -c release stage-bench --parallel --sustain  # continuous million-frame replay
+swift run -c release stage-bench --parallel --soak     # repeated synchronized replays
+swift run -c release stage-bench --scale     # parallel synthetic replay, add --large for 100k frames
+swift run -c release stage-bench --io        # capture encoding, synchronized output and checksum sizes
+swift run -c release stage-bench --dispatch  # HTTP rejection, queueing, split headers and pipelining
+swift run -c release stage-bench --selection # verify stream parity and compare decode policies
 swift run -c release stage-bench             # every pipeline stage on its own, then together
 Scripts/check-core-c-free.sh                 # on Linux without libpcap-dev: Core builds C-free
 ```
@@ -610,7 +669,7 @@ Sources/
     SwiftPacketCore.docc/ the DocC catalog
   SwiftPacketCapture/     libpcap and AF_PACKET capture, PcapFileReader/Writer, BPF, PcapError
   SwiftPacketReassembly/  IPDefragmenter, TCP reassembly, TLS/HTTP/SSH stream assemblers
-  SwiftPacket/            the umbrella module (re-exports the three above)
+  SwiftPacket/            parallel monitoring, archiving and profiling, re-exports the three above
   SwiftPacketOUI/         MAC vendor lookup
   Cpcap/, CLinuxPacket/   C shims for libpcap and AF_PACKET
   list-interfaces/, dump-pcap/, live-dump/, packet-bench/, stage-bench/   example tools and benchmarks
