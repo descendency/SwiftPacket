@@ -9,8 +9,8 @@ import Foundation
 /// Zero-allocation streaming RFC 1071 Internet checksum accumulator.
 ///
 /// The one's-complement sum of 16-bit words doesn't depend on which 16-bit
-/// lane of a wider word each one sits in, so bytes are summed eight at a time
-/// as big-endian `UInt64` lanes with end-around carry, then folded to 16 bits
+/// lane of a wider word each one sits in, so bulk input is summed in widened SIMD lanes
+/// and tails in big-endian `UInt64` words, then folded to 16 bits
 /// in ``finalize()``. A 64-bit accumulator with end-around carry also cannot
 /// overflow, however long the input (a 32-bit sum of 16-bit words silently
 /// wrapped past ~128 KiB, e.g. TSO/GRO-coalesced segments or jumbograms).
@@ -80,26 +80,25 @@ struct InternetChecksumAccumulator {
             index = 1
         }
         let raw = UnsafeRawPointer(ptr)
-        // Four independent accumulators per 32-byte stride hide the carry
-        // chain latency; they're combined (with end-around carry) after.
-        if count - index >= 32 {
-            var a: UInt64 = 0, b: UInt64 = 0, c: UInt64 = 0, d: UInt64 = 0
-            var ca: UInt64 = 0, cb: UInt64 = 0, cc: UInt64 = 0, cd: UInt64 = 0
-            while index + 32 <= count {
-                let (ra, oa) = a.addingReportingOverflow(
-                    UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: index, as: UInt64.self)))
-                let (rb, ob) = b.addingReportingOverflow(
-                    UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: index + 8, as: UInt64.self)))
-                let (rc, oc) = c.addingReportingOverflow(
-                    UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: index + 16, as: UInt64.self)))
-                let (rd, od) = d.addingReportingOverflow(
-                    UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: index + 24, as: UInt64.self)))
-                a = ra; b = rb; c = rc; d = rd
-                ca &+= oa ? 1 : 0; cb &+= ob ? 1 : 0; cc &+= oc ? 1 : 0; cd &+= od ? 1 : 0
-                index += 32
-            }
-            add(a); add(b); add(c); add(d)
-            add(ca &+ cb &+ cc &+ cd)
+        // Add native-endian lanes, widening before summation. At most
+        // 32,768 words per chunk keeps even the horizontal sum in UInt32.
+        // Swapping the reduced sum also swaps its two 16-bit halves, which
+        // have equal weight when folded into the Internet checksum.
+        typealias Words = SIMD8<UInt16>
+        typealias Sums = SIMD8<UInt32>
+        while count - index >= 64 {
+            let end = index + (min(count - index, 65_536) & ~63)
+            var a = Sums.zero, b = Sums.zero
+            var c = Sums.zero, d = Sums.zero
+            repeat {
+                a &+= Sums(truncatingIfNeeded: raw.loadUnaligned(fromByteOffset: index, as: Words.self))
+                b &+= Sums(truncatingIfNeeded: raw.loadUnaligned(fromByteOffset: index + 16, as: Words.self))
+                c &+= Sums(truncatingIfNeeded: raw.loadUnaligned(fromByteOffset: index + 32, as: Words.self))
+                d &+= Sums(truncatingIfNeeded: raw.loadUnaligned(fromByteOffset: index + 48, as: Words.self))
+                index += 64
+            } while index < end
+            let total = ((a &+ b) &+ (c &+ d)).wrappedSum()
+            add(UInt64(UInt32(bigEndian: total)))
         }
         while index + 8 <= count {
             add(UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: index, as: UInt64.self)))

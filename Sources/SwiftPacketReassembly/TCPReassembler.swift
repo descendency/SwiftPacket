@@ -438,6 +438,8 @@ extension TCPReassembler {
             closed.updateAll { adjustment.apply(to: &$0.lastActivity, now: now) }
         }
 
+        var hasEvictions: Bool { !evicted.isEmpty }
+
         /// The streams evicted by the cap since the last call.
         mutating func takeEvicted() -> [StreamPlace] {
             if evicted.isEmpty { return [] }

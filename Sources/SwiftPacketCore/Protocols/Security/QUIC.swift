@@ -575,11 +575,11 @@ public struct QUICDecoder: LayerDecoder {
 
     private static func parseClientHelloFromCrypto(_ crypto: Data) -> TLSClientHello? {
         guard crypto.count >= 4 else { return nil }
-        let base = crypto.startIndex
-        guard crypto[base] == 1 else { return nil }  // ClientHello
-        let length = Int(crypto[base + 1]) << 16 | Int(crypto[base + 2]) << 8 | Int(crypto[base + 3])
-        guard 4 + length <= crypto.count else { return nil }
-        return TLSClientHello.parse(crypto[(base + 4)..<(base + 4 + length)])
+        return crypto.withByteReader { reader in
+            guard reader.nextUInt8() == 1, let length = reader.nextUInt24(), length <= reader.remaining,
+                let body = try? reader.readBytes(of: crypto, length) else { return nil }
+            return TLSClientHello.parse(body)
+        }
     }
 
     private static func parseServerHelloFromCrypto(_ crypto: Data) -> TLSServerHello? {

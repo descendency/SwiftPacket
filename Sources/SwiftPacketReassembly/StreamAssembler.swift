@@ -35,7 +35,7 @@ public enum StreamEvent: Sendable {
 /// ```swift
 /// let streams = StreamAssembler(configuration: .init(ssh: nil))  // HTTP and TLS
 /// for try await captured in source.packets() {
-///     for event in await streams.process(captured.decoded(using: .standard)) {
+///     for event in await streams.process(captured) {
 ///         switch event {
 ///         case let .http(http): print(http.message)
 ///         case let .tls(tls): print(tls.discovery)
@@ -82,6 +82,12 @@ public actor StreamAssembler {
         reassemblerConfiguration: TCPReassembler.Configuration = .init()
     ) {
         self.engine = Engine(configuration: configuration, reassemblerConfiguration: reassemblerConfiguration)
+    }
+
+    /// Decodes the capture through transport and parses applications only
+    /// after reassembly. For custom routes, pass a decoded packet or stack.
+    public func process(_ captured: CapturedPacket, nowNanoseconds: Int64? = nil) -> [StreamEvent] {
+        engine.process(captured, nowNanoseconds: nowNanoseconds)
     }
 
     /// Processes one packet. `now` defaults to the packet's capture timestamp
@@ -146,6 +152,9 @@ extension StreamAssembler {
         private var http: HTTPStreamAssembler.Engine?
         private var tls: TLSStreamAssembler.Engine?
         private var ssh: SSHStreamAssembler.Engine?
+        // Direct capture input needs transport and tunnel headers only.
+        private static let inputDecoder = StackDecoder(registry: .standard.selectingApplications(.none))
+        private var inputStack = DecodedStack()
         private let initialMask: UInt8
         /// Per-TCP-slot bitmask of protocols still interested in that stream
         /// (`0` = untracked, `bitInitialized` = all protocols ignored/done).
@@ -189,13 +198,57 @@ extension StreamAssembler {
 
         // MARK: Entry points
 
+        /// Decodes a capture through transport with the standard routes.
+        /// No packet application layers are built on this path.
+        public mutating func process(
+            _ captured: CapturedPacket, nowNanoseconds: Int64? = nil, into events: inout [StreamEvent]
+        ) {
+            Self.inputDecoder.decode(captured, into: &inputStack)
+            defer { inputStack.reset() }
+            guard let segment = TCPInput(inputStack) else { return }
+            let now = resolve(nowNanoseconds, inputStack.timestampNanoseconds)
+            ingest(segment, now: now, copyRetained: false, into: &events) { nil }
+        }
+
+        /// Returns the events recovered from a capture with the standard routes.
+        public mutating func process(
+            _ captured: CapturedPacket, nowNanoseconds: Int64? = nil
+        ) -> [StreamEvent] {
+            var events: [StreamEvent] = []
+            process(captured, nowNanoseconds: nowNanoseconds, into: &events)
+            return events
+        }
+
+        /// Decodes inside the borrow callback. Only bytes that must survive
+        /// reassembly are retained, and all packet slices are cleared on exit.
+        public mutating func process(
+            _ view: borrowing BorrowedPacketView, nowNanoseconds: Int64? = nil, into events: inout [StreamEvent]
+        ) {
+            Self.inputDecoder.decode(view, into: &inputStack)
+            defer { inputStack.reset() }
+            guard let segment = TCPInput(inputStack) else { return }
+            let now = resolve(nowNanoseconds, inputStack.timestampNanoseconds)
+            ingest(segment, now: now, copyRetained: true, into: &events) { nil }
+        }
+
+        /// Returns the events recovered from a borrowed capture.
+        public mutating func process(
+            _ view: borrowing BorrowedPacketView, nowNanoseconds: Int64? = nil
+        ) -> [StreamEvent] {
+            var events: [StreamEvent] = []
+            process(view, nowNanoseconds: nowNanoseconds, into: &events)
+            return events
+        }
+
         /// Processes one packet, appending what it completed to `events`.
         public mutating func process(
             _ packet: Packet, nowNanoseconds: Int64? = nil, into events: inout [StreamEvent]
         ) {
             guard let segment = TCPInput(packet) else { return }
             let now = resolve(nowNanoseconds, packet.timestampNanoseconds)
-            ingest(segment, now: now, copyRetained: false, into: &events)
+            ingest(segment, now: now, copyRetained: false, into: &events) {
+                packet.layers.last as? TLS
+            }
         }
 
         /// Processes one packet and returns what it completed.
@@ -215,7 +268,9 @@ extension StreamAssembler {
         ) {
             guard let segment = TCPInput(stack) else { return }
             let now = resolve(nowNanoseconds, stack.timestampNanoseconds)
-            ingest(segment, now: now, copyRetained: ownership == .borrowed, into: &events)
+            ingest(segment, now: now, copyRetained: ownership == .borrowed, into: &events) {
+                stack.overflow.last as? TLS
+            }
         }
 
         /// Processes a stack filled by `StackDecoder` and returns what it
@@ -280,7 +335,8 @@ extension StreamAssembler {
         }
 
         private mutating func ingest(
-            _ segment: TCPInput, now: Int64, copyRetained: Bool, into events: inout [StreamEvent]
+            _ segment: TCPInput, now: Int64, copyRetained: Bool, into events: inout [StreamEvent],
+            packetTLS: () -> TLS?
         ) {
             if segment.syn && !segment.ack && !segment.rst,
                 tcp.endConnection(reusedBy: segment, now: now, into: &scratch)
@@ -289,11 +345,16 @@ extension StreamAssembler {
                 http?.forgetRequests(of: segment.stream)
             }
             tcp.ingest(segment, now: now, copyRetained: copyRetained, into: &scratch)
-            consumeScratch(now: now, into: &events)
+            // Pure ACKs and buffered segments typically produce no work.
+            // A SYN above can still have completed an earlier connection.
+            if scratch.isEmpty && !tcp.hasEvictions && !segment.syn { return }
+            consumeScratch(now: now, into: &events, packetTLS: packetTLS)
         }
 
-        private mutating func consumeScratch(now: Int64, into events: inout [StreamEvent]) {
-            dispatchScratch(now: now)
+        private mutating func consumeScratch(
+            now: Int64, into events: inout [StreamEvent], packetTLS: () -> TLS? = { nil }
+        ) {
+            dispatchScratch(now: now, packetTLS: packetTLS)
             collect(into: &events)
         }
 
@@ -322,12 +383,13 @@ extension StreamAssembler {
 
         /// Hands the TCP deliveries in `scratch` to every protocol that is
         /// still active on each stream's slot, then clears them.
-        private mutating func dispatchScratch(now: Int64) {
+        private mutating func dispatchScratch(now: Int64, packetTLS: () -> TLS? = { nil }) {
             let evicted = tcp.takeEvicted()
             if scratch.isEmpty && evicted.isEmpty { return }
             for delivery in scratch {
                 let slot = delivery.slot
-                var currentMask = mask(at: slot)
+                let previous = mask(at: slot)
+                var currentMask = previous
                 if !delivery.isEnd && !delivery.hasGap && currentMask == Self.bitInitialized {
                     continue
                 }
@@ -342,7 +404,7 @@ extension StreamAssembler {
                     http?.forgetUnanswered(for: delivery.stream)
                 }
                 if currentMask & Self.bitTLS != 0 {
-                    if !tls!.handleForComposite(delivery, into: &tlsEvents) {
+                    if !tls!.handleForComposite(delivery, into: &tlsEvents, packetTLS: packetTLS) {
                         currentMask &= ~Self.bitTLS
                     }
                 }
@@ -351,7 +413,8 @@ extension StreamAssembler {
                         currentMask &= ~Self.bitSSH
                     }
                 }
-                setMask(delivery.isEnd ? 0 : currentMask, at: slot)
+                let updated = delivery.isEnd ? 0 : currentMask
+                if updated != previous { setMask(updated, at: slot) }
             }
             if !evicted.isEmpty {
                 for stream in evicted {
@@ -369,15 +432,15 @@ extension StreamAssembler {
         /// Moves each protocol's events to `events`.
         private mutating func collect(into events: inout [StreamEvent]) {
             if !httpEvents.isEmpty {
-                events.append(contentsOf: httpEvents.lazy.map(StreamEvent.http))
+                for event in httpEvents { events.append(.http(event)) }
                 httpEvents.removeAll(keepingCapacity: true)
             }
             if !tlsEvents.isEmpty {
-                events.append(contentsOf: tlsEvents.lazy.map(StreamEvent.tls))
+                for event in tlsEvents { events.append(.tls(event)) }
                 tlsEvents.removeAll(keepingCapacity: true)
             }
             if !sshEvents.isEmpty {
-                events.append(contentsOf: sshEvents.lazy.map(StreamEvent.ssh))
+                for event in sshEvents { events.append(.ssh(event)) }
                 sshEvents.removeAll(keepingCapacity: true)
             }
         }

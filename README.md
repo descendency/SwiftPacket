@@ -177,7 +177,7 @@ gives the same events as the separate assemblers but reassembles TCP only once:
 
 ```swift
 let all = StreamAssembler(configuration: .init(ssh: nil))   // HTTP and TLS
-for event in await all.process(packet) {
+for event in await all.process(captured) {
     switch event {
     case .http(let http): print(http.message.kind, http.body.count)
     case .tls(let tls): print(tls.tls.serverName ?? "-")
@@ -185,6 +185,14 @@ for event in await all.process(packet) {
     }
 }
 ```
+
+Pass a `CapturedPacket` directly for stream-only work. The engine also accepts
+a `BorrowedPacketView` inside the capture callback. Both use standard routes
+and skip packet application decoding. If you already decoded a packet or
+stack, pass it instead. The composite and TLS assemblers reuse a complete
+packet TLS parse when it exactly matches the first assembled bytes. Partial,
+overlapping or reordered input that changes those bytes goes through the
+stream parser.
 
 **Synchronous engines.** Each of the seven assemblers is an `actor` wrapping a
 synchronous value type, `IPDefragmenter.Engine`, `TCPReassembler.Engine`,
@@ -353,6 +361,18 @@ for try await captured in reader.packets() {
     if let tcp = stack.tcp { tally(tcp.destinationPort, at: stack.timestampNanoseconds!) }
 }
 ```
+
+To defer TLS to reassembly while keeping DNS, QUIC and other packet
+applications, configure the registry once outside the loop.
+
+```swift
+let registry = DecoderRegistry.standard.selectingApplications(.excluding([.tls]))
+let decoder = StackDecoder(registry: registry)
+```
+
+Use `.only([.dns])` for DNS plus lower layers or `.none` for headers and
+opaque payloads. The default remains `.all`. The same registry works with
+`captured.decoded(using:)` and `captured.lazyLayers(using:)`.
 
 For the last bit of speed, skip the copy out of the capture buffer as well:
 `forEachBorrowedPacket(maxCount:state:_:)` lends up to `maxCount` packets per
@@ -574,6 +594,10 @@ swift build
 swift test                                   # every test target
 swift test --filter SwiftPacketCoreTests     # one target (or a suite, e.g. VRRPTests)
 swift run -c release packet-bench            # decode / read / reassembly benchmarks
+swift run -c release stage-bench --scale     # parallel synthetic replay, add --large for 100k frames
+swift run -c release stage-bench --io        # capture encoding, synchronized output and checksum sizes
+swift run -c release stage-bench --dispatch  # HTTP rejection, queueing, split headers and pipelining
+swift run -c release stage-bench --selection # verify stream parity and compare decode policies
 swift run -c release stage-bench             # every pipeline stage on its own, then together
 Scripts/check-core-c-free.sh                 # on Linux without libpcap-dev: Core builds C-free
 ```

@@ -65,7 +65,9 @@ public struct UDPDecoder: LayerDecoder {
     /// a registry's UDP table is unmodified. Must stay equivalent to
     /// `standardUDPPortRoutes` + `standardUDPSniffers` (see StandardRegistry.swift);
     /// `RoutingTableTests` checks every port.
-    static func nextLayerType(source: UInt16, destination: UInt16, payload: Data = Data()) -> LayerType {
+    static func nextLayerType(
+        source: UInt16, destination: UInt16, payload: Data = Data(), inspectSecurity: Bool = true
+    ) -> LayerType {
         switch (source, destination) {
         case (dnsPort, _), (_, dnsPort), (5353, _), (_, 5353), (5355, _), (_, 5355): return .dns
         case (67, _), (_, 67), (68, _), (_, 68): return .dhcpv4
@@ -75,6 +77,7 @@ public struct UDPDecoder: LayerDecoder {
         case (_, 6081): return .geneve
         case (1701, _), (_, 1701): return .l2tp
         case (443, _), (_, 443):
+            guard inspectSecurity else { return .payload }
             if QUICDecoder.looksLikeQUICLongHeader(payload) { return .quic }
             return DTLSDecoder.looksLikeDTLSRecord(payload) ? .dtls : .payload
         case (51820, _), (_, 51820): return .wireGuard
@@ -86,7 +89,7 @@ public struct UDPDecoder: LayerDecoder {
         case (_, 2055): return .netflow
         case (_, 6343): return .sflow
         default:
-            return DTLSDecoder.looksLikeDTLSRecord(payload) ? .dtls : .payload
+            return inspectSecurity && DTLSDecoder.looksLikeDTLSRecord(payload) ? .dtls : .payload
         }
     }
 

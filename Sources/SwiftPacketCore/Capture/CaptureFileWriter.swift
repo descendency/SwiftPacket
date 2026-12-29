@@ -31,8 +31,8 @@ public enum CaptureFileWriteError: Error, Sendable, Equatable {
 /// dependency.
 ///
 /// Records are written little-endian and incrementally, so a writer streams to
-/// disk without holding the whole capture. The most recent packets (up to
-/// 64 KiB) wait in memory so that each one does not cost a system call:
+/// disk without holding the whole capture. Once pending records reach 256 KiB,
+/// the next append writes them out together to reduce system calls.
 /// ``flush()`` writes them out and reports any error, and ``close()`` (or
 /// releasing the writer) writes them out silently. For pcapng, additional interfaces
 /// may be added with ``addInterface(linkType:snapshotLength:name:)``, per-packet
@@ -55,7 +55,7 @@ public final class CaptureFileWriter: @unchecked Sendable {
     private var pending: [UInt8] = []
     /// How many bytes of the file have been written.
     private var fileLength: UInt64 = 0
-    private static let bufferSize = 64 << 10
+    private static let bufferSize = 256 << 10
 
     /// The primary link type stamped into the file header (interface ID 0 for pcapng).
     public let linkType: LinkType
@@ -138,7 +138,7 @@ public final class CaptureFileWriter: @unchecked Sendable {
     /// Runs `encode`, which appends one record, with the lock held. The buffer
     /// is written out first when it is full: if that throws, the new record
     /// was not taken, and a writer whose disk is full does not keep growing.
-    private func append(pcapngOnly: Bool, _ encode: (inout [UInt8]) -> Void) throws {
+    @inline(__always) private func append(pcapngOnly: Bool, _ encode: (inout [UInt8]) -> Void) throws {
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { throw CaptureFileWriteError.closed }
@@ -263,18 +263,32 @@ public final class CaptureFileWriter: @unchecked Sendable {
         decryptionSecrets: [PcapNGDecryptionSecrets] = []
     ) -> Data {
         var out: [UInt8] = []
-        // Room for the longest fixed parts, so most encodes allocate once.
-        out.reserveCapacity(packets.reduce(256) { $0 + $1.data.count + 48 })
+        switch format {
+        case .pcap: out.reserveCapacity(24)
+        case .pcapng: out.reserveCapacity(packets.reduce(256) { $0 + $1.data.count + 48 })
+        }
         appendFileHeader(
             to: &out, format: format, linkType: linkType, snapshotLength: snapshotLength,
             precision: timestampPrecision, interfaceName: interfaceName)
         switch format {
         case .pcap:
-            for packet in packets {
-                packet.data.withUnsafeBytes {
-                    appendClassicRecord(to: &out, $0, packet.info, precision: timestampPrecision)
+            // Classic records have no options or padding. Fill the final
+            // Data directly instead of copying a second capture-sized array.
+            let size = packets.reduce(out.count) { $0 + 16 + $1.data.count }
+            var result = Data(count: size)
+            result.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                raw.copyBytes(from: out)
+                var offset = out.count
+                for packet in packets {
+                    let header = classicHeader(count: packet.data.count, info: packet.info, precision: timestampPrecision)
+                    withUnsafeBytes(of: header) { raw[offset..<(offset + 16)].copyBytes(from: $0) }
+                    offset += 16
+                    let end = offset + packet.data.count
+                    packet.data.withUnsafeBytes { raw[offset..<end].copyBytes(from: $0) }
+                    offset = end
                 }
             }
+            return result
         case .pcapng:
             for secrets in decryptionSecrets { appendDecryptionSecrets(to: &out, secrets) }
             if !nameRecords.isEmpty { appendNameResolution(to: &out, nameRecords) }
@@ -353,15 +367,20 @@ public final class CaptureFileWriter: @unchecked Sendable {
         to out: inout [UInt8], _ bytes: UnsafeRawBufferPointer, _ info: CaptureInfo,
         precision: TimestampPrecision
     ) {
-        let (seconds, subseconds) = ticks(
-            forNanoseconds: info.timestampNanoseconds, precision: precision)
-        let header = (
-            seconds.littleEndian, subseconds.littleEndian,
-            UInt32(truncatingIfNeeded: bytes.count).littleEndian,
-            UInt32(truncatingIfNeeded: max(bytes.count, info.originalLength)).littleEndian
-        )
+        let header = classicHeader(count: bytes.count, info: info, precision: precision)
         withUnsafeBytes(of: header) { out.appendRawBytes($0) }
         out.appendRawBytes(bytes)
+    }
+
+    private static func classicHeader(
+        count: Int, info: CaptureInfo, precision: TimestampPrecision
+    ) -> (UInt32, UInt32, UInt32, UInt32) {
+        let (seconds, subseconds) = ticks(forNanoseconds: info.timestampNanoseconds, precision: precision)
+        return (
+            seconds.littleEndian, subseconds.littleEndian,
+            UInt32(truncatingIfNeeded: count).littleEndian,
+            UInt32(truncatingIfNeeded: max(count, info.originalLength)).littleEndian
+        )
     }
 
     // MARK: pcapng
@@ -376,6 +395,10 @@ public final class CaptureFileWriter: @unchecked Sendable {
         out.appendLittleEndian(UInt32(0))  // the length, once known
         appendBody(&out)
         out.appendPadding(since: start)
+        finishBlock(in: &out, start: start)
+    }
+
+    private static func finishBlock(in out: inout [UInt8], start: Int) {
         let total = UInt32(truncatingIfNeeded: out.count - start + 4)
         out.appendLittleEndian(total)
         for index in 0..<4 { out[start + 4 + index] = UInt8(truncatingIfNeeded: total >> (8 * index)) }
@@ -429,21 +452,23 @@ public final class CaptureFileWriter: @unchecked Sendable {
     ) {
         let totalTicks = combinedTicks(
             forNanoseconds: info.timestampNanoseconds, precision: precision)
-        appendBlock(to: &out, type: 0x0000_0006) { out in
-            let header = (
-                interfaceID.littleEndian,
-                UInt32(totalTicks >> 32).littleEndian,
-                UInt32(totalTicks & 0xFFFF_FFFF).littleEndian,
-                UInt32(truncatingIfNeeded: bytes.count).littleEndian,
-                UInt32(truncatingIfNeeded: max(bytes.count, info.originalLength)).littleEndian
-            )
-            withUnsafeBytes(of: header) { out.appendRawBytes($0) }
-            let start = out.count
-            out.appendRawBytes(bytes)
-            out.appendPadding(since: start)
-
-            let options = out.count
-            if let comment = comment ?? info.comment, !comment.isEmpty {
+        // With no options the block length is known up front. Write the
+        // fixed fields together and avoid backpatching the length.
+        let start = out.count
+        let comment = comment ?? info.comment
+        let hasOptions = comment?.isEmpty == false || info.direction != nil
+        let length = UInt32(truncatingIfNeeded: 32 + ((bytes.count + 3) & ~3))
+        let header = (
+            UInt32(6).littleEndian, length.littleEndian, interfaceID.littleEndian,
+            UInt32(totalTicks >> 32).littleEndian, UInt32(truncatingIfNeeded: totalTicks).littleEndian,
+            UInt32(truncatingIfNeeded: bytes.count).littleEndian,
+            UInt32(truncatingIfNeeded: max(bytes.count, info.originalLength)).littleEndian
+        )
+        withUnsafeBytes(of: header) { out.appendRawBytes($0) }
+        out.appendRawBytes(bytes)
+        out.appendPadding(since: start)
+        if hasOptions {
+            if let comment, !comment.isEmpty {
                 appendOption(to: &out, code: 1) { $0.append(contentsOf: optionText(comment)) }  // opt_comment
             }
             if let direction = info.direction {
@@ -452,7 +477,10 @@ public final class CaptureFileWriter: @unchecked Sendable {
                     $0.appendLittleEndian(UInt32(direction == .inbound ? 1 : 2))
                 }
             }
-            if out.count > options { out.appendLittleEndian(UInt32(0)) }  // opt_endofopt
+            out.appendLittleEndian(UInt32(0))  // opt_endofopt
+            finishBlock(in: &out, start: start)
+        } else {
+            out.appendLittleEndian(length)
         }
     }
 

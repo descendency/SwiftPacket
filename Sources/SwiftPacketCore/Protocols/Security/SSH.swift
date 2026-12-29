@@ -27,25 +27,47 @@ public struct SSHIdentification: Sendable, Equatable {
         data.starts(with: [0x53, 0x53, 0x48, 0x2D])  // "SSH-"
     }
 
+    package static let bannerWindow = 4096
+    private static let bannerLineLimit = 32
+
+    /// A stream may be offered repeatedly as it grows. Avoid decoding lines
+    /// until one can start a banner. A miss does not rule out a later banner.
+    package static func parseStreamWindow(_ data: Data) -> SSHIdentification? {
+        let candidate = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
+            let limit = min(bytes.count, bannerWindow)
+            guard limit >= 4 else { return false }
+            // Only the first 32 lines can contain an identification.
+            // Skip directly to each line start, even on long non-SSH input.
+            var start = 0
+            for _ in 0..<bannerLineLimit {
+                if bytes[start] == UInt8(ascii: "S"), bytes[start + 1] == UInt8(ascii: "S"),
+                    bytes[start + 2] == UInt8(ascii: "H"), bytes[start + 3] == UInt8(ascii: "-")
+                {
+                    return true
+                }
+                guard let lf = bytes.firstOffset(of: 0x0A, in: start..<(limit - 4)) else { break }
+                start = lf + 1
+            }
+            return false
+        }
+        return candidate ? parse(data) : nil
+    }
+
     /// Parses an SSH banner from `data`, skipping up to 32 RFC 4253 §4.2
     /// pre-banner lines before the `SSH-…` identification line (within the
     /// first 4,096 bytes). Accepts LF or CRLF line endings. Pre-banner lines
     /// may be UTF-8 and of any length; the identification line itself is
     /// limited to 255 bytes.
     public static func parse(_ data: Data) -> SSHIdentification? {
-        let limit = min(data.count, 4096)
+        let limit = min(data.count, bannerWindow)
         let base = data.startIndex
         var offset = 0
         var linesScanned = 0
 
-        while offset < limit, linesScanned < 32 {
+        while offset < limit, linesScanned < bannerLineLimit {
             // Find next LF within the remaining window.
-            var lfOffset: Int?
-            for idx in offset..<limit {
-                if data[base + idx] == 0x0A {
-                    lfOffset = idx
-                    break
-                }
+            let lfOffset = data.withUnsafeBytes { bytes in
+                bytes.firstOffset(of: 0x0A, in: offset..<limit)
             }
             guard let lf = lfOffset else { return nil }
             let end = (lf > offset && data[base + lf - 1] == 0x0D) ? (lf - 1) : lf
@@ -140,6 +162,20 @@ public struct SSHKEXInit: Sendable {
     /// Reads a list of names separated by commas (RFC 4251 §5).
     private static func nameList(_ reader: inout RawByteReader) -> [String]? {
         guard let length = reader.nextUInt32(), let bytes = reader.nextReader(Int(length))?.rest else { return nil }
+        return names(in: bytes)
+    }
+
+    // Directional offers are often byte-for-byte identical. Compare the
+    // original bytes before decoding so malformed UTF-8 cannot alias a match.
+    private static func namePair(_ reader: inout RawByteReader) -> ([String], [String])? {
+        guard let firstLength = reader.nextUInt32(), let first = reader.nextReader(Int(firstLength))?.rest,
+            let secondLength = reader.nextUInt32(), let second = reader.nextReader(Int(secondLength))?.rest
+        else { return nil }
+        let forward = names(in: first)
+        return (forward, first.elementsEqual(second) ? forward : names(in: second))
+    }
+
+    private static func names(in bytes: UnsafeRawBufferPointer) -> [String] {
         guard !bytes.isEmpty else { return [] }
         var names: [String] = []
         names.reserveCapacity(bytes.reduce(1) { $0 + ($1 == 0x2C ? 1 : 0) })
@@ -160,10 +196,10 @@ public struct SSHKEXInit: Sendable {
         else { return nil }
 
         guard let kex = nameList(&reader), let hostKey = nameList(&reader),
-            let encC2S = nameList(&reader), let encS2C = nameList(&reader),
-            let macC2S = nameList(&reader), let macS2C = nameList(&reader),
-            let compC2S = nameList(&reader), let compS2C = nameList(&reader),
-            let langC2S = nameList(&reader), let langS2C = nameList(&reader)
+            let (encC2S, encS2C) = namePair(&reader),
+            let (macC2S, macS2C) = namePair(&reader),
+            let (compC2S, compS2C) = namePair(&reader),
+            let (langC2S, langS2C) = namePair(&reader)
         else { return nil }
 
         return SSHKEXInit(

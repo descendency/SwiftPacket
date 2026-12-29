@@ -78,6 +78,45 @@ public struct DecoderRegistry: Sendable {
     /// resolved by static switches.
     var customizedRoutes: CustomizedRoutes = []
 
+    /// Select which application decoders can run. Excluded layers become
+    /// opaque payloads. Link, network (including tunnels) and transport
+    /// processing are unchanged. A selection applies to custom layers too.
+    public enum ApplicationDecoding: Sendable {
+        case all
+        case none
+        case only(Set<LayerType>)
+        case excluding(Set<LayerType>)
+
+        fileprivate func allows(_ type: LayerType) -> Bool {
+            switch self {
+            case .all: return true
+            case .none: return false
+            case .only(let types): return types.contains(type)
+            case .excluding(let types): return !types.contains(type)
+            }
+        }
+    }
+
+    // Resolve the standard sniffer policy once, outside the packet loop.
+    private(set) var inspectTCPForTLS = true
+    private(set) var inspectUDPForSecurity = true
+    public private(set) var applications: ApplicationDecoding = .all
+
+    /// Returns a copy with a replacement selection. The original registry,
+    /// its routes and decoder registrations remain intact. Custom sniffers
+    /// retain their precedence even if the selected decoder is disabled.
+    ///
+    /// Use `.none` for flow tracking or stream-only processing, or
+    /// `.excluding([.tls])` to defer TLS to reassembly while keeping DNS,
+    /// QUIC and other packet applications.
+    public func selectingApplications(_ selection: ApplicationDecoding) -> Self {
+        var result = self
+        result.applications = selection
+        result.inspectTCPForTLS = selection.allows(.tls)
+        result.inspectUDPForSecurity = selection.allows(.quic) || selection.allows(.dtls)
+        return result
+    }
+
     /// Immutable, like ``RouteStorage``: a mutation builds a new instance.
     private final class Customizations: Sendable {
         let decoders: [LayerType: any LayerDecoder]
@@ -137,8 +176,9 @@ public struct DecoderRegistry: Sendable {
         customize(linkMapping: linkMapping)
     }
 
-    /// The decoder for `type`, if one is registered.
+    /// The decoder for `type`, if registered and enabled.
     public func decoder(for type: LayerType) -> (any LayerDecoder)? {
+        if type.category == .application && !applications.allows(type) { return nil }
         if let customizations, let decoder = customizations.decoders[type] { return decoder }
         return includesStandardDecoders ? StandardDecoders.decoder(for: type) : nil
     }

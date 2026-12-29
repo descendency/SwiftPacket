@@ -134,7 +134,7 @@ extension SSHStreamAssembler {
                 if window.count > maximumHandshakeBytes { return giveUp() }
 
                 if case .awaitingBanner = phase {
-                    if let banner = SSHIdentification.parse(window) {
+                    if let banner = SSHIdentification.parseStreamWindow(window) {
                         events.append(SSHStreamEvent(stream: delivery.stream, discovery: .identification(banner)))
                         window = window.dropFirst(banner.bytesConsumed)
                         owned = false
@@ -166,11 +166,13 @@ extension SSHStreamAssembler {
             }
 
             private static func cannotBeSSH(_ data: Data) -> Bool {
-                if data.count > 4096 { return true }
+                if data.count > SSHIdentification.bannerWindow { return true }
                 // Reject leading binary bytes (control characters other than
                 // CR/LF/TAB). Lines before the banner may be UTF-8.
-                return data.prefix(256).contains { byte in
-                    (byte < 0x20 && byte != 0x09 && byte != 0x0D && byte != 0x0A) || byte == 0x7F
+                return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                    bytes.prefix(256).contains { byte in
+                        (byte < 0x20 && byte != 0x09 && byte != 0x0D && byte != 0x0A) || byte == 0x7F
+                    }
                 }
             }
         }

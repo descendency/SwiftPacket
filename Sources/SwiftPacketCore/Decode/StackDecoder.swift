@@ -49,7 +49,10 @@ public struct DecodedStack: Sendable {
         /// Final L4 protocol after walking any IPv6 extension headers.
         var resolvedIPv6Protocol: IPProtocol?
 
-        init() {}
+        init() {
+            // Ethernet, network, transport and one terminal layer.
+            layerTypes.reserveCapacity(4)
+        }
 
         @inline(__always)
         mutating func clearCaptureMetadata() {

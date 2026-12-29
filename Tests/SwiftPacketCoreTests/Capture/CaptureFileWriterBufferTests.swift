@@ -53,7 +53,7 @@ struct CaptureFileWriterBufferTests {
         let url = TestFiles.temporaryURL("cap")
         defer { try? FileManager.default.removeItem(at: url) }
         let packets = (0..<1_000).map { (index: Int) -> CapturedPacket in
-            let size: Int = index % 250 == 7 ? 100_001 : index % 301
+            let size: Int = index % 250 == 7 ? 524_289 : index % 301
             return Self.packet(index, size: size)
         }
         let writer = try CaptureFileWriter(url: url, linkType: .ethernet, format: format)
