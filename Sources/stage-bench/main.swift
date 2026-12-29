@@ -4,7 +4,7 @@ import SwiftPacket
 // Times every stage of the packet pipeline on its own, then the whole pipeline
 // built up one stage at a time over a realistic mix of traffic.
 //
-//   swift run -c release stage-bench [filter | --scale | --selection | --io | --dispatch | --decode | --streams | --tls] [--quick] [--rounds n] [--json file]
+//   swift run -c release stage-bench [filter | --parallel | --scale | --selection | --io | --dispatch | --decode | --streams | --tls] [--quick] [--rounds n] [--json file]
 //
 // `filter` runs only the stages whose "group / name" contains it. `--quick`
 // only checks that everything runs; its timings mean nothing. It uses public
@@ -31,7 +31,10 @@ func run(arguments: [String]) async throws {
     }
     harness.filter = arguments.first
 
-    if harness.filter == "--scale" {
+    if harness.filter == "--parallel" {
+        harness.filter = nil
+        try await parallelProfile(&harness, arguments: arguments)
+    } else if harness.filter == "--scale" {
         harness.filter = nil
         try await scaleProfile(&harness, count: arguments.contains("--large") ? 100_000 : 20_000)
     } else if harness.filter == "--selection" {

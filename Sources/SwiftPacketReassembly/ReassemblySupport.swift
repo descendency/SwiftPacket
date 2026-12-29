@@ -358,6 +358,11 @@ struct LRUTable<Key: Hashable, Value> {
 
     init() {}
 
+    mutating func reserveCapacity(_ count: Int) {
+        slots.reserveCapacity(count)
+        nodes.reserveCapacity(count)
+    }
+
     var count: Int { slots.count }
     var isEmpty: Bool { slots.isEmpty }
 
@@ -424,6 +429,18 @@ struct LRUTable<Key: Hashable, Value> {
     /// Removes the oldest entry, if there is one.
     mutating func removeOldest() {
         if oldestSlot >= 0 { remove(at: oldestSlot) }
+    }
+
+    /// Materialize an ordered snapshot in one pass without allocating a slot list.
+    func entriesOldestFirst() -> [(Key, Value)] {
+        var result: [(Key, Value)] = []
+        result.reserveCapacity(count)
+        var slot = oldestSlot
+        while slot >= 0 {
+            result.append((key(at: slot), self[slot]))
+            slot = nodes[slot].newer
+        }
+        return result
     }
 
     /// Every occupied slot, oldest first.

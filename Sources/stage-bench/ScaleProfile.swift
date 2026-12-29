@@ -171,3 +171,360 @@ func scaleProfile(_ harness: inout Harness, count: Int) async throws {
         }
     }
 }
+
+// Same input, decoded work, fingerprint function and synchronized output as
+// the serial path. Live monitoring normally drains streams on close. Disable
+// it in both benchmark paths to match the historic pipeline measurement.
+private final class MonitorSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var sum = 0
+    private(set) var events: [Int: [String]] = [:]
+    private(set) var latency: [UInt64] = []
+
+    func check(_ values: [ParallelPipeline.Output<String>], _ time: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        for item in values { events[item.index, default: []].append(item.value) }
+    }
+
+    func count(_ values: [ParallelPipeline.Output<Int>], _ time: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        latency.append(time)
+        for item in values { sum += item.value }
+    }
+}
+
+func parallelProfile(_ harness: inout Harness, arguments: [String]) async throws {
+    if arguments.contains("--soak") {
+        try await soakReplay(arguments)
+        return
+    }
+    if arguments.contains("--sustain") {
+        try await sustainedReplay()
+        return
+    }
+    let count = arguments.contains("--large") ? 100_000 : 20_000
+    let file = CaptureFileWriter.encode(packets: Traffic.frames(count: count), linkType: .ethernet, format: .pcap)
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let output = directory.appendingPathComponent("output.pcap")
+    let input = directory.appendingPathComponent("input.pcap")
+    try file.write(to: input)
+    let reference = try analyze(Shard(data: file), check: true, output: output)
+    let expected = try Data(contentsOf: output)
+    precondition(expected == file && reference.count == count)
+    let validIP = reference.checks.values.filter { $0[0] == true }.count
+    let validL4 = reference.checks.values.filter { $0[1] == true }.count
+    print("Frames \(count), bytes \(file.count), flows \(reference.flows.count), events \(reference.events.values.reduce(0) { $0 + $1.count }), datagrams \(reference.datagrams.count)")
+    try await harness.measureAsync("Bounded", "Serial", operations: count) {
+        try analyze(Shard(data: file), check: false, output: output).total
+    }
+    let native = arguments.contains("--native")
+    let variants: [(String, Int)] = native ? [("pcap_next_ex", 4), ("pcap_dispatch", 4)]
+        : [("1", 1), ("2", 2), ("3", 3), ("4", 4), ("6", 6), ("8", 8),
+           ("4 general", 4), ("4 static", 4), ("4 depth 1", 4)]
+    for (name, n) in variants {
+        var config = ParallelPipeline.Configuration()
+        config.workers = n
+        config.drainStreams = false
+        config.fused = name != "4 general"
+        config.adaptive = name != "4 static"
+        config.nativeDispatch = name != "pcap_next_ex"
+        if name == "4 depth 1" { config.inFlight = 1 }
+        let pipeline = try ParallelPipeline(configuration: config)
+        func reader() throws -> any ClosablePacketSource {
+            if native { return try PcapFileReader(url: input) }
+            return try CaptureFileReader(data: file)
+        }
+        func check() async throws {
+            let source = try reader()
+            let writer = try CaptureFileWriter(url: output, linkType: .ethernet, format: .pcap)
+            defer { source.close(); writer.close() }
+            let sink = MonitorSink()
+            let result = try await pipeline.run(source: source, writer: writer, transform: streamSignature,
+                                                consume: sink.check)
+            let written = try Data(contentsOf: output)
+            precondition(written == expected && reference.events == sink.events, "Events or archive changed in \(name)")
+            precondition(result.packets == count && result.flows.count == reference.flows.count)
+            precondition(result.workers.reduce(0) { $0 + $1.validNetwork } == validIP)
+            precondition(result.workers.reduce(0) { $0 + $1.validTransport } == validL4)
+            precondition(result.workers.reduce(0) { $0 + $1.datagrams } == reference.datagrams.count)
+            for (key, flow) in reference.flows {
+                precondition(result.flows[key]?.packets == flow.packets && result.flows[key]?.bytes == flow.bytes)
+            }
+            print("Workers \(result.workers.map(\.packets)), peak payload \(result.peakQueuedBytes) B")
+        }
+        try await check()
+        var latencies: [UInt64] = []
+        try await harness.measureAsync("Bounded", name, operations: count) {
+            let source = try reader()
+            let writer = try CaptureFileWriter(url: output, linkType: .ethernet, format: .pcap)
+            defer { source.close(); writer.close() }
+            let sink = MonitorSink()
+            let result = try await pipeline.run(source: source, writer: writer, transform: fingerprint,
+                                                consume: sink.count)
+            latencies += sink.latency
+            var total = sink.sum + result.bytes + result.flows.count
+            for w in result.workers { total += w.validNetwork + w.validTransport + w.innerLayers + w.events }
+            precondition(total == reference.total && result.packets == count)
+            return total
+        }
+        latencies.sort()
+        print("Batch p99 \(latencies[(latencies.count - 1) * 99 / 100]) ns")
+    }
+}
+
+/// One uninterrupted million-frame trace. Keep the same worker state and
+/// writer throughout each pass. Alternate order and compare complete files.
+private func sustainedReplay() async throws {
+    let count = 1_000_000
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let input = dir.appendingPathComponent("million.pcap")
+    let output = dir.appendingPathComponent("replay.pcap")
+    let generator = try CaptureFileWriter(url: input, linkType: .ethernet)
+    try Traffic.emit(count: count) { try generator.write($0) }
+    try generator.flush()
+    generator.close()
+    let data = try Data(contentsOf: input, options: .alwaysMapped)
+    print("Frames \(count), bytes \(data.count)")
+    var reference: Int?
+    for n in [0, 4, 4, 0] {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let total: Int
+        var detail = ""
+        if n == 0 {
+            let result = try analyze(Shard(data: data), check: false, output: output)
+            precondition(result.count == count)
+            total = result.total
+        } else {
+            var c = ParallelPipeline.Configuration()
+            c.workers = n
+            c.drainStreams = false
+            let source = try CaptureFileReader(data: data)
+            let writer = try CaptureFileWriter(url: output, linkType: .ethernet)
+            let sink = MonitorSink()
+            let report = try await ParallelPipeline(configuration: c).run(
+                source: source, writer: writer, transform: fingerprint, consume: sink.count)
+            writer.close()
+            source.close()
+            precondition(report.packets == count && report.workers.allSatisfy { $0.flowEvictions == 0 })
+            total = report.workers.reduce(sink.sum + report.bytes + report.flows.count) {
+                $0 + $1.validNetwork + $1.validTransport + $1.innerLayers + $1.events
+            }
+            let times = sink.latency.sorted()
+            detail = "p50 \(times[times.count / 2]) p99 \(times[(times.count - 1) * 99 / 100]) ns"
+            detail += " peakBytes \(report.peakQueuedBytes) waitNs \(report.blockedNanoseconds)"
+            detail += " flows \(report.flows.count) packets \(report.workers.map(\.packets))"
+        }
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        let written = try Data(contentsOf: output, options: .alwaysMapped)
+        precondition(data == written)
+        if let reference { precondition(reference == total) } else { reference = total }
+        print("Workers \(n) elapsedNs \(elapsed) \(detail)")
+    }
+}
+
+/// Only the benchmark recycles output. Retain the newest complete file
+/// per lane for an untimed, byte-for-byte check after final synchronization.
+private final class ReplayFiles: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: [URL: ContinuousArchive.Segment] = [:]
+    private let frames: Int
+    private let bytes: Int
+
+    init(frames: Int, bytes: Int) {
+        self.frames = frames
+        self.bytes = bytes
+    }
+
+    func completed(_ segment: ContinuousArchive.Segment) throws {
+        let size = try segment.url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        precondition(segment.packets % frames == 0 && size == 24 + segment.packets / frames * bytes)
+        precondition(UInt64(size!) == segment.bytes)
+        let old = lock.withLock { latest.updateValue(segment, forKey: segment.url.deletingLastPathComponent()) }
+        if let old { try FileManager.default.removeItem(at: old.url) }
+    }
+
+    func verify(_ input: Data) throws {
+        for segment in latest.values {
+            let handle = try FileHandle(forReadingFrom: segment.url)
+            defer { try? handle.close() }
+            let header = try handle.read(upToCount: 24)
+            precondition(header == input.prefix(24))
+            for _ in 0..<(segment.packets / frames) {
+                let pass = try handle.read(upToCount: bytes)
+                precondition(pass == input.dropFirst(24))
+            }
+        }
+    }
+}
+
+/// Repeat the original replay for a fixed time. Close and synchronize on
+/// each pass to bound disk usage. The million-frame test keeps state longer.
+private func soakReplay(_ arguments: [String]) async throws {
+    func number(_ flag: String, _ fallback: Int) -> Int {
+        guard let i = arguments.firstIndex(of: flag) else { return fallback }
+        guard i + 1 < arguments.count, let n = Int(arguments[i + 1]), n > 0 else {
+            preconditionFailure("Expected a positive integer after \(flag)")
+        }
+        return n
+    }
+    let seconds = number("--seconds", arguments.contains("--brief") ? 2 : 10)
+    precondition(seconds <= 86_400)
+    let frames = number("--frames", 20_000)
+    precondition(frames <= 1_000_000)
+    let data = CaptureFileWriter.encode(packets: Traffic.frames(count: frames), linkType: .ethernet, format: .pcap)
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: output) }
+    let continuous = arguments.contains("--continuous")
+    let reserve = arguments.contains("--preallocate")
+    let passes = number("--segment-passes", 32)
+    precondition(passes <= Int.max / (data.count - 24))
+    let ahead = number("--write-ahead", 0)
+    precondition(!continuous || (!arguments.contains("--analysis-only") && !arguments.contains("--serial-only")))
+    var directories: [URL] = []
+    defer { for directory in directories { try? FileManager.default.removeItem(at: directory) } }
+    if continuous {
+        var parents: [URL] = []
+        for i in arguments.indices where arguments[i] == "--destination" {
+            precondition(i + 1 < arguments.count)
+            parents.append(URL(fileURLWithPath: arguments[i + 1], isDirectory: true))
+        }
+        if parents.isEmpty { parents = [FileManager.default.temporaryDirectory] }
+        for parent in parents {
+            let child = parent.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+            directories.append(child)
+        }
+    }
+    let archive: URL? = arguments.contains("--analysis-only") ? nil : output
+    print("Synchronized archive \(archive != nil)")
+    let expected = try analyze(Shard(data: data), check: false, output: archive)
+    var c = ParallelPipeline.Configuration()
+    c.workers = number("--workers", c.workers)
+    c.batchSize = number("--batch", c.batchSize)
+    c.inFlight = number("--depth", c.inFlight)
+    c.adaptive = !arguments.contains("--static")
+    print("Frames \(frames) workers \(c.workers) batch \(c.batchSize) depth \(c.inFlight) adaptive \(c.adaptive)")
+    c.drainStreams = false
+    let pipeline = try ParallelPipeline(configuration: c)
+    let modes = continuous ? [true] : arguments.contains("--serial-only") ? [false] : arguments.contains("--workers-only") ? [true] : [false, true]
+    for parallel in modes {
+        let profilePath = arguments.firstIndex(of: "--queue-profile").map { index in
+            precondition(continuous && index + 1 < arguments.count)
+            return URL(fileURLWithPath: arguments[index + 1])
+        }
+        let profiler = profilePath.map { _ in QueueProfiler() }
+        let files = ReplayFiles(frames: frames, bytes: data.count - 24)
+        let session = continuous ? try ContinuousArchive(directories: directories, linkType: .ethernet,
+            targetBytes: (data.count - 24) * passes, preallocate: reserve, writeAheadBatches: ahead,
+            prepareNext: arguments.contains("--prepare-next"), coalesceBatches: number("--coalesce", 1),
+            slidingWindow: arguments.contains("--sliding"), uncached: arguments.contains("--nocache"),
+            didClose: files.completed) : nil
+        var finished = false
+        defer { if !finished { _ = try? session?.finish() } }
+        var queueNs: UInt64 = 0, writeNs: UInt64 = 0, syncNs: UInt64 = 0, openNs: UInt64 = 0
+        var writes = 0, syncs = 0
+        var admit: UInt64 = 0, retire: UInt64 = 0, stall: UInt64 = 0, finalize: UInt64 = 0
+        var laneNs = Array(repeating: UInt64(0), count: c.workers)
+        var packets = Array(repeating: 0, count: c.workers)
+        var longest: UInt64 = 0
+        var drainNs: UInt64 = 0
+        let start = DispatchTime.now().uptimeNanoseconds
+        var elapsed: UInt64 = 0
+        var read = 0, runs = 0, latencies: [UInt64] = []
+        var last: UInt64 = 0, previous = 0
+        var windows: [Int] = []
+        while elapsed < UInt64(seconds) * 1_000_000_000 {
+            if parallel {
+                let source = try CaptureFileReader(data: data)
+                let opening = DispatchTime.now().uptimeNanoseconds
+                let writer = continuous ? nil : try archive.map { try CaptureFileWriter(url: $0, linkType: .ethernet) }
+                if writer != nil { openNs += DispatchTime.now().uptimeNanoseconds - opening }
+                let sink = MonitorSink()
+                let result = try await pipeline.run(source: source, writer: writer, continuous: session, profiler: profiler,
+                                                    transform: fingerprint, consume: sink.count)
+                writer?.close()
+                if let stats = writer?.storageStats {
+                    writeNs += stats.writeNs
+                    syncNs += stats.syncNs
+                    writes += stats.writes
+                    syncs += stats.syncs
+                    queueNs += result.archiveQueueNs
+                }
+                source.close()
+                admit += result.admissionNs
+                retire += result.retireNs
+                stall += result.archiveStallNs
+                finalize += result.finalizeNs
+                var peak: UInt64 = 0
+                for (index, worker) in result.workers.enumerated() {
+                    laneNs[index] += worker.analysisNanoseconds
+                    packets[index] += worker.packets
+                    peak = max(peak, worker.analysisNanoseconds)
+                }
+                longest += peak
+                latencies += sink.latency
+                let total = result.workers.reduce(sink.sum + result.bytes + result.flows.count) {
+                    $0 + $1.validNetwork + $1.validTransport + $1.innerLayers + $1.events
+                }
+                precondition(total == expected.total)
+                read += result.packets
+            } else {
+                let result = try analyze(Shard(data: data), check: false, output: archive)
+                precondition(result.total == expected.total)
+                read += result.count
+            }
+            runs += 1
+            elapsed = DispatchTime.now().uptimeNanoseconds - start
+            if elapsed - last >= 1_000_000_000 {
+                windows.append(Int(Double(read - previous) * 1e9 / Double(elapsed - last)))
+                last = elapsed
+                previous = read
+            }
+        }
+        if let session {
+            let drain = DispatchTime.now().uptimeNanoseconds
+            let stats = try session.finish()
+            drainNs = DispatchTime.now().uptimeNanoseconds - drain
+            elapsed = DispatchTime.now().uptimeNanoseconds - start
+            finished = true
+            precondition(stats.packets == read && stats.bytes == UInt64(runs * (data.count - 24) + 24 * stats.segments))
+            queueNs = stats.queueNs
+            writeNs = stats.writeNs
+            syncNs = stats.syncNs
+            openNs = stats.openNs
+            writes = stats.writes
+            syncs = stats.syncs
+            print("Segments \(stats.segments) bytes \(stats.bytes) batches \(stats.batches) reservations \(stats.reservations) reserveNs \(stats.reserveNs) callbackNs \(stats.callbackNs) openWaitNs \(stats.openWaitNs)")
+            try files.verify(data)
+            if let profiler, let profilePath {
+                let trace = try profiler.snapshot(start: start, elapsed: elapsed, workers: c.workers)
+                precondition(trace.workerBusy == laneNs)
+                precondition(trace.windows.reduce(0) { $0 + $1.receipt } == stall)
+                precondition(trace.windows.reduce(0) { $0 + $1.packets } == read)
+                try JSONEncoder().encode(trace).write(to: profilePath, options: .atomic)
+            }
+        }
+        if parallel && archive != nil {
+            print("Storage queueNs \(queueNs) writeNs \(writeNs) syncNs \(syncNs) openNs \(openNs) writes \(writes) syncs \(syncs)")
+        }
+        if parallel {
+            print("Timing admissionNs \(admit) retireNs \(retire) archiveStallNs \(stall) finalizeNs \(finalize) drainNs \(drainNs) longestNs \(longest)")
+            print("Worker ns \(laneNs) packets \(packets)")
+        }
+        print("Complete windows PPS \(windows)")
+        if !continuous, let archive {
+            let actual = try Data(contentsOf: archive)
+            precondition(actual == data)
+        }
+        precondition(read == runs * frames)
+        latencies.sort()
+        let p99 = latencies.isEmpty ? 0 : latencies[(latencies.count - 1) * 99 / 100]
+        print("Parallel \(parallel) elapsedNs \(elapsed) packets \(read) missing \(runs * frames - read) batchP99Ns \(p99)")
+    }
+}

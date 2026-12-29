@@ -100,7 +100,7 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
     /// memory stays valid for each call of `body`: `bytes` keeps the buffer
     /// alive even if `body` closes the reader.
     func forEachBorrowedPacketSynchronously(
-        maxCount: Int, _ body: (borrowing BorrowedPacketView) throws -> Void
+        maxCount: Int, includeBacking: Bool = true, _ body: (borrowing BorrowedPacketView) throws -> Void
     ) rethrows -> Int {
         lock.lock()
         defer { lock.unlock() }
@@ -116,14 +116,46 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
             }
             while count < limit, let record = cursor?.nextRecord() {
                 count += 1
-                let view = BorrowedPacketView(
-                    buffer: UnsafeBufferPointer(
-                        rebasing: buffer[record.offset..<(record.offset + record.length)]),
-                    backing: bytes[(base + record.offset)..<(base + record.offset + record.length)],
-                    info: record.info, linkType: record.linkType)
-                try body(view)
+                let slice = UnsafeBufferPointer(rebasing: buffer[record.offset..<(record.offset + record.length)])
+                if includeBacking {
+                    try body(BorrowedPacketView(
+                        buffer: slice, backing: bytes[(base + record.offset)..<(base + record.offset + record.length)],
+                        info: record.info, linkType: record.linkType))
+                } else {
+                    try body(BorrowedPacketView(buffer: slice, info: record.info, linkType: record.linkType))
+                }
             }
             return count
+        }
+    }
+
+    /// A nil result leaves the cursor untouched for the generic reader.
+    /// Callback offsets are relative to the returned slice. A rejected
+    /// packet consumes its cursor position but is excluded from the slice.
+    func takeClassic(maxCount: Int, precision: TimestampPrecision,
+                     _ body: (borrowing BorrowedPacketView, Int) -> Bool) -> (Data, Bool)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped, returned.isEmpty, cursor?.matchesClassic(precision) == true,
+              let bytes = cursor?.data else { return nil }
+        return bytes.withUnsafeBytes { raw in
+            let buffer = raw.bindMemory(to: UInt8.self)
+            var start = 0, end = 0, canonical = true
+            for i in 0..<maxCount {
+                guard let record = cursor?.nextRecord() else { break }
+                let header = record.offset - 16
+                if i == 0 { start = header; end = header }
+                let next = record.offset + record.length
+                let view = BorrowedPacketView(buffer: .init(rebasing: buffer[record.offset..<next]),
+                                              info: record.info, linkType: record.linkType)
+                guard body(view, record.offset - start) else { break }
+                let ticks = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: header + 4, as: UInt32.self))
+                // The ordinary encoder normalizes malformed timestamps and lengths.
+                if ticks >= precision.ticksPerSecond || record.info.originalLength < record.length ||
+                    header != end { canonical = false }
+                end = next
+            }
+            return (bytes[(bytes.startIndex + start)..<(bytes.startIndex + end)], canonical)
         }
     }
 

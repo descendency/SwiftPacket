@@ -622,3 +622,66 @@ private func pcapBatchCallback(
             linkType: collector.linkType
         ))
 }
+
+/// Native dispatch is reserved for nonthrowing batch consumers. The normal
+/// throwing API must stop immediately on error and keeps its single-read loop.
+package protocol NativeBatchSource: PacketSource {
+    func dispatchBatch<S: Sendable>(
+        limit: Int, state: inout S,
+        _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout S) -> Void
+    ) async throws -> Int
+}
+
+private final class NativeContext {
+    let accept: (pcap_pkthdr, UnsafePointer<UInt8>) -> Void
+    var count = 0
+    init(_ accept: @escaping (pcap_pkthdr, UnsafePointer<UInt8>) -> Void) { self.accept = accept }
+}
+
+private func nativeCallback(
+    user: UnsafeMutablePointer<UInt8>?, header: UnsafePointer<pcap_pkthdr>?, data: UnsafePointer<UInt8>?
+) {
+    guard let user, let header, let data else { return }
+    let context = Unmanaged<NativeContext>.fromOpaque(user).takeUnretainedValue()
+    context.accept(header.pointee, data)
+    context.count += 1
+}
+
+extension PcapEngine {
+    func dispatchBatch<S: Sendable>(
+        limit: Int, state: inout S,
+        _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout S) -> Void
+    ) async throws -> Int {
+        try await BorrowedBatch.run(on: queue.dispatchQueue, state: &state, onCancel: stopHandler) { [self] state in
+            while !shouldStop {
+                if !returned.isEmpty {
+                    return try readBorrowedBatch(maxCount: limit, state: &state, body)
+                }
+                try throwPendingError()
+                // pcap_dispatch invokes the callback synchronously on the
+                // handle's private queue. Neither pointer escapes this scope.
+                let (status, count) = withUnsafeMutablePointer(to: &state) { ptr in
+                    let context = NativeContext { [self] header, data in
+                        let info = CaptureInfo(header, nanosecondPrecision: nanosecondTimestamps, isSavefile: !isLive)
+                        let view = BorrowedPacketView(buffer: .init(start: data, count: Int(header.caplen)),
+                                                      info: info, linkType: _linkType)
+                        body(view, &ptr.pointee)
+                    }
+                    let status = withExtendedLifetime(context) {
+                        let user = Unmanaged.passUnretained(context).toOpaque().assumingMemoryBound(to: UInt8.self)
+                        return pcap_dispatch(handle, Int32(clamping: max(1, limit)), nativeCallback, user)
+                    }
+                    return (status, context.count)
+                }
+                if status < 0 && status != -2 {
+                    let error = readError(status)
+                    if count == 0 { throw error }
+                    pendingError = error
+                }
+                if count > 0 || !isLive || status == -2 { return count }
+                if try !idle() { break }
+            }
+            return 0
+        }
+    }
+}

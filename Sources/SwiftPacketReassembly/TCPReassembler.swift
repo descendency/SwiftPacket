@@ -346,6 +346,12 @@ extension TCPReassembler {
         /// The number of half-streams currently tracked.
         public var streamCount: Int { streams.count }
 
+        mutating func reserveCapacity(_ count: Int) {
+            let limit = min(count, configuration.maximumStreams)
+            streams.reserveCapacity(limit)
+            closed.reserveCapacity(limit)
+        }
+
         // MARK: Public entry points
 
         /// Processes one packet, appending any deliveries it made possible to

@@ -148,6 +148,11 @@ extension StreamAssembler {
         /// The protocols being recovered, and their limits.
         public let configuration: Configuration
         private var tcp: TCPReassembler.Engine
+
+        package mutating func reserveTCP(_ count: Int) {
+            tcp.reserveCapacity(count)
+        }
+
         private var clock: ReassemblyClock
         private var http: HTTPStreamAssembler.Engine?
         private var tls: TLSStreamAssembler.Engine?

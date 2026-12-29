@@ -81,3 +81,12 @@ public final class PcapFileReader: ClosablePacketSource, FilterablePacketSource,
         engine.close()
     }
 }
+
+extension PcapFileReader: NativeBatchSource {
+    package func dispatchBatch<S: Sendable>(
+        limit: Int, state: inout S,
+        _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout S) -> Void
+    ) async throws -> Int {
+        try await engine.dispatchBatch(limit: limit, state: &state, body)
+    }
+}

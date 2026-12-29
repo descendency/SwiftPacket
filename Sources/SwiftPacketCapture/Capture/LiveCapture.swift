@@ -176,3 +176,12 @@ func activationError(status: Int32, handle: OpaquePointer) -> PcapError {
         text.isEmpty ? (pcap_statustostr(status).map { String(cString: $0) } ?? "pcap_activate failed") : text
     return PcapError(kind: PcapError.Kind(pcapStatus: status), message: message, code: status)
 }
+
+extension LiveCapture: NativeBatchSource {
+    package func dispatchBatch<S: Sendable>(
+        limit: Int, state: inout S,
+        _ body: @escaping @Sendable (borrowing BorrowedPacketView, inout S) -> Void
+    ) async throws -> Int {
+        try await engine.dispatchBatch(limit: limit, state: &state, body)
+    }
+}

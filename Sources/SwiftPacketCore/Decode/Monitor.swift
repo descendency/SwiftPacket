@@ -1,0 +1,72 @@
+import Foundation
+
+/// Lightweight routing before a worker owns the decoded stack. The hash
+/// deliberately excludes ports so later fragments follow the first packet.
+package enum MonitorRoute {
+    @inline(__always)
+    static func mix(_ a: UInt64, _ b: UInt64) -> UInt64 {
+        let low = min(a, b), high = max(a, b)
+        let x = low &* 0x9e3779b97f4a7c15 &+ high &* 0xd6e8feb86659fd93
+        return (x ^ (x >> 29)) &* 0xbf58476d1ce4e5b9
+    }
+
+    @inline(__always)
+    static func address(_ high: UInt64, _ low: UInt64) -> UInt64 {
+        high &* 0x94d049bb133111eb ^ low
+    }
+
+    // Match the standard decoder for tunnels, unusual link types, extensions,
+    // and short frames instead of guessing the location of an inner header.
+    package static func hash(_ view: borrowing BorrowedPacketView, scratch: inout DecodedStack) -> UInt64 {
+        if view.linkType == .ethernet, let hash = view.withUnsafeBytes(ethernet) { return hash }
+        defer { scratch.reset() }
+        decoder.decode(view, into: &scratch)
+        // A first fragment can expose a tunneled inner packet while later
+        // fragments only expose the outer IP header. Follow the fragment key.
+        if let ip = scratch.outerIPv4, ip.isFragment {
+            return mix(UInt64(ip.sourceAddress.rawValue), UInt64(ip.destinationAddress.rawValue))
+        }
+        if let ip = scratch.outerIPv6, let fragment = scratch.layerTypes.firstIndex(of: .ipv6Fragment),
+           scratch.layerTypes[..<fragment].filter({ $0 == .ipv6 || $0 == .ipv4 }).count == 1 {
+            return mix(address(ip.sourceAddress.high, ip.sourceAddress.low),
+                       address(ip.destinationAddress.high, ip.destinationAddress.low))
+        }
+        return scratch.connectionKey?.monitorHash ?? 0
+    }
+
+    private static let decoder = StackDecoder(registry: .standard.selectingApplications(.none))
+
+    private static func ethernet(_ raw: UnsafeRawBufferPointer) -> UInt64? {
+        guard raw.count >= 34 else { return nil }
+        let type = UInt16(bigEndian: raw.loadUnaligned(fromByteOffset: 12, as: UInt16.self))
+        let transport: Int
+        let proto: UInt8
+        let hash: UInt64
+        switch type {
+        case 0x0800:
+            guard raw[14] == 0x45 else { return nil }
+            proto = raw[23]
+            transport = 34
+            hash = mix(UInt64(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: 26, as: UInt32.self))),
+                       UInt64(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: 30, as: UInt32.self))))
+        case 0x86dd:
+            guard raw.count >= 54, raw[14] >> 4 == 6 else { return nil }
+            proto = raw[20]
+            transport = 54
+            func word(_ offset: Int) -> UInt64 {
+                UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+            }
+            hash = mix(address(word(22), word(30)), address(word(38), word(46)))
+        default: return nil
+        }
+        if proto == 6 { return hash }
+        guard proto == 17, raw.count >= transport + 8 else { return nil }
+        // The standard UDP registry can unwrap encapsulations.
+        let sp = UInt16(bigEndian: raw.loadUnaligned(fromByteOffset: transport, as: UInt16.self))
+        let dp = UInt16(bigEndian: raw.loadUnaligned(fromByteOffset: transport + 2, as: UInt16.self))
+        switch (sp, dp) {
+        case (53, _), (_, 53), (443, _), (_, 443): return hash
+        default: return nil
+        }
+    }
+}

@@ -1,5 +1,5 @@
-// The `SwiftPacket` umbrella module. It contains no packet code of its own:
-// it re-exports the focused modules so `import SwiftPacket` gives exactly the
+// The `SwiftPacket` umbrella module adds the bounded parallel monitor and
+// re-exports the focused modules so `import SwiftPacket` gives exactly the
 // API the single-target library used to. Depend on a focused product instead
 // to pull in less:
 //
