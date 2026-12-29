@@ -135,12 +135,34 @@ struct PcapErrorKindTests {
         #expect(Self.kind { _ = try engine.statistics() } == .handleClosed)
     }
 
+    @Test("activation preserves libpcap status and only specializes generic BPF denials on Darwin")
+    func activationStatus() throws {
+        let handle = try #require(pcap_open_dead(DLT_EN10MB, 65535))
+        defer { pcap_close(handle) }
+        for value in [EPERM, EACCES] {
+            let denied = activationError(status: PCAP_ERROR, handle: handle, activationErrno: value)
+            #if canImport(Darwin)
+                #expect(denied.kind == .permissionDenied)
+            #else
+                #expect(denied.kind == .other)
+            #endif
+            #expect(denied.code == PCAP_ERROR)
+            #expect(!denied.message.isEmpty)
+            let specific = activationError(status: PCAP_ERROR_NO_SUCH_DEVICE, handle: handle, activationErrno: value)
+            #expect(specific.kind == .noSuchDevice)
+            #expect(specific.code == PCAP_ERROR_NO_SUCH_DEVICE)
+        }
+        for value: Int32 in [0, EIO] {
+            #expect(activationError(status: PCAP_ERROR, handle: handle, activationErrno: value).kind == .other)
+        }
+    }
+
     @Test("a nonexistent interface reports libpcap's kind, not a string")
     func nonexistentInterface() {
         // Without root, macOS's libpcap fails opening a BPF device before it
         // looks at the name (permissionDenied); with access to /dev/bpf* it
         // reports noSuchDevice. Either way the kind is specific.
-        let kind = Self.kind { _ = try LiveCapture(interface: "swiftpacket-nonexistent0") }
+        let kind = Self.kind { _ = try LiveCapture(interface: "spmissing999") }
         #expect(kind == .noSuchDevice || kind == .permissionDenied, "got \(String(describing: kind))")
     }
 
@@ -157,7 +179,7 @@ struct PcapErrorKindTests {
             // An interface that does not exist: had validation not run first,
             // libpcap would report a different kind.
             #expect(
-                Self.kind { _ = try LiveCapture(interface: "swiftpacket-nonexistent0", config: config) }
+                Self.kind { _ = try LiveCapture(interface: "spmissing999", config: config) }
                     == .invalidConfiguration)
         }
         #expect(Self.kind { try CaptureConfig.default.validate() } == nil)

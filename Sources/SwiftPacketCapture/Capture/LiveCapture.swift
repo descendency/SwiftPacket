@@ -2,6 +2,10 @@ import Cpcap
 import Foundation
 import SwiftPacketCore
 
+#if canImport(Darwin)
+    import Darwin
+#endif
+
 /// Packet direction filter for ``LiveCapture/setDirection(_:)``.
 public enum CaptureDirection: Sendable, Hashable {
     /// Capture both incoming and outgoing packets (the default).
@@ -155,9 +159,18 @@ public final class LiveCapture: ClosablePacketSource, FilterablePacketSource,
             pcap_set_tstamp_type(handle, source.rawValue)
         }
 
-        let status = pcap_activate(handle)
+        // Darwin libpcap can report a denied BPF open as PCAP_ERROR.
+        // Clear stale errno and sample it before asking libpcap for text.
+        #if canImport(Darwin)
+            errno = 0
+            let status = pcap_activate(handle)
+            let activationErrno = errno
+        #else
+            let status = pcap_activate(handle)
+            let activationErrno: Int32 = 0
+        #endif
         if status < 0 {
-            let error = activationError(status: status, handle: handle)
+            let error = activationError(status: status, handle: handle, activationErrno: activationErrno)
             pcap_close(handle)
             throw error
         }
@@ -170,11 +183,17 @@ public final class LiveCapture: ClosablePacketSource, FilterablePacketSource,
 /// it set one (`PCAP_ERROR`, `PCAP_ERROR_NO_SUCH_DEVICE`, and
 /// `PCAP_ERROR_PERM_DENIED` usually come with detail); otherwise the status
 /// string.
-func activationError(status: Int32, handle: OpaquePointer) -> PcapError {
+func activationError(status: Int32, handle: OpaquePointer, activationErrno: Int32) -> PcapError {
     let text = pcap_geterr(handle).map { String(cString: $0) } ?? ""
     let message =
         text.isEmpty ? (pcap_statustostr(status).map { String(cString: $0) } ?? "pcap_activate failed") : text
-    return PcapError(kind: PcapError.Kind(pcapStatus: status), message: message, code: status)
+    var kind = PcapError.Kind(pcapStatus: status)
+    #if canImport(Darwin)
+        if status == PCAP_ERROR && (activationErrno == EPERM || activationErrno == EACCES) {
+            kind = .permissionDenied
+        }
+    #endif
+    return PcapError(kind: kind, message: message, code: status)
 }
 
 extension LiveCapture: NativeBatchSource {
