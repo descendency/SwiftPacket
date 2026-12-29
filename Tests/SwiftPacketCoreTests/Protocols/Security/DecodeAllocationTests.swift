@@ -45,7 +45,9 @@ struct DecodeAllocationTests {
     @Test("Both QUIC extension codes retain raw values beyond borrowed input", arguments: [UInt16(57), 0xFFA5])
     func borrowedParameters(code: UInt16) throws {
         let long = Array(UInt8(0)..<32)
-        let payload = [0, 32] + long + Array(repeating: [UInt8(1), 1, 7], count: 32).flatMap { $0 }
+        var payload: [UInt8] = [0, 32]
+        payload.append(contentsOf: long)
+        for _ in 0..<32 { payload.append(contentsOf: [1, 1, 7]) }
         var bytes = Array(TLSFixtures.clientHello(extensions: TLSFixtures.ext(code, payload)))
         let decoded = bytes.withUnsafeMutableBytes { buffer in
             TLSClientHello.parse(Data(bytesNoCopy: buffer.baseAddress!, count: buffer.count, deallocator: .none))?
