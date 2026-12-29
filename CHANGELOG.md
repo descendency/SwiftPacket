@@ -4,7 +4,11 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.6.0] — 2026-12-29
+
+SwiftPacket now supports parallel packet analysis with ordered event delivery.
+Use the `SwiftPacket` product for the new pipeline, archive and profiler APIs.
+Existing serial readers and reassembly engines remain available.
 
 ### Added
 

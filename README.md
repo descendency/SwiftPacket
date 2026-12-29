@@ -4,7 +4,7 @@ A packet capture, decoding, and serialization library for macOS and Linux,
 written in idiomatic Swift 6. Spiritually a Swift analogue of Google's
 [GoPacket](https://github.com/google/gopacket).
 
-> **Version 0.5.6** — a complete, tested capture → decode → serialize → filter
+> **Version 0.6.0** — a complete, tested capture → decode → serialize → filter
 > pipeline with GoPacket-class protocol breadth, QUIC/DTLS/HTTP2/TLS decryption,
 > JA4-family fingerprints, zero-copy capture & fast-path decoding, on macOS 13+
 > and Linux (Swift 6 toolchain + libpcap).
@@ -15,7 +15,7 @@ Add SwiftPacket to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/descendency/SwiftPacket.git", from: "0.5.6")
+    .package(url: "https://github.com/descendency/SwiftPacket.git", from: "0.6.0")
 ]
 ```
 
@@ -27,7 +27,7 @@ To pull in less, depend on one of the focused products instead:
 
 | Product | Contents | Needs libpcap |
 |---|---|---|
-| `SwiftPacket` | Core, capture and reassembly, plus `ParallelPipeline`, `ContinuousArchive` and `QueueProfiler` on the development branch | yes |
+| `SwiftPacket` | Core, capture and reassembly, plus `ParallelPipeline`, `ContinuousArchive` and `QueueProfiler` | yes |
 | `SwiftPacketCore` | Byte readers/writers, addresses, `Packet` / `Layer` / `DecoderRegistry` / `StackDecoder`, every protocol decoder, serialization and checksums, fingerprints, TLS/QUIC decryption, `LinkType`, `CaptureInfo` / `CapturedPacket`, `PacketSource` / `PacketSequence`, and the pure-Swift pcap/pcapng `CaptureFileReader` / `CaptureFileWriter` | **no** (no C dependencies at all) |
 | `SwiftPacketCapture` | `LiveCapture`, `AFPacketCapture` (Linux), libpcap-backed `PcapFileReader` / `PcapFileWriter`, `BPFProgram` / `MultiLinkBPFProgram`, `Devices` / `Interface`, `CaptureConfig`, `CaptureStatistics`, `PcapError` | yes |
 | `SwiftPacketReassembly` | `IPDefragmenter`, `TCPReassembler`, `TCPConnectionAssembler`, `TLSStreamAssembler`, `HTTPStreamAssembler`, `SSHStreamAssembler`, `StreamAssembler` (actors, each with a synchronous `.Engine`) | no |
@@ -55,11 +55,10 @@ swift run dump-pcap capture.pcap "udp port 53"
 sudo swift run live-dump en0 "tcp port 443"
 ```
 
-## Parallel monitoring (unreleased)
+## Parallel monitoring
 
-Use the `SwiftPacket` product from this checkout for parallel processing.
-The 0.5.6 release above predates these APIs. The serial readers and engines
-remain available.
+Use the `SwiftPacket` product with version 0.6.0 or later for parallel processing.
+The serial readers and engines remain available.
 
 ```swift
 import SwiftPacket
