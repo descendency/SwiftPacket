@@ -249,7 +249,7 @@ extension LayerType {
     /// Every built-in layer type, in id order (ids `0...highestBuiltInID`).
     /// `LayerTypeIdentityTests` checks this list against the source: every
     /// `LayerType(builtIn:…)` declaration must appear here exactly once.
-    static let allBuiltIn: [LayerType] = [
+    public static let allBuiltIn: [LayerType] = [
         .payload, .decodeFailure, .ethernet, .loopback, .ipv4, .ipv6, .arp, .tcp, .udp, .icmpv4,
         .icmpv6, .dns, .rawIP, .tls, .vlan, .mpls, .llc, .stp, .lldp, .eapol, .linuxSLL, .pflog,
         .gre, .vxlan, .etherIP, .erspan, .pppoe, .ppp, .igmp, .esp, .ah, .sctp, .udpLite, .vrrp,

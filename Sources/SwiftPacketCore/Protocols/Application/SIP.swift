@@ -85,3 +85,12 @@ public struct SIPDecoder: LayerDecoder {
         return DecodeResult(layer: layer, next: .done)
     }
 }
+
+// MARK: - Serialization
+
+/// Replay the decoded layer bytes without synthesizing fields or changing record contents.
+extension SIP: SerializableLayer {
+    public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
+        buffer.prepend(layerContents)
+    }
+}

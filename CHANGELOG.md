@@ -4,6 +4,15 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- Serialize decoded TLS, DTLS, QUIC, SIP, NetFlow, sFlow and Linux SLL2 layers
+  by replaying their captured bytes.
+- Keep bytes after the last complete TLS or DTLS record as a `Payload` layer
+  so a packet can be rebuilt without loss.
+- Stop reading the HTTP/2 connection preface as an HTTP/1 request.
+- Make `LayerType.allBuiltIn` public.
+
 ## [0.7.0] — 2026-12-29
 
 - Expose the symmetric, fragment-aware MonitorRoute hash for captured packets

@@ -5,6 +5,16 @@ import SwiftPacketTestSupport
 
 @Suite("HTTP/1.x framing")
 struct HTTPTests {
+    @Test("the HTTP/2 preface never emits an HTTP/1 request")
+    func connectionPreface() {
+        for length in [18, 24] {
+            guard case .notHTTP = HTTPFramer.parse(Data(HTTP2.connectionPreface.prefix(length))) else {
+                Issue.record("HTTP/2 mistaken for HTTP/1")
+                return
+            }
+        }
+    }
+
     @Test("an HTTP request frames its method, target, and Content-Length body")
     func httpRequest() {
         let raw = "POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello"

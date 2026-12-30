@@ -133,3 +133,10 @@ extension LinuxSLL: SerializableLayer {
         buffer.prepend(layerContents)
     }
 }
+
+/// Replay the decoded layer bytes without synthesizing fields or changing record contents.
+extension LinuxSLL2: SerializableLayer {
+    public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
+        buffer.prepend(layerContents)
+    }
+}

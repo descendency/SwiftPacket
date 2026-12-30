@@ -509,6 +509,8 @@ public enum HTTPFramer {
             guard status >= 100 else { return nil }
             return .response(version: text(first), statusCode: status, reason: text(third))
         }
+        // The HTTP/2 connection preface starts with a complete header block.
+        if line.count == 14, bytes[line].elementsEqual("PRI * HTTP/2.0".utf8) { return nil }
         // Request: METHOD TARGET VERSION
         guard isHTTPVersion(bytes, third), !first.isEmpty, !second.isEmpty,
             bytes[first].allSatisfy(isTokenByte)
