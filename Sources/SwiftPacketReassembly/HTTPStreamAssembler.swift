@@ -681,27 +681,16 @@ extension HTTPStreamAssembler.Engine.StreamState {
                 }
 
             case .chunkedSize(let message, let body, let observed, let truncated):
-                let limit = HTTPChunkFramer.maximumSizeLineBytes
-                guard let crlf = Self.findCRLF(in: window.prefix(limit)) else {
-                    if window.count >= limit {
-                        phase = .ignored
-                        window = Data()
-                    }
-                    return
-                }
-                let line = String(
-                    decoding: window[window.startIndex..<(window.startIndex + crlf)],
-                    as: UTF8.self)
-                window.removeFirst(crlf + 2)
-                let sizeToken = line.split(separator: ";", maxSplits: 1).first?
-                    .trimmingCharacters(in: .whitespaces) ?? ""
-                guard !sizeToken.isEmpty,
-                    sizeToken.allSatisfy({ $0.isASCII && $0.isHexDigit }),
-                    let chunkSize = Int(sizeToken, radix: 16)
-                else {
+                let chunkSize: Int
+                switch HTTPChunkFramer.parseSizeLine(window) {
+                case .incomplete: return
+                case .malformed:
                     phase = .ignored
                     window = Data()
                     return
+                case let .size(size, length):
+                    chunkSize = size
+                    window.removeFirst(length)
                 }
                 if chunkSize == 0 {
                     phase = .chunkedTrailers(
@@ -795,15 +784,6 @@ extension HTTPStreamAssembler.Engine.StreamState {
                 return
             }
         }
-    }
-
-    private static func findCRLF(in data: Data) -> Int? {
-        guard data.count >= 2 else { return nil }
-        let base = data.startIndex
-        for offset in 0...(data.count - 2) {
-            if data[base + offset] == 0x0D && data[base + offset + 1] == 0x0A { return offset }
-        }
-        return nil
     }
 
     private static func findDoubleCRLF(in data: Data, from start: Int) -> Int? {

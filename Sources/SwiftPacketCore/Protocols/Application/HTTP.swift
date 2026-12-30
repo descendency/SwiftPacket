@@ -166,20 +166,20 @@ public enum HTTPFramer {
 
     /// How far the search for the end of a head has got, so that a head which
     /// arrives in many pieces is not searched from the start for each piece.
-    package struct HeadProgress: Sendable {
+    public struct HeadProgress: Sendable {
         /// The offset of the start line's line feed, once it has been seen and
         /// the start line accepted.
         fileprivate var firstLineFeed: Int?
         /// No line feed before this offset is the one being looked for.
         fileprivate var searched = 0
 
-        package init() {}
+        public init() {}
     }
 
     /// Like ``parse(_:)``, continuing after an earlier `.incomplete` result for
     /// a prefix of `data`. Start over with a new `progress` after any other
     /// result.
-    package static func parse(_ data: Data, resuming progress: inout HeadProgress) -> HTTPParseResult {
+    public static func parse(_ data: Data, resuming progress: inout HeadProgress) -> HTTPParseResult {
         guard !data.isEmpty else { return .incomplete }
         return data.withUnsafeBytes { parse($0, resuming: &progress) }
     }
@@ -187,9 +187,15 @@ public enum HTTPFramer {
     /// Whether a message head can begin with `byte`.
     package static func canBegin(with byte: UInt8) -> Bool { isTokenByte(byte) }
 
-    private static func parse(
+    /// Parse a borrowed contiguous prefix without copying the accumulated
+    /// input. Extend the same prefix after an incomplete result. Reset
+    /// progress before parsing another message. No pointer is retained.
+    public static func parse(
         _ bytes: UnsafeRawBufferPointer, resuming progress: inout HeadProgress
     ) -> HTTPParseResult {
+        if bytes.count < progress.searched || (progress.firstLineFeed ?? -1) >= bytes.count {
+            progress = HeadProgress()
+        }
         let scanLimit = min(bytes.count, maximumHeaderBytes)
         let incomplete: HTTPParseResult = bytes.count >= maximumHeaderBytes ? .notHTTP : .incomplete
 
@@ -573,13 +579,19 @@ public enum HTTPChunkFramer {
     /// Maximum length of a single chunk-size line (`<hex>[;ext]\r\n`).
     public static let maximumSizeLineBytes = 4_096
 
-    /// Parses one chunk (or the final `0`-length chunk and its trailers) from
-    /// the start of `data`.
-    public static func parseChunk(
-        _ data: Data,
-        maximumChunkSize: Int = 64 * 1024 * 1024,
-        maximumTrailerBytes: Int = 16_384
-    ) -> HTTPChunkResult {
+    public enum SizeLine: Sendable, Equatable {
+        case incomplete
+        case malformed
+        /// Body byte count and bytes consumed through the line's CRLF.
+        case size(Int, lineLength: Int)
+    }
+
+    /// Validate a size line without waiting for its body. Streaming consumers
+    /// can limit retained bytes separately from the size declared on the wire.
+    @inlinable
+    public static func parseSizeLine<Bytes: RandomAccessCollection>(
+        _ data: Bytes, maximumChunkSize: Int = .max
+    ) -> SizeLine where Bytes.Element == UInt8, Bytes.Index == Int {
         guard !data.isEmpty else { return .incomplete }
         let base = data.startIndex
         let count = data.count
@@ -647,7 +659,26 @@ public enum HTTPChunkFramer {
             return .malformed
         }
 
-        let bodyStartOffset = lineEnd + 2
+        return .size(chunkSize, lineLength: lineEnd + 2)
+    }
+
+    /// Parses one chunk (or the final `0`-length chunk and its trailers) from
+    /// the start of `data`.
+    public static func parseChunk(
+        _ data: Data,
+        maximumChunkSize: Int = 64 * 1024 * 1024,
+        maximumTrailerBytes: Int = 16_384
+    ) -> HTTPChunkResult {
+        let base = data.startIndex
+        let count = data.count
+        let chunkSize: Int, bodyStartOffset: Int
+        switch parseSizeLine(data, maximumChunkSize: maximumChunkSize) {
+        case .incomplete: return .incomplete
+        case .malformed: return .malformed
+        case let .size(size, length):
+            chunkSize = size
+            bodyStartOffset = length
+        }
         if chunkSize > 0 {
             let (bodyEndOffset, o1) = bodyStartOffset.addingReportingOverflow(chunkSize)
             if o1 { return .malformed }

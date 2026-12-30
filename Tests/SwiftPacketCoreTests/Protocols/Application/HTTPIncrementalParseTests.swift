@@ -44,4 +44,15 @@ struct HTTPIncrementalParseTests {
         #expect(message.header("Transfer-Encoding") == nil)
         #expect(message.bodyFraming != .chunked)
     }
+
+    @Test("Chunk size parsing accepts slices and extensions before the body arrives")
+    func sizeLine() {
+        let bytes = Array("skipA ;x=1\r\n".utf8).dropFirst(4)
+        #expect(HTTPChunkFramer.parseSizeLine(bytes) == .size(10, lineLength: 8))
+        #expect(HTTPChunkFramer.parseSizeLine(bytes.dropLast()) == .incomplete)
+        #expect(HTTPChunkFramer.parseSizeLine(bytes, maximumChunkSize: 9) == .malformed)
+        for line in ["0\n", " 1\r\n", "1 x\r\n", "fffffffffffffffff\r\n", ";1\r\n"] {
+            #expect(HTTPChunkFramer.parseSizeLine(Data(line.utf8)) == .malformed)
+        }
+    }
 }

@@ -731,8 +731,13 @@ extension TCPReassembler.Engine.HalfStream {
             nextSequence = dataSequence
             origin = dataSequence
         }
-        if tcp.fin {
-            finSequence = dataSequence &+ UInt32(payload.count) &+ UInt32(tcp.uncaptured)
+        // Ignore FINs behind delivered data. A retransmission cannot push
+        // an already pending close farther into the stream.
+        if tcp.fin, let next = nextSequence {
+            let end = dataSequence &+ UInt32(payload.count) &+ UInt32(tcp.uncaptured)
+            if Self.le(next, end), finSequence.map({ Self.lt(end, $0) }) ?? true {
+                finSequence = end
+            }
         }
 
         if !payload.isEmpty {

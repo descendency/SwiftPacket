@@ -228,6 +228,26 @@ extension ParallelPipelineTests {
         await #expect(throws: CancellationError.self) { _ = try await job.value }
     }
 
+    @Test("IPv6 prefixes contribute to worker selection in both directions")
+    func prefixAffinity() {
+        var scratch = DecodedStack()
+        func route(_ prefix: UInt8, reverse: Bool) -> UInt64 {
+            var bytes = Data(repeating: 0, count: 74)
+            bytes[12] = 0x86
+            bytes[13] = 0xdd
+            bytes[14] = 0x60
+            bytes[19] = 20
+            bytes[20] = 6
+            bytes[reverse ? 38 : 22] = prefix
+            bytes[reverse ? 22 : 38] = 32
+            let packet = CapturedPacket(data: bytes, info: Self.frame(Self.get).info, linkType: .ethernet)
+            return MonitorRoute.hash(packet, scratch: &scratch)
+        }
+        let keys = (1...16).map { route(UInt8($0), reverse: false) }
+        #expect(keys == (1...16).map { route(UInt8($0), reverse: true) })
+        #expect(Set(keys.map { $0 % 4 }).count > 1)
+    }
+
     @Test("Tagged Ethernet and raw IP use the same routing identity as plain Ethernet")
     func affinity() {
         let original = Self.frame(Self.get)

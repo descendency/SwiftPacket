@@ -2,12 +2,23 @@ import Foundation
 
 /// Lightweight routing before a worker owns the decoded stack. The hash
 /// deliberately excludes ports so later fragments follow the first packet.
-package enum MonitorRoute {
+public enum MonitorRoute {
+    /// Direction-independent worker routing for a captured packet. Reuse one
+    /// empty scratch stack per producer. Hash values are local routing hints
+    /// and may change between releases.
+    /// Supply a fallback decoder for custom tunnel registries.
+    public static func hash(
+        _ packet: CapturedPacket, scratch: inout DecodedStack, fallback: StackDecoder? = nil
+    ) -> UInt64 {
+        packet.withBorrowedView { hash($0, scratch: &scratch, fallback: fallback) }
+    }
+
     @inline(__always)
     static func mix(_ a: UInt64, _ b: UInt64) -> UInt64 {
         let low = min(a, b), high = max(a, b)
         let x = low &* 0x9e3779b97f4a7c15 &+ high &* 0xd6e8feb86659fd93
-        return (x ^ (x >> 29)) &* 0xbf58476d1ce4e5b9
+        let mixed = (x ^ (x >> 29)) &* 0xbf58476d1ce4e5b9
+        return mixed ^ (mixed >> 32)
     }
 
     @inline(__always)
@@ -17,10 +28,10 @@ package enum MonitorRoute {
 
     // Match the standard decoder for tunnels, unusual link types, extensions,
     // and short frames instead of guessing the location of an inner header.
-    package static func hash(_ view: borrowing BorrowedPacketView, scratch: inout DecodedStack) -> UInt64 {
+    package static func hash(_ view: borrowing BorrowedPacketView, scratch: inout DecodedStack, fallback: StackDecoder? = nil) -> UInt64 {
         if view.linkType == .ethernet, let hash = view.withUnsafeBytes(ethernet) { return hash }
         defer { scratch.reset() }
-        decoder.decode(view, into: &scratch)
+        (fallback ?? decoder).decode(view, into: &scratch)
         // A first fragment can expose a tunneled inner packet while later
         // fragments only expose the outer IP header. Follow the fragment key.
         if let ip = scratch.outerIPv4, ip.isFragment {
