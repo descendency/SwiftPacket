@@ -1080,6 +1080,41 @@ private func allCases() -> [any RoundTripCase] {
     syslog.notes = ["Syslog: decode-only (no public initializer); serialization replays the captured message."]
     cases.append(syslog)
 
+    var linuxsll2Replay = Case(LinuxSLL2.self, decoder: LinuxSLL2Decoder())
+    linuxsll2Replay.vectors = [Vector(name: "LinuxSLL2 capture", bytes: bytes("0800 0000 00000001 0001 00 06 0011223344550000 4500"))]
+    linuxsll2Replay.notes = ["LinuxSLL2: decode-only. Replays captured layer bytes."]
+    cases.append(linuxsll2Replay)
+
+    var netflowReplay = Case(NetFlow.self, decoder: NetFlowDecoder())
+    netflowReplay.vectors = [Vector(name: "NetFlow capture", bytes: bytes("000a 0010 00000001 00000002 00000003"))]
+    netflowReplay.notes = ["NetFlow: decode-only. Replays captured layer bytes."]
+    cases.append(netflowReplay)
+
+    var sflowReplay = Case(SFlow.self, decoder: SFlowDecoder())
+    sflowReplay.vectors = [Vector(name: "SFlow capture", bytes: bytes("00000005 00000001 c0000201 00000000 00000001 00000002 00000000"))]
+    sflowReplay.notes = ["SFlow: decode-only. Replays captured layer bytes."]
+    cases.append(sflowReplay)
+
+    var sipReplay = Case(SIP.self, decoder: SIPDecoder())
+    sipReplay.vectors = [Vector(name: "SIP capture", bytes: Data("SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n".utf8))]
+    sipReplay.notes = ["SIP: decode-only. Replays captured layer bytes."]
+    cases.append(sipReplay)
+
+    var tlsReplay = Case(TLS.self, decoder: TLSDecoder())
+    tlsReplay.vectors = [Vector(name: "TLS capture", bytes: bytes("15 0303 0002 0100"))]
+    tlsReplay.notes = ["TLS: decode-only. Replays captured layer bytes."]
+    cases.append(tlsReplay)
+
+    var dtlsReplay = Case(DTLS.self, decoder: DTLSDecoder())
+    dtlsReplay.vectors = [Vector(name: "DTLS capture", bytes: bytes("15 fefd 0000 000000000001 0002 0100"))]
+    dtlsReplay.notes = ["DTLS: decode-only. Replays captured layer bytes."]
+    cases.append(dtlsReplay)
+
+    var quicReplay = Case(QUIC.self, decoder: QUICDecoder())
+    quicReplay.vectors = [Vector(name: "QUIC capture", bytes: bytes("c0 00000000 00 00 00000001"))]
+    quicReplay.notes = ["QUIC: decode-only. Replays captured layer bytes."]
+    cases.append(quicReplay)
+
     // ---------------------------------------------------------------- Decode model
     var payload = Case(Payload.self, decode: { data in
         guard let layer = Packet.decode(data, startingAt: .payload, using: .standard).layers.first as? Payload else {
@@ -1262,5 +1297,18 @@ struct RoundTripTests {
         let decoded = try #require(Packet.decode(wire, startingAt: .mpls, using: .standard).layer(MPLS.self))
         #expect(decoded.labels.map(\.label) == [16, 17, 18])
         #expect(decoded.labels.map(\.bottomOfStack) == [false, false, true])
+    }
+}
+
+@Test("Incomplete next records survive TLS and DTLS packet reserialization")
+func preserveRecordTail() throws {
+    for (type, wire) in [
+        (LayerType.tls, bytes("15 0303 0002 0100 17 0303")),
+        (LayerType.dtls, bytes("15 fefd 0000 000000000001 0002 0100 17 fefd")),
+    ] {
+        let packet = Packet.decode(wire, startingAt: type, using: .standard)
+        #expect(packet.layer(Payload.self)?.layerContents == wire.suffix(3))
+        let layers = packet.layers.compactMap { $0 as? any SerializableLayer }
+        #expect(try serializeLayers(layers, options: noFixups) == wire)
     }
 }

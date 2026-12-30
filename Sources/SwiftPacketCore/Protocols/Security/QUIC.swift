@@ -688,3 +688,12 @@ extension SIMD4<UInt32> {
             SIMD4(self[0].bigEndian, self[1].bigEndian, self[2].bigEndian, self[3].bigEndian), to: SIMD16<UInt8>.self)
     }
 }
+
+// MARK: - Serialization
+
+/// Replay the decoded layer bytes without synthesizing fields or changing record contents.
+extension QUIC: SerializableLayer {
+    public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
+        buffer.prepend(layerContents)
+    }
+}

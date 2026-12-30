@@ -523,7 +523,10 @@ public struct TLSDecoder: LayerDecoder {
     }
 
     public func decode(_ data: Data) throws -> DecodeResult {
-        DecodeResult(layer: try decodeValue(data), next: .done)
+        let layer = try decodeValue(data)
+        // Keep a partial next record available for lossless packet replay.
+        let tail = data.dropFirst(layer.layerContents.count)
+        return DecodeResult(layer: layer, next: tail.isEmpty ? .done : .next(.payload, tail))
     }
 
     /// Decodes `data` as a concrete ``TLS`` value (no boxing, no cast).
@@ -956,4 +959,13 @@ func isGREASE(_ value: UInt16) -> Bool {
 
 func md5Hex(_ string: String) -> String {
     BufferWriter.md5(capacity: string.utf8.count) { $0.append(string) }
+}
+
+// MARK: - Serialization
+
+/// Replay the decoded layer bytes without synthesizing fields or changing record contents.
+extension TLS: SerializableLayer {
+    public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
+        buffer.prepend(layerContents)
+    }
 }

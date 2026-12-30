@@ -119,7 +119,10 @@ public struct DTLSDecoder: LayerDecoder {
     }
 
     public func decode(_ data: Data) throws -> DecodeResult {
-        DecodeResult(layer: try decodeValue(data), next: .done)
+        let layer = try decodeValue(data)
+        // Keep a partial next record available for lossless packet replay.
+        let tail = data.dropFirst(layer.layerContents.count)
+        return DecodeResult(layer: layer, next: tail.isEmpty ? .done : .next(.payload, tail))
     }
 
     /// Decodes `data` as a concrete ``DTLS`` value (no boxing, no cast).
@@ -254,5 +257,14 @@ public struct DTLSDecoder: LayerDecoder {
             isTruncated: truncated,
             bytes: data.prefix(consumed))
         return layer
+    }
+}
+
+// MARK: - Serialization
+
+/// Replay the decoded layer bytes without synthesizing fields or changing record contents.
+extension DTLS: SerializableLayer {
+    public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
+        buffer.prepend(layerContents)
     }
 }
