@@ -166,20 +166,20 @@ public enum HTTPFramer {
 
     /// How far the search for the end of a head has got, so that a head which
     /// arrives in many pieces is not searched from the start for each piece.
-    package struct HeadProgress: Sendable {
+    public struct HeadProgress: Sendable {
         /// The offset of the start line's line feed, once it has been seen and
         /// the start line accepted.
         fileprivate var firstLineFeed: Int?
         /// No line feed before this offset is the one being looked for.
         fileprivate var searched = 0
 
-        package init() {}
+        public init() {}
     }
 
     /// Like ``parse(_:)``, continuing after an earlier `.incomplete` result for
     /// a prefix of `data`. Start over with a new `progress` after any other
     /// result.
-    package static func parse(_ data: Data, resuming progress: inout HeadProgress) -> HTTPParseResult {
+    public static func parse(_ data: Data, resuming progress: inout HeadProgress) -> HTTPParseResult {
         guard !data.isEmpty else { return .incomplete }
         return data.withUnsafeBytes { parse($0, resuming: &progress) }
     }
@@ -187,9 +187,15 @@ public enum HTTPFramer {
     /// Whether a message head can begin with `byte`.
     package static func canBegin(with byte: UInt8) -> Bool { isTokenByte(byte) }
 
-    private static func parse(
+    /// Parse a borrowed contiguous prefix without copying the accumulated
+    /// input. Extend the same prefix after an incomplete result. Reset
+    /// progress before parsing another message. No pointer is retained.
+    public static func parse(
         _ bytes: UnsafeRawBufferPointer, resuming progress: inout HeadProgress
     ) -> HTTPParseResult {
+        if bytes.count < progress.searched || (progress.firstLineFeed ?? -1) >= bytes.count {
+            progress = HeadProgress()
+        }
         let scanLimit = min(bytes.count, maximumHeaderBytes)
         let incomplete: HTTPParseResult = bytes.count >= maximumHeaderBytes ? .notHTTP : .incomplete
 

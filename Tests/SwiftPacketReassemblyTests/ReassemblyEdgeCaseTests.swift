@@ -26,6 +26,25 @@ struct ReassemblyEdgeCaseTests {
 
     // MARK: TCP
 
+    @Test("Stale FINs cannot close a stream or move its pending end", arguments: [UInt32(100), UInt32.max - 2])
+    func pendingFIN(start: UInt32) {
+        var engine = TCPReassembler.Engine()
+        var out: [TCPSegmentDelivery] = []
+        func send(_ offset: UInt32, _ flags: UInt16, _ text: String = "") {
+            engine.process(Self.seg(start &+ offset, flags, text), nowNanoseconds: 1, into: &out)
+        }
+        send(0, Self.syn)
+        send(1, Self.ack, "abc")
+        send(2, Self.ack | Self.fin)
+        send(9, Self.ack | Self.fin)
+        send(6, Self.ack | Self.fin)
+        send(8, Self.ack | Self.fin)
+        #expect(!out.contains(where: { $0.isEnd }))
+        send(4, Self.ack, "de")
+        #expect(out.map { Self.text($0.data) }.joined() == "abcde")
+        #expect(out.filter { $0.isEnd }.count == 1)
+    }
+
     @Test("firstWins keeps the bytes that arrived first")
     func firstWinsKeepsEarliestBytes() {
         var e = TCPReassembler.Engine()

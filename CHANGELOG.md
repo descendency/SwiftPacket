@@ -4,6 +4,13 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] — 2026-12-29
+
+- Expose the symmetric, fragment-aware MonitorRoute hash for captured packets
+  and resumable HTTPFramer head parsing for incremental consumers.
+- Ignore TCP FINs behind delivered bytes and keep the earliest pending FIN,
+  including across sequence wraparound.
+
 ## [0.6.0] — 2026-12-29
 
 SwiftPacket now supports parallel packet analysis with ordered event delivery.
