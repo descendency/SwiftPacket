@@ -8,6 +8,8 @@ All notable changes to SwiftPacket are documented here. The format follows
 
 - Expose the symmetric, fragment-aware MonitorRoute hash for captured packets
   and resumable HTTPFramer head parsing for incremental consumers.
+- Share HTTPChunkFramer.parseSizeLine between whole-chunk and streaming
+  parsers. Reject leading whitespace and missing chunk sizes consistently.
 - Ignore TCP FINs behind delivered bytes and keep the earliest pending FIN,
   including across sequence wraparound.
 

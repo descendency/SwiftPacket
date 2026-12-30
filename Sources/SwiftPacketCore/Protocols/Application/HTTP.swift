@@ -579,13 +579,19 @@ public enum HTTPChunkFramer {
     /// Maximum length of a single chunk-size line (`<hex>[;ext]\r\n`).
     public static let maximumSizeLineBytes = 4_096
 
-    /// Parses one chunk (or the final `0`-length chunk and its trailers) from
-    /// the start of `data`.
-    public static func parseChunk(
-        _ data: Data,
-        maximumChunkSize: Int = 64 * 1024 * 1024,
-        maximumTrailerBytes: Int = 16_384
-    ) -> HTTPChunkResult {
+    public enum SizeLine: Sendable, Equatable {
+        case incomplete
+        case malformed
+        /// Body byte count and bytes consumed through the line's CRLF.
+        case size(Int, lineLength: Int)
+    }
+
+    /// Validate a size line without waiting for its body. Streaming consumers
+    /// can limit retained bytes separately from the size declared on the wire.
+    @inlinable
+    public static func parseSizeLine<Bytes: RandomAccessCollection>(
+        _ data: Bytes, maximumChunkSize: Int = .max
+    ) -> SizeLine where Bytes.Element == UInt8, Bytes.Index == Int {
         guard !data.isEmpty else { return .incomplete }
         let base = data.startIndex
         let count = data.count
@@ -653,7 +659,26 @@ public enum HTTPChunkFramer {
             return .malformed
         }
 
-        let bodyStartOffset = lineEnd + 2
+        return .size(chunkSize, lineLength: lineEnd + 2)
+    }
+
+    /// Parses one chunk (or the final `0`-length chunk and its trailers) from
+    /// the start of `data`.
+    public static func parseChunk(
+        _ data: Data,
+        maximumChunkSize: Int = 64 * 1024 * 1024,
+        maximumTrailerBytes: Int = 16_384
+    ) -> HTTPChunkResult {
+        let base = data.startIndex
+        let count = data.count
+        let chunkSize: Int, bodyStartOffset: Int
+        switch parseSizeLine(data, maximumChunkSize: maximumChunkSize) {
+        case .incomplete: return .incomplete
+        case .malformed: return .malformed
+        case let .size(size, length):
+            chunkSize = size
+            bodyStartOffset = length
+        }
         if chunkSize > 0 {
             let (bodyEndOffset, o1) = bodyStartOffset.addingReportingOverflow(chunkSize)
             if o1 { return .malformed }
