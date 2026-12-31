@@ -6,6 +6,15 @@ All notable changes to SwiftPacket are documented here. The format follows
 
 ## [Unreleased]
 
+- Decode CoAP on UDP port 5683: message type, code, token, every registered
+  option with its typed value, block-wise transfer and content format.
+- Decode Kerberos datagrams on UDP port 88 into a `Kerberos` layer.
+- Add `TACACSPlusPacket`, which frames TACACS+ over TCP and reads
+  authentication, authorization and accounting bodies with the shared secret.
+- `SIP.header(_:)` finds a header by its full name when the message uses the
+  one-letter form, and `SIP.values(of:)` returns every value.
+- Add `SIPFramer` and `SyslogTCPFramer` for SIP and syslog in TCP streams.
+
 ## [0.8.0] — 2026-12-31
 
 - Serialize decoded TLS, DTLS, QUIC, SIP, NetFlow, sFlow and Linux SLL2 layers

@@ -1101,6 +1101,18 @@ private func allCases() -> [any RoundTripCase] {
     sipReplay.notes = ["SIP: decode-only. Replays captured layer bytes."]
     cases.append(sipReplay)
 
+    var coapReplay = Case(CoAP.self, decoder: CoAPDecoder())
+    coapReplay.vectors = [Vector(name: "CoAP GET", bytes: bytes("41 01 7d35 20 b1 61 ff 01"))]
+    coapReplay.notes = ["CoAP: decode-only. Replays captured layer bytes."]
+    cases.append(coapReplay)
+
+    var kerberosReplay = Case(Kerberos.self, decoder: KerberosDecoder())
+    kerberosReplay.vectors = [
+        Vector(name: "KRB-ERROR", bytes: bytes("7e 11 30 0f a0 03 020105 a1 03 02011e a6 03 020119"))
+    ]
+    kerberosReplay.notes = ["Kerberos: decode-only. Replays captured layer bytes."]
+    cases.append(kerberosReplay)
+
     var tlsReplay = Case(TLS.self, decoder: TLSDecoder())
     tlsReplay.vectors = [Vector(name: "TLS capture", bytes: bytes("15 0303 0002 0100"))]
     tlsReplay.notes = ["TLS: decode-only. Replays captured layer bytes."]

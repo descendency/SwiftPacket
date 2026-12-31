@@ -128,6 +128,17 @@ struct FuzzTests {
             _ = try? WireGuardDecoder().decode(bytes)
             _ = try? RADIUSDecoder().decode(bytes)
             _ = try? SIPDecoder().decode(bytes)
+            _ = try? CoAPDecoder().decode(bytes)
+            _ = try? CoAPDecoder().decode(Data([0x40, 1, 0, 1]) + bytes)
+            _ = try? KerberosDecoder().decode(bytes)
+            _ = SIPFramer.parse(bytes)
+            _ = SyslogTCPFramer.parse(bytes)
+            _ = TACACSPlusPacket.parse(bytes)
+            for type in [TACACSPlusPacket.PacketType.authentication, .authorization, .accounting] {
+                for sequence: UInt8 in 1...3 {
+                    _ = try? TACACSPlusMessage(type: type, sequenceNumber: sequence, body: bytes)
+                }
+            }
             _ = try? GTPv1Decoder().decode(bytes)
             _ = try? BFDDecoder().decode(bytes)
             _ = try? NetFlowDecoder().decode(bytes)

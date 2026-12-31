@@ -240,6 +240,9 @@ extension LayerType {
     public static let dtls = LayerType(builtIn: 58, name: "DTLS", category: .application)
     public static let linuxSLL2 = LayerType(builtIn: 59, name: "LinuxSLL2", category: .link)
 
+    public static let coap = LayerType(builtIn: 61, name: "CoAP", category: .application)
+    public static let kerberos = LayerType(builtIn: 62, name: "Kerberos", category: .application)
+
     /// An 802.11 frame whose radiotap header says that its payload is padded to
     /// a multiple of four bytes. Decodes to a ``Dot11`` layer.
     static let dot11Padded = LayerType(builtIn: 60, name: "802.11 (padded)", category: .link)
@@ -256,6 +259,6 @@ extension LayerType {
         .dhcpv4, .dhcpv6, .ntp, .ipv6Fragment, .cdp, .eap, .ospf, .radiotap, .dot11,
         .ipv6HopByHop, .ipv6Routing, .ipv6DestinationOptions, .quic, .wireGuard, .radius, .sip,
         .gtpv1, .bfd, .syslog, .netflow, .sflow, .geneve, .l2tp, .rudp, .dtls, .linuxSLL2,
-        .dot11Padded,
+        .dot11Padded, .coap, .kerberos,
     ]
 }

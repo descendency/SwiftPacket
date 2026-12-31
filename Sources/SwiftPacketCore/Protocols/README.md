@@ -14,8 +14,8 @@ Tests mirror this tree under `Tests/SwiftPacketCoreTests/Protocols/`.
 | `Tunnel/` | Encapsulations that carry another link or network layer | `GRE`, `VXLAN`, `Geneve`, `EtherIP`, `ERSPAN`, `L2TP`, `GTPv1`, `WireGuard` |
 | `Wireless/` | 802.11 capture | `Radiotap`, `Dot11` |
 | `Routing/` | Routing and router-redundancy protocols | `OSPF`, `BGP`, `BFD`, `VRRP` |
-| `Application/` | Application protocols and stateless stream framers, including enterprise, mail, and database protocols | `DNS`, `DHCPv4`, `DHCPv6`, `NTP`, `HTTP`, `HTTP2` (+HPACK), `SIP`, `Syslog`, `RADIUS`, `NetFlow`, `SFlow`, `ModbusTCP`, `SMTP`, `FTP`, `IMAP`, `POP3`, `LineFramer` (shared by the line-based framers), `SMB`, `LDAP`, `PostgreSQL`, `MySQL`, `RESP` (Redis) |
-| `Security/` | Cryptographic and authentication protocols, their encodings, and fingerprints | `TLS` (records, hellos, cipher/version names), `DTLS`, `QUIC`, `TLSDecryption` (SSLKEYLOG), `X509`, `ASN1`, `SSH`, `Kerberos`, `NTLM`, `ESP`, `AH`, `Fingerprints` (JA3/JA4 family, HASSH, Community ID) |
+| `Application/` | Application protocols and stateless stream framers, including enterprise, mail, and database protocols | `DNS`, `DHCPv4`, `DHCPv6`, `NTP`, `HTTP`, `HTTP2` (+HPACK), `SIP` (+TCP framer), `Syslog` (+TCP framer), `CoAP`, `RADIUS`, `NetFlow`, `SFlow`, `ModbusTCP`, `SMTP`, `FTP`, `IMAP`, `POP3`, `LineFramer` (shared by the line-based framers), `SMB`, `LDAP`, `PostgreSQL`, `MySQL`, `RESP` (Redis) |
+| `Security/` | Cryptographic and authentication protocols, their encodings, and fingerprints | `TLS` (records, hellos, cipher/version names), `DTLS`, `QUIC`, `TLSDecryption` (SSLKEYLOG), `X509`, `ASN1`, `SSH`, `Kerberos`, `TACACSPlus`, `NTLM`, `ESP`, `AH`, `Fingerprints` (JA3/JA4 family, HASSH, Community ID) |
 
 ## Adding a protocol
 

@@ -19,13 +19,30 @@ public struct SIP: Layer {
     public var layerContents: Data { bytes }
     public var layerPayload: Data { Data() }
 
-    public func header(_ name: String) -> String? {
-        headers.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.value
+    /// The first header called `name`. A full name also finds the header under its
+    /// one-letter form (RFC 3261 §7.3.3).
+    public func header(_ name: String) -> String? { values(of: name).first }
+
+    /// The value of every header called `name`, in its full or one-letter form.
+    public func values(of name: String) -> [String] {
+        let short = Self.compactNames.first { $0.name.equalsIgnoringASCIICase(name) }?.short
+        return headers.compactMap { header in
+            header.name.equalsIgnoringASCIICase(name) || short.map(header.name.equalsIgnoringASCIICase) == true
+                ? header.value : nil
+        }
     }
 
-    public var callID: String? { header("Call-ID") ?? header("i") }
-    public var from: String? { header("From") ?? header("f") }
-    public var to: String? { header("To") ?? header("t") }
+    /// The one-letter names that IANA registers.
+    private static let compactNames: [(name: String, short: String)] = [
+        ("Accept-Contact", "a"), ("Allow-Events", "u"), ("Call-ID", "i"), ("Contact", "m"), ("Content-Encoding", "e"),
+        ("Content-Length", "l"), ("Content-Type", "c"), ("Event", "o"), ("From", "f"), ("Identity", "y"),
+        ("Refer-To", "r"), ("Referred-By", "b"), ("Reject-Contact", "j"), ("Request-Disposition", "d"),
+        ("Session-Expires", "x"), ("Subject", "s"), ("Supported", "k"), ("To", "t"), ("Via", "v"),
+    ]
+
+    public var callID: String? { header("Call-ID") }
+    public var from: String? { header("From") }
+    public var to: String? { header("To") }
 }
 
 /// Decodes a SIP message. Line breaks before it are skipped (RFC 3261 §7.5).
@@ -90,6 +107,43 @@ public struct SIPDecoder: LayerDecoder {
         }
         let layer = SIP(kind: kind, headers: headers, body: Data(body), bytes: packet)
         return DecodeResult(layer: layer, next: .done)
+    }
+}
+
+/// Finds SIP messages in a TCP or TLS stream, where `Content-Length` tells
+/// where each one ends (RFC 3261 §18.3).
+public enum SIPFramer {
+    public enum FrameResult: Sendable {
+        /// Not enough bytes yet for the whole message.
+        case incomplete
+        case malformed
+        /// Line breaks that keep the connection open (RFC 5626 §3.5.1).
+        case keepAlive(bytesConsumed: Int)
+        case message(SIP, bytesConsumed: Int)
+    }
+
+    /// Reads what is at the start of a reassembled stream. A message without
+    /// `Content-Length` is taken to have no body.
+    public static func parse(
+        _ data: Data, maxHeadLength: Int = 64 * 1024, maxBodyLength: Int = 16 * 1024 * 1024
+    ) -> FrameResult {
+        let breaks = data.prefix { $0 == 0x0D || $0 == 0x0A }.count
+        if breaks > 0 { return .keepAlive(bytesConsumed: breaks) }
+        guard let end = data.prefix(maxHeadLength).range(of: Data("\r\n\r\n".utf8))?.upperBound else {
+            return data.count < maxHeadLength ? .incomplete : .malformed
+        }
+        guard let head = try? SIPDecoder().decode(data[..<end]).layer as? SIP else { return .malformed }
+        var length = 0
+        if let text = head.header("Content-Length") {
+            guard !text.isEmpty, text.utf8.allSatisfy({ 0x30...0x39 ~= $0 }), let value = Int(text),
+                value <= maxBodyLength
+            else { return .malformed }
+            length = value
+        }
+        guard data.endIndex - end >= length else { return .incomplete }
+        let bytes = Data(data[..<(end + length)])
+        guard let message = try? SIPDecoder().decode(bytes).layer as? SIP else { return .malformed }
+        return .message(message, bytesConsumed: bytes.count)
     }
 }
 
