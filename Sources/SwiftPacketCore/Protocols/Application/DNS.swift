@@ -77,6 +77,8 @@ public struct DNSOPTInfo: Sendable, Hashable {
     public let version: UInt8
     /// DNSSEC OK (DO) bit.
     public let dnssecOK: Bool
+    /// The options, in order.
+    public let options: [DNSEDNSOption]
 }
 
 /// A DNS resource record, with common record data decoded where possible.
@@ -184,23 +186,54 @@ func dnsRecordTypeName(_ type: UInt16) -> String {
     case 5: return "CNAME"
     case 6: return "SOA"
     case 12: return "PTR"
+    case 13: return "HINFO"
     case 15: return "MX"
     case 16: return "TXT"
+    case 17: return "RP"
+    case 18: return "AFSDB"
+    case 24: return "SIG"
+    case 25: return "KEY"
     case 28: return "AAAA"
+    case 29: return "LOC"
+    case 30: return "NXT"
     case 33: return "SRV"
     case 35: return "NAPTR"
+    case 36: return "KX"
+    case 37: return "CERT"
+    case 39: return "DNAME"
     case 41: return "OPT"
+    case 42: return "APL"
     case 43: return "DS"
+    case 44: return "SSHFP"
+    case 45: return "IPSECKEY"
     case 46: return "RRSIG"
     case 47: return "NSEC"
     case 48: return "DNSKEY"
+    case 49: return "DHCID"
     case 50: return "NSEC3"
+    case 51: return "NSEC3PARAM"
+    case 52: return "TLSA"
+    case 53: return "SMIMEA"
+    case 55: return "HIP"
+    case 59: return "CDS"
+    case 60: return "CDNSKEY"
+    case 61: return "OPENPGPKEY"
+    case 62: return "CSYNC"
+    case 63: return "ZONEMD"
     case 64: return "SVCB"
     case 65: return "HTTPS"
     case 99: return "SPF"
+    case 108: return "EUI48"
+    case 109: return "EUI64"
+    case 249: return "TKEY"
+    case 250: return "TSIG"
+    case 251: return "IXFR"
     case 252: return "AXFR"
     case 255: return "ANY"
+    case 256: return "URI"
     case 257: return "CAA"
+    case 32768: return "TA"
+    case 32769: return "DLV"
     default: return "TYPE\(type)"
     }
 }
@@ -216,6 +249,10 @@ public struct DNS: Layer {
     public let truncated: Bool
     public let recursionDesired: Bool
     public let recursionAvailable: Bool
+    /// The server checked the signatures (AD, RFC 4035).
+    public let authenticData: Bool
+    /// The client accepts data that fails the check (CD, RFC 4035).
+    public let checkingDisabled: Bool
     public let responseCode: UInt8
 
     public let questions: [DNSQuestion]
@@ -240,8 +277,12 @@ public struct DNS: Layer {
         questions: [DNSQuestion] = [],
         answers: [DNSResourceRecord] = [],
         authorities: [DNSResourceRecord] = [],
-        additionals: [DNSResourceRecord] = []
+        additionals: [DNSResourceRecord] = [],
+        authenticData: Bool = false,
+        checkingDisabled: Bool = false
     ) {
+        self.authenticData = authenticData
+        self.checkingDisabled = checkingDisabled
         self.id = id
         self.isResponse = isResponse
         self.opcode = opcode
@@ -261,8 +302,10 @@ public struct DNS: Layer {
         id: UInt16, isResponse: Bool, opcode: UInt8, authoritativeAnswer: Bool,
         truncated: Bool, recursionDesired: Bool, recursionAvailable: Bool, responseCode: UInt8,
         questions: [DNSQuestion], answers: [DNSResourceRecord], authorities: [DNSResourceRecord],
-        additionals: [DNSResourceRecord], message: Data
+        additionals: [DNSResourceRecord], authenticData: Bool, checkingDisabled: Bool, message: Data
     ) {
+        self.authenticData = authenticData
+        self.checkingDisabled = checkingDisabled
         self.id = id
         self.isResponse = isResponse
         self.opcode = opcode
@@ -285,8 +328,22 @@ public struct DNS: Layer {
             udpPayloadSize: opt.recordClass,
             extendedRcodeUpper: UInt8((opt.ttl >> 24) & 0xFF),
             version: UInt8((opt.ttl >> 16) & 0xFF),
-            dnssecOK: (opt.ttl & 0x8000) != 0
+            dnssecOK: (opt.ttl & 0x8000) != 0,
+            options: DNSEDNSOption.list(opt.rdata)
         )
+    }
+
+    /// The mnemonic for ``opcode``; unassigned ones render as `"OPCODE-N"`.
+    public var opcodeName: String {
+        switch opcode {
+        case 0: return "QUERY"
+        case 1: return "IQUERY"
+        case 2: return "STATUS"
+        case 4: return "NOTIFY"
+        case 5: return "UPDATE"
+        case 6: return "DSO"
+        default: return "OPCODE-\(opcode)"
+        }
     }
 
     /// The full 12-bit RCODE combining the header's 4-bit ``responseCode`` with
@@ -306,7 +363,20 @@ public struct DNS: Layer {
         case 3: return "NXDOMAIN"
         case 4: return "NOTIMP"
         case 5: return "REFUSED"
+        case 6: return "YXDOMAIN"
+        case 7: return "YXRRSET"
+        case 8: return "NXRRSET"
+        case 9: return "NOTAUTH"
+        case 10: return "NOTZONE"
+        case 11: return "DSOTYPENI"
         case 16: return "BADVERS"
+        case 17: return "BADKEY"
+        case 18: return "BADTIME"
+        case 19: return "BADMODE"
+        case 20: return "BADNAME"
+        case 21: return "BADALG"
+        case 22: return "BADTRUNC"
+        case 23: return "BADCOOKIE"
         default: return "RCODE-\(extendedResponseCode)"
         }
     }
@@ -455,6 +525,8 @@ public struct DNSDecoder: LayerDecoder {
             answers: answers,
             authorities: authorities,
             additionals: additionals,
+            authenticData: flags & 0x0020 != 0,
+            checkingDisabled: flags & 0x0010 != 0,
             message: data
         )
     }
@@ -711,6 +783,8 @@ extension DNS: SerializableLayer {
         if truncated { flags |= 0x0200 }
         if recursionDesired { flags |= 0x0100 }
         if recursionAvailable { flags |= 0x0080 }
+        if authenticData { flags |= 0x0020 }
+        if checkingDisabled { flags |= 0x0010 }
         flags |= UInt16(responseCode & 0x0F)
         writer.writeUInt16(flags)
         writer.writeUInt16(UInt16(truncatingIfNeeded: questions.count))

@@ -16,6 +16,30 @@ public enum KerberosMessageType: UInt64, Sendable, Hashable {
     case krbError = 30
 }
 
+/// A Kerberos message in a UDP datagram. A TCP stream has a length before each
+/// message; use ``KerberosMessage/parse(_:)`` there.
+public struct Kerberos: Layer {
+    public static let layerType = LayerType.kerberos
+
+    public let message: KerberosMessage
+
+    fileprivate let bytes: Data
+    public var layerContents: Data { bytes }
+    public var layerPayload: Data { Data() }
+}
+
+public struct KerberosDecoder: LayerDecoder {
+    public init() {}
+
+    public func decode(_ data: Data) throws -> DecodeResult {
+        guard let first = data.first else { throw DecodingError.insufficientBytes(needed: 1, available: 0) }
+        guard first & 0xE0 == 0x60, let message = KerberosMessage.parse(data) else {
+            throw DecodingError.malformed("not a Kerberos message")
+        }
+        return DecodeResult(layer: Kerberos(message: message, bytes: data), next: .done)
+    }
+}
+
 /// A statelessly parsed Kerberos v5 message (RFC 4120) reusing SwiftPacket's
 /// DER `ASN1Element` parser.
 ///
@@ -39,6 +63,8 @@ public struct KerberosMessage: Sendable, Equatable {
     public let errorCode: Int32?
     /// Optional human-readable `e-text` from `KRB-ERROR`.
     public let errorText: String?
+    /// The message without the length that TCP has before it.
+    let bytes: Data
 
     /// Parses a Kerberos v5 message from UDP payload or 4-byte TCP-framed bytes.
     public static func parse(_ data: Data) -> KerberosMessage? {
@@ -176,7 +202,8 @@ public struct KerberosMessage: Sendable, Equatable {
             serviceName: sname,
             encryptionTypes: etypes,
             errorCode: errorCode,
-            errorText: errorText)
+            errorText: errorText,
+            bytes: outer.raw)
     }
 
     private static func parsePrincipalName(_ contextElement: ASN1Element) -> String? {
@@ -206,5 +233,14 @@ public struct KerberosMessage: Sendable, Equatable {
             }
         }
         return nil
+    }
+}
+
+// MARK: - Serialization
+
+/// Replay the decoded layer bytes without synthesizing fields.
+extension Kerberos: SerializableLayer {
+    public func serialize(into buffer: inout SerializeBuffer, context: SerializationContext, options: SerializeOptions) throws {
+        buffer.prepend(layerContents)
     }
 }

@@ -108,6 +108,31 @@ public struct ByteReader: Sendable {
         return value
     }
 
+    /// An unsigned integer of `n` bytes, at most eight, with the lowest first.
+    mutating func readUnsignedLE(_ n: Int) throws -> UInt64 {
+        try readBytes(n).reversed().reduce(0) { $0 << 8 | UInt64($1) }
+    }
+
+    /// An unsigned integer of `n` bytes, at most eight, with the highest first.
+    mutating func readUnsigned(_ n: Int) throws -> UInt64 {
+        try readBytes(n).reduce(0) { $0 << 8 | UInt64($1) }
+    }
+
+    /// The bytes before the next zero byte, which it passes.
+    mutating func readZeroTerminated() throws -> Data {
+        guard let end = data[cursor...].firstIndex(of: 0) else {
+            try require(remaining + 1)
+            return Data()
+        }
+        defer { cursor = end + 1 }
+        return data[cursor..<end]
+    }
+
+    /// The UTF-8 text before the next zero byte, which it passes.
+    mutating func readZeroTerminatedText() throws -> String {
+        String(decoding: try readZeroTerminated(), as: UTF8.self)
+    }
+
     // MARK: - Raw bytes
 
     /// Returns the next `n` bytes as a slice sharing the underlying storage.
@@ -372,4 +397,14 @@ extension UnsafeRawBufferPointer {
         }
         return bits & 0x8080_8080_8080_8080 == 0
     }
+}
+
+/// Reads a list whose length comes from the packet. A damaged length can promise billions of
+/// elements, so memory grows only with those that are there. `(0..<count).map` would reserve all.
+func readList<Element>(_ count: some BinaryInteger, _ element: (Int) throws -> Element) rethrows -> [Element] {
+    let count = max(0, Int(clamping: count))
+    var result: [Element] = []
+    result.reserveCapacity(min(count, 16))
+    for index in 0..<count { result.append(try element(index)) }
+    return result
 }

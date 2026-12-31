@@ -50,4 +50,44 @@ struct SIPTests {
         #expect(sip.body == Data("hi".utf8))
         #expect(sip.layerContents == Data(text.utf8))
     }
+
+    @Test("a full name finds the one-letter form")
+    func compactNames() throws {
+        let sip = try Self.decode("OPTIONS sip:b@x SIP/2.0\r\nv: one\r\nVia: two\r\nX: other\r\nM: <sip:a@x>\r\n\r\n")
+        #expect(sip.values(of: "via") == ["one", "two"])
+        #expect(sip.header("v") == "one")
+        #expect(sip.header("Contact") == "<sip:a@x>")
+        #expect(sip.header("Session-Expires") == "other")
+        #expect(sip.header("Subject") == nil)
+    }
+
+    @Test("messages in a stream end where Content-Length says")
+    func stream() throws {
+        var stream = Data("\r\n\r\nMESSAGE sip:b@x SIP/2.0\r\nl: 4\r\n\r\nhi\r\nSIP/2.0 200 OK\r\nCall-ID: 1\r\n\r\n".utf8)
+        guard case .keepAlive(4) = SIPFramer.parse(stream) else { Issue.record("no keep-alive"); return }
+        stream = stream.dropFirst(4)
+        for count in 0..<37 {
+            guard case .incomplete = SIPFramer.parse(stream.prefix(count)) else { Issue.record("\(count)"); continue }
+        }
+        guard case let .message(first, consumed) = SIPFramer.parse(stream) else { Issue.record("no message"); return }
+        #expect(first.body == Data("hi\r\n".utf8))
+        #expect(consumed == 37)
+        guard case let .message(second, rest) = SIPFramer.parse(stream.dropFirst(consumed)) else {
+            Issue.record("no second message")
+            return
+        }
+        #expect(second.kind == .response(version: "SIP/2.0", statusCode: 200, reason: "OK"))
+        #expect(second.body.isEmpty && rest == stream.count - consumed)
+    }
+
+    @Test("a stream that is not SIP", arguments: [
+        "GET / HTTP/1.1\r\n\r\n", "OPTIONS sip:b SIP/2.0\r\nl: -1\r\n\r\n", "OPTIONS sip:b SIP/2.0\r\nl: 99999999999999999999\r\n\r\n",
+    ])
+    func brokenStream(text: String) {
+        guard case .malformed = SIPFramer.parse(Data(text.utf8)) else { Issue.record("accepted"); return }
+        guard case .malformed = SIPFramer.parse(Data(repeating: 0x41, count: 50), maxHeadLength: 50) else {
+            Issue.record("no limit")
+            return
+        }
+    }
 }

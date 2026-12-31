@@ -128,6 +128,17 @@ struct FuzzTests {
             _ = try? WireGuardDecoder().decode(bytes)
             _ = try? RADIUSDecoder().decode(bytes)
             _ = try? SIPDecoder().decode(bytes)
+            _ = try? CoAPDecoder().decode(bytes)
+            _ = try? CoAPDecoder().decode(Data([0x40, 1, 0, 1]) + bytes)
+            _ = try? KerberosDecoder().decode(bytes)
+            _ = SIPFramer.parse(bytes)
+            _ = SyslogTCPFramer.parse(bytes)
+            _ = TACACSPlusPacket.parse(bytes)
+            for type in [TACACSPlusPacket.PacketType.authentication, .authorization, .accounting] {
+                for sequence: UInt8 in 1...3 {
+                    _ = try? TACACSPlusMessage(type: type, sequenceNumber: sequence, body: bytes)
+                }
+            }
             _ = try? GTPv1Decoder().decode(bytes)
             _ = try? BFDDecoder().decode(bytes)
             _ = try? NetFlowDecoder().decode(bytes)
@@ -136,6 +147,21 @@ struct FuzzTests {
             _ = ModbusTCPMessage.parse(bytes)
         }
     }
+
+    private let kerberosRequest = hexBytes(
+        """
+        6a81c23081bfa103020105a20302010aa330302e3019a103020102a2120410300ea003020112a207040570726f6f663011a104
+        02020080a20904073005a0030101ffa48180307ea00703050040810010a1123010a003020101a10930071b05616c696365a20e
+        1b0c4558414d504c452e54455354a511180f32303337303931333032343830355aa706020412345678a80930070201120202ff
+        79a911300f300da003020102a10604040a010001ab17301561133011a003020105a1041b024558a2043002a000
+        """)
+    private let ldapSearch = hexBytes(
+        """
+        30819e020107636d040a64633d6578616d706c650a01020a010002010a020105010100a04aa315040b6f626a656374436c6173
+        730406706572736f6ea211a40f0402636e3009800161810162820163a114a5080403756964040135a6080403756964040139a4
+        0804046d61696c300030040402636ea02a30280416312e322e3834302e3131333535362e312e342e333139010101040b300902
+        016404046e657874
+        """)
 
     @Test("Deterministic fuzzing across DTLS, HTTP2/HPACK, HTTPChunk, SSH, SMB2/NTLM, Kerberos, LDAP, PG/MySQL/RESP, OSPFv3, LLDP never traps")
     func fuzzNewParsers() {
@@ -169,15 +195,126 @@ struct FuzzTests {
             _ = IMAPFramer.parse(data)
             _ = POP3Framer.parse(data)
             _ = NTLMMessage.parse(data)
-            _ = SMB2Message.parse(data)
-            _ = KerberosMessage.parse(data)
-            _ = LDAPMessage.parse(data)
+            // Every command in both directions, with the places in the body after the header.
+            for command in 0..<19 as Range<UInt8> {
+                for flags in [0, 1] as [UInt8] {
+                    let start = hexBytes("fe534d42 4000 0000 00000000") + Data([command, 0, 0, 0, flags]) + Data(count: 47)
+                    _ = SMB2Message.parse(start + data)?.contents
+                    if data.count > 8 {
+                        // Small numbers reach the parts that places and sizes point to.
+                        _ = SMB2Message.parse(start + Data(data.map { $0 & 0x63 * ($0 & 1) }))?.contents
+                    }
+                }
+            }
+            for level in 0..<48 as Range<UInt8> {
+                for type in 1...3 as ClosedRange<UInt8> { _ = SMB2Information.parse(data, .init(type: type, level: level)) }
+                _ = SMB2DirectoryEntry.parse(data, level: level)
+            }
+            for code in [0x0006_0194, 0x0011_C017, 0x0014_0204, 0x0014_0078, 0x0014_40F2, 0x0014_01FC] as [UInt32] {
+                for isReply in [false, true] { _ = SMB2ControlData.parse(data, code: code, isReply: isReply) }
+            }
+            for type in 0..<20 as Range<UInt8> {
+                _ = DCERPCMessage.parse([5, 0, type, 3, 0x10, 0, 0, 0, UInt8(16 + data.count), 0, 0, 0, 0, 0, 0, 0] + data)
+            }
+            _ = (SMB2Change.parse(data), SMB1Negotiate.parse(hexBytes("ff534d42 72") + Data(count: 27) + data), SPNEGOToken.parse(data))
+            // Whole messages with one or two changed bytes.
+            for fixture in [kerberosRequest, ldapSearch] {
+                var changed = fixture
+                for _ in 0...(i % 2) { changed[Int(nextByte()) % changed.count] = nextByte() }
+                _ = (KerberosMessage.parse(changed)?.contents, LDAPMessage.parse(changed)?.body, LDAPMessage.parse(changed)?.controls)
+            }
+            for type in [1, 2, 3, 11, 19, 128, 129, 133, 136, 138, 165, 167] as [Int32] {
+                _ = KerberosPreauthentication(type: type, value: data).content
+            }
+            for type in Array(0...64) + [99, 108, 109, 249, 250, 256, 257] as [UInt16] {
+                _ = DNSResourceRecord(name: "a", type: type, rdata: data).content
+            }
+            for code in 0..<20 as Range<UInt16> { _ = DNSEDNSOption(code: code, data) }
+            // Messages of TLS, frames of HTTP/2, HTTP/3 and QUIC, and what they carry.
+            for version in [0x0303, 0x0304] as [UInt16] {
+                for type in 0..<26 as Range<UInt8> {
+                    var reader = TLSHandshakeReader(version: version, cipherSuite: i % 2 == 0 ? 0xC02F : 0x0033)
+                    _ = reader.receive(Data([type, 0, UInt8(data.count >> 8), UInt8(data.count & 0xFF)]) + data)
+                }
+            }
+            var http2 = HTTP2Connection()
+            _ = try? http2.receive(HTTP2.connectionPreface, fromServer: false)
+            for type in 0..<18 as Range<UInt8> {
+                let head = Data([0, UInt8(data.count >> 8), UInt8(data.count & 0xFF), type, nextByte(), 0, 0, 0, 1])
+                _ = try? http2.receive(head + data, fromServer: type % 2 == 0)
+                var http3 = HTTP3Connection()
+                _ = http3.receive(hexBytes("00 04 03 01 40dc"), streamID: 3, fromServer: true)
+                _ = http3.receive(hexBytes("02 3fbd01") + data, streamID: 6, fromServer: false)
+                _ = http3.receive(Data([type, UInt8(data.count & 0x3F)]) + data, streamID: 0, fromServer: false, isFinal: true)
+            }
+            for type in 0..<0x34 as Range<UInt8> { _ = QUICFrame.parseAll(Data([type]) + data) }
+            _ = (try? GRPCMessage.parse(data), try? WebSocketFrame.parse(data), try? HTTP3Datagram.parse(data))
+            _ = (try? QPACKDecoderInstruction.parse(data), QUICTransportParameters.parse(data).preferredAddress)
+            _ = QUICTransportParameters.parse(data).versionInformation
+            var quic = QUICConnection()
+            for first in [0x40, 0xC0, 0xD0, 0xF0] as [UInt8] {
+                _ = quic.receive(Data([first, 0, 0, 0, 1]) + data, fromServer: i % 2 == 0)
+                _ = quic.receive(Data([first, 0, 0, 0, 0]) + data, fromServer: i % 2 == 0)
+            }
+            for method in [nil, .password(""), .publicKey(algorithm: "", key: Data(), signature: nil), .keyboardInteractive(submethods: "")] as [SSHAuthMethod?] {
+                for type in 0...255 as ClosedRange<UInt8> { _ = try? SSHMessage.parse(Data([type]) + data, method: method) }
+            }
+            for name in ["pty-req", "x11-req", "env", "exit-signal"] {
+                _ = try? SSHMessage.parse(Data([98, 0, 0, 0, 0, 0, 0, 0, UInt8(name.utf8.count)]) + Data(name.utf8) + Data([1]) + data)
+            }
+            for type in 0...255 as ClosedRange<UInt8> { _ = try? SFTPPacket.parse(Data([0, 0, 0, UInt8(data.count & 0x7F), type]) + data) }
+            _ = (try? SCPMessage.parse(data), try? SCPMessage.parse(Data("C".utf8) + data + Data([10])))
+            var ssh = SSHConnection()
+            _ = ssh.receive(Data("SSH-2.0-a\r\n".utf8) + data, fromServer: i % 2 == 0)
+            // Mail, calls, the web and flow records.
+            fuzzText(data, i)
             _ = PostgreSQLFramer.parseStartup(data)
             _ = PostgreSQLFramer.parseMessage(data)
             if let mp = MySQLPacket.parse(data) {
                 _ = mp.parseInitialHandshake()
                 _ = mp.parseHandshakeResponse()
                 _ = mp.comQuerySQL
+            }
+            // One session of each protocol, with the bytes on both sides and in several states.
+            var mysql = MySQLSession()
+            for (fromServer, start) in [(true, hexBytes("0a3800") + Data(count: 40)), (false, hexBytes("00a29b09") + Data(count: 36))] {
+                _ = mysql.receive(MySQLPacket(sequenceID: 0, payload: start, bytesConsumed: 0), fromServer: fromServer)
+            }
+            _ = mysql.receive(MySQLPacket(sequenceID: 0, payload: hexBytes("00000002000000"), bytesConsumed: 0), fromServer: true)
+            for command in 0..<36 {
+                _ = mysql.receive(MySQLPacket(sequenceID: 0, payload: Data([UInt8(command)]) + data, bytesConsumed: 0), fromServer: false)
+                for first in [0, 1, 2, 0xfb, 0xfe, 0xff] as [UInt8] {
+                    _ = mysql.receive(MySQLPacket(sequenceID: 0, payload: Data([first]) + data, bytesConsumed: 0), fromServer: true)
+                }
+            }
+            var postgres = PostgreSQLSession()
+            _ = postgres.receive(data, fromServer: false)
+            _ = postgres.receive(hexBytes("00000009 00030000 00"), fromServer: false)
+            for type in 0x30..<0x7b as Range<UInt8> {
+                let message = Data([type, 0, 0, 0, UInt8(4 + data.count)]) + data
+                _ = postgres.receive(message, fromServer: true)
+                _ = postgres.receive(message, fromServer: false)
+            }
+            for code in 0...255 as ClosedRange<UInt8> { _ = DHCPOptionValue(code: code, bytes: data) }
+            for format in [Inflate.Format.raw, .zlib, .gzip] { _ = Inflate.expand(data, format) }
+            if let ntp = try? NTPDecoder().decode(data).layer as? NTP {
+                _ = (ntp.extensions, ntp.authenticator, ntp.encryptedExtensions(key: data.prefix(32)))
+                _ = (ntp.control?.variables, ntp.control?.associations, ntp.privateMessage?.hosts)
+            }
+            for start in ["<1>1 - - - - - ", "<1>Nov 14 22:13:20 a ", "CEF:0|", "LEEF:2.0|a|b|c|d|x", "<1>1 2023-11-14T22:13:20"] {
+                _ = (try? SyslogDecoder().decode(Data(start.utf8) + data).layer as? Syslog)?.contents
+            }
+            for type in 1...5 as ClosedRange<UInt8> {
+                let bytes = Data(repeating: 0xff, count: 16) + Data([0, UInt8(19 + data.count), type]) + data
+                if let message = BGPMessage.parse(bytes) {
+                    _ = (message.open, message.update(), message.notification, message.routeRefresh)
+                }
+            }
+            for function in 0...255 as ClosedRange<UInt8> {
+                let bytes = Data([0, 0, 0, 0, 0, UInt8(2 + data.count), 1, function]) + data
+                if let message = ModbusTCPMessage.parse(bytes) {
+                    _ = (message.body(isRequest: true), message.body(isRequest: false))
+                }
             }
             _ = RESPFramer.parse(data)
             _ = try? OSPFDecoder().decode(data)
@@ -224,6 +361,77 @@ struct FuzzTests {
             let a = randomData(length: (i * 7) % 120)
             let b = randomData(length: (i * 11) % 120)
             _ = ByteDiff.diff(a, b)
+        }
+    }
+
+    /// Gives bytes to the parsers of protocols that are text, in several states.
+    private func fuzzText(_ data: Data, _ round: Int) {
+        let text = String(decoding: data, as: UTF8.self)
+        let line = Data([10])
+        for type in ["multipart/mixed; boundary=a", "message/rfc822", "message/delivery-status", "text/plain; charset*0*=x''%"] {
+            let message = MIMEEntity(Data("Content-Type: \(type)\nContent-Transfer-Encoding: quoted-printable\n\n--a\n".utf8) + data + Data("\n--a--".utf8))
+            _ = (message.allParts.map(\.body), message.reportFields, message.signature?.kind, message.text)
+        }
+        _ = (MIMEEntity(data).allParts, MIMEValue(text), MIMEText.headerText("=?utf-8?q?" + text + "?= =?"), MailAddress.parseList(text))
+        _ = (DKIMSignature("a=rsa-sha256;d=;s=;h=;bh=;b=;l=" + text)?.matchesBody(of: MIMEEntity(data)), DotTerminatedText.parse(data))
+        _ = (PGPArmor.parse(Data("-----BEGIN PGP X-----\n\n".utf8) + data + Data("\n-----END PGP X-----".utf8)), ContentLineComponent.parse(text))
+        for name in ["PLAIN", "LOGIN", "CRAM-MD5", "SCRAM-SHA-1", "OAUTHBEARER", "XOAUTH2"] {
+            var login = SASLExchange(mechanism: name, initialResponse: data)
+            login.add(text, fromServer: true)
+            _ = (login.username, login.password, login.bearerToken, login.scramParameters?.salt, login.isAuthentic(password: ""), login.authorizationIdentity)
+        }
+        var smtp = SMTPConnection()
+        var pop3 = POP3Connection()
+        var imap = IMAPConnection()
+        var ftp = FTPConnection()
+        for (server, client) in [("220 a", "EHLO a"), ("250-a", "AUTH LOGIN"), ("334 ", "MAIL FROM:"), ("354 a", "DATA"), ("250 ", "BDAT 9")] {
+            _ = smtp.receive(Data(server.utf8) + data + line, fromServer: true)
+            for event in smtp.receive(Data(client.utf8) + data + line, fromServer: false) {
+                if case .command(let command) = event { _ = (command.mailbox, command.parameters, command.chunk?.size) }
+            }
+        }
+        for (server, client) in [("+OK", "LIST"), ("+OK ", "AUTH PLAIN"), ("+ ", "RETR 1"), ("+OK ", "STAT"), (".", "UIDL")] {
+            for event in pop3.receive(Data(server.utf8) + data + line, fromServer: true) {
+                if case .response(let response) = event { _ = (response.code, response.sizes, response.identifiers, response.mailbox?.size, response.capabilities) }
+            }
+            _ = pop3.receive(Data(client.utf8) + data + line, fromServer: false)
+        }
+        for start in ["* 1 FETCH (ENVELOPE (", "* 1 FETCH (BODYSTRUCTURE ((", "* 1 FETCH (BODY[", "* LIST (", "* ESEARCH ", "* STATUS a (", "* OK [", "+ ", "a OK ", "* "] {
+            for event in imap.receive(Data(start.utf8) + data + line, fromServer: true) {
+                guard case .response(let response) = event else { continue }
+                _ = (response.fetch?.sections.map(\.entity), response.mailbox?.name, response.searchResult, response.mailboxStatus?.name, response.capabilities)
+            }
+            _ = imap.receive(Data("a APPEND {1}\n".utf8) + data + line, fromServer: false)
+        }
+        for (server, client) in [("220 ", "USER "), ("227 (", "PASV"), ("229 (", "EPSV"), ("200 ", "EPRT |"), ("150 ", "RETR ")] {
+            _ = ftp.receive(Data(client.utf8) + data + line, fromServer: false)
+            _ = ftp.receive(Data(server.utf8) + data + line, fromServer: true)
+        }
+        _ = (FTPListEntry.parseFacts(text), FTPListEntry.parseUnixList(text))
+        var http = HTTPConnection()
+        for part in ["GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n", "GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\n"] {
+            _ = http.receive(Data(part.utf8) + data, fromServer: false)
+        }
+        _ = http.receive(Data("HTTP/1.1 101 a\r\nUpgrade: websocket\r\n\r\n".utf8) + data, fromServer: true)
+        _ = (HTTPSetCookie(text), HTTPByteRange.parse("bytes=" + text), HTTPContentRange("bytes " + text), HTTPPreference.parseList(text))
+        _ = (ServerSentEvent.parse(data), HTTPForm(urlEncoded: text), HTTPAuthentication(text), HTTPAuthentication.parseList(text))
+        _ = (try? SessionDescription.parse(data), try? SessionDescription.parse(Data("v=0\nm=audio 1 a 0\na=crypto:".utf8) + data))
+        for type in ["application/sdp", "application/pidf+xml", "application/isup", "application/dtmf-relay", "application/simple-message-summary", "message/sipfrag"] {
+            let head = Data("REGISTER a SIP/2.0\r\nVia: \(text)\r\nContact: \(text)\r\nc: \(type)\r\n\r\n".utf8)
+            guard let sip = try? SIPDecoder().decode(head + data).layer as? SIP else { continue }
+            _ = (sip.vias, sip.registration, sip.sessionDescription, sip.presence, sip.telephoneMessage?.name, sip.keyPress, sip.messageSummary, sip.fragment)
+        }
+        for mark in "+-:$*_#,(!=%~>|" { _ = RESPFramer.parse(Data("\(mark)".utf8) + data + Data("\r\n".utf8)) }
+        _ = (RESPFramer.parseCommand(data + line), RESPFramer.parse(Data("$?\r\n;".utf8) + data))
+        var flows = NetFlowSession()
+        for version in [9, 10] as [UInt8] {
+            for set in [0, 1, 2, 3] as [UInt8] {
+                let header = Data([0, version, 0xFF, 0xFF] + Array(repeating: 0, count: version == 9 ? 16 : 12))
+                let length = UInt8(4 + min(data.count, 200))
+                guard let message = try? NetFlowDecoder().decode(header + Data([0, set, 0, length]) + data.prefix(200) + Data([1, 0, 0, length]) + data).layer as? NetFlow
+                else { continue }
+                _ = try? flows.receive(message)
+            }
         }
     }
 }

@@ -43,11 +43,14 @@ let standardUDPPortRoutes: [PortRoute] = [
     PortRoute(port: 1812, layerType: .radius),
     PortRoute(port: 1813, layerType: .radius),
     PortRoute(port: 5060, layerType: .sip),
+    PortRoute(port: 5683, layerType: .coap),
+    PortRoute(port: 88, layerType: .kerberos),
     PortRoute(port: 2152, layerType: .gtpv1),
     PortRoute(port: 3784, match: .destination, layerType: .bfd),
     PortRoute(port: 4784, match: .destination, layerType: .bfd),
     PortRoute(port: 514, match: .destination, layerType: .syslog),
     PortRoute(port: 2055, match: .destination, layerType: .netflow),
+    PortRoute(port: 4739, match: .destination, layerType: .netflow),
     PortRoute(port: 6343, match: .destination, layerType: .sflow),
 ]
 
@@ -182,6 +185,8 @@ enum StandardDecoders {
         register(.wireGuard, WireGuardDecoder())
         register(.radius, RADIUSDecoder())
         register(.sip, SIPDecoder())
+        register(.coap, CoAPDecoder())
+        register(.kerberos, KerberosDecoder())
         register(.gtpv1, GTPv1Decoder())
         register(.bfd, BFDDecoder())
         register(.syslog, SyslogDecoder())

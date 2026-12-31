@@ -52,8 +52,8 @@ public struct UDP: Layer {
 /// The standard routes (``DecoderRegistry/udpPortRoutes``) send well-known
 /// ports to application decoders — DNS/mDNS/LLMNR (53/5353/5355), DHCPv4
 /// (67/68), DHCPv6 (546/547), NTP (123), VXLAN (4789), Geneve (6081), L2TP
-/// (1701), WireGuard (51820), RADIUS (1812/1813), SIP (5060), GTPv1-U (2152),
-/// BFD (3784/4784), Syslog (514), NetFlow (2055), sFlow (6343) — and the
+/// (1701), WireGuard (51820), RADIUS (1812/1813), SIP (5060), CoAP
+/// (5683), Kerberos (88), GTPv1-U (2152), BFD (3784/4784), Syslog (514), NetFlow (2055), IPFIX (4739), sFlow (6343) — and the
 /// standard sniffers recognize QUIC long headers on 443 and DTLS records on
 /// any port; everything else becomes opaque ``Payload``.
 public struct UDPDecoder: LayerDecoder {
@@ -83,10 +83,12 @@ public struct UDPDecoder: LayerDecoder {
         case (51820, _), (_, 51820): return .wireGuard
         case (1812, _), (_, 1812), (1813, _), (_, 1813): return .radius
         case (5060, _), (_, 5060): return .sip
+        case (5683, _), (_, 5683): return .coap
+        case (88, _), (_, 88): return .kerberos
         case (_, 2152), (2152, _): return .gtpv1
         case (_, 3784), (_, 4784): return .bfd
         case (_, 514): return .syslog
-        case (_, 2055): return .netflow
+        case (_, 2055), (_, 4739): return .netflow
         case (_, 6343): return .sflow
         default:
             return inspectSecurity && DTLSDecoder.looksLikeDTLSRecord(payload) ? .dtls : .payload

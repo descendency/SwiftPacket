@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import SwiftPacket
 
@@ -23,5 +24,14 @@ struct PackageInfoTests {
         #expect(!version.isEmpty)
         // libpcap conventionally prefixes its version string with "libpcap".
         #expect(version.contains("libpcap"))
+    }
+
+    @Test("the version is that of the newest release in the changelog")
+    func versionMatchesChangelog() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let changelog = try String(contentsOf: root.appendingPathComponent("CHANGELOG.md"), encoding: .utf8)
+        let newest = changelog.split(separator: "\n").first { $0.hasPrefix("## [") && !$0.contains("Unreleased") }
+        #expect(newest?.hasPrefix("## [\(SwiftPacket.version)]") == true)
     }
 }

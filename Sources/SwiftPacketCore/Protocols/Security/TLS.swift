@@ -40,6 +40,8 @@ public struct TLSAlert: Sendable, Hashable {
     /// Alert description code (e.g. 0 = close_notify, 40 = handshake_failure, 42 = bad_certificate).
     public let descriptionCode: UInt8
 
+    public init(level: UInt8, descriptionCode: UInt8) { (self.level, self.descriptionCode) = (level, descriptionCode) }
+
     public var isFatal: Bool { level == 2 }
 
     public var descriptionName: String {
@@ -47,6 +49,7 @@ public struct TLSAlert: Sendable, Hashable {
         case 0: return "close_notify"
         case 10: return "unexpected_message"
         case 20: return "bad_record_mac"
+        case 22: return "record_overflow"
         case 40: return "handshake_failure"
         case 42: return "bad_certificate"
         case 43: return "unsupported_certificate"
@@ -61,10 +64,14 @@ public struct TLSAlert: Sendable, Hashable {
         case 70: return "protocol_version"
         case 71: return "insufficient_security"
         case 80: return "internal_error"
+        case 86: return "inappropriate_fallback"
         case 90: return "user_canceled"
         case 109: return "missing_extension"
         case 110: return "unsupported_extension"
         case 112: return "unrecognized_name"
+        case 113: return "bad_certificate_status_response"
+        case 115: return "unknown_psk_identity"
+        case 116: return "certificate_required"
         case 120: return "no_application_protocol"
         default: return "alert-\(descriptionCode)"
         }
@@ -166,6 +173,71 @@ public struct QUICTransportParameters: Sendable, Hashable {
     public let initialSourceConnectionID: Data?
     public let retrySourceConnectionID: Data?
     public let rawParameters: [RawParameter]
+
+    /// Where a client may continue after the handshake.
+    public struct PreferredAddress: Sendable, Hashable {
+        public let ipv4: IPv4Address
+        public let ipv4Port: UInt16
+        public let ipv6: IPv6Address
+        public let ipv6Port: UInt16
+        public let connectionID: Data
+        public let statelessResetToken: Data
+    }
+
+    /// The versions that one side can use (RFC 9368).
+    public struct VersionInformation: Sendable, Hashable {
+        public let chosen: UInt32
+        public let available: [UInt32]
+    }
+
+    /// The raw value of a parameter, or nil.
+    public subscript(id: UInt64) -> Data? { rawParameters.first { $0.id == id }?.value }
+
+    /// A server that has lost its state ends the connection with these 16 bytes.
+    public var statelessResetToken: Data? { self[0x02] }
+    /// The largest DATAGRAM frame that the sender takes (RFC 9221).
+    public var maxDatagramFrameSize: UInt64? {
+        guard let value = self[0x20] else { return nil }
+        var reader = ByteReader(value)
+        return try? reader.readQUICInteger()
+    }
+    /// Whether packets to the sender may clear the fixed bit (RFC 9287).
+    public var greasesQUICBit: Bool { self[0x2AB2] != nil }
+    public var preferredAddress: PreferredAddress? {
+        guard let value = self[0x0D] else { return nil }
+        var reader = ByteReader(value)
+        guard let ipv4 = try? reader.readUInt32(), let ipv4Port = try? reader.readUInt16(),
+            let high = try? reader.readUInt64(), let low = try? reader.readUInt64(),
+            let ipv6Port = try? reader.readUInt16(), let connectionID = try? reader.readVector8(),
+            let token = try? reader.readBytes(16)
+        else { return nil }
+        return PreferredAddress(
+            ipv4: IPv4Address(rawValue: ipv4), ipv4Port: ipv4Port, ipv6: IPv6Address(high: high, low: low),
+            ipv6Port: ipv6Port, connectionID: connectionID, statelessResetToken: token)
+    }
+    public var versionInformation: VersionInformation? {
+        guard let value = self[0x11], value.count >= 4, value.count % 4 == 0 else { return nil }
+        var reader = ByteReader(value)
+        let versions = (0..<(value.count / 4)).compactMap { _ in try? reader.readUInt32() }
+        return VersionInformation(chosen: versions[0], available: Array(versions.dropFirst()))
+    }
+
+    /// The registered name of a parameter, `reserved` for one that receivers must ignore, or nil.
+    public static func name(of id: UInt64) -> String? {
+        let names = [
+            "original_destination_connection_id", "max_idle_timeout", "stateless_reset_token", "max_udp_payload_size",
+            "initial_max_data", "initial_max_stream_data_bidi_local", "initial_max_stream_data_bidi_remote",
+            "initial_max_stream_data_uni", "initial_max_streams_bidi", "initial_max_streams_uni", "ack_delay_exponent",
+            "max_ack_delay", "disable_active_migration", "preferred_address", "active_connection_id_limit",
+            "initial_source_connection_id", "retry_source_connection_id", "version_information",
+        ]
+        if id < names.count { return names[Int(id)] }
+        switch id {
+        case 0x20: return "max_datagram_frame_size"
+        case 0x2AB2: return "grease_quic_bit"
+        default: return id % 31 == 27 ? "reserved" : nil
+        }
+    }
 
     /// Parses RFC 9000 §18.2 QUIC transport parameters from the body of TLS
     /// extension `0x0039` (or draft `0xFFA5`).

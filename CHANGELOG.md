@@ -6,6 +6,82 @@ All notable changes to SwiftPacket are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-31
+
+- Decode CoAP on UDP port 5683: message type, code, token, every registered
+  option with its typed value, block-wise transfer and content format.
+- Decode Kerberos datagrams on UDP port 88 into a `Kerberos` layer.
+- Add `TACACSPlusPacket`, which frames TACACS+ over TCP and reads
+  authentication, authorization and accounting bodies with the shared secret.
+- `SIP.header(_:)` finds a header by its full name when the message uses the
+  one-letter form, and `SIP.values(of:)` returns every value.
+- Add `SIPFramer` and `SyslogTCPFramer` for SIP and syslog in TCP streams.
+- Read what BGP messages hold: capabilities, path attributes, communities,
+  routes of all common families, EVPN routes, flow specifications,
+  notifications and route refreshes. Accept messages of up to 65535 bytes.
+- Read the bodies of all public Modbus functions, with diagnostics, exceptions
+  and device identification.
+- Add `MySQLSession` and `PostgreSQLSession`, which follow a connection and give
+  each packet its meaning: logins, commands, columns, rows, statuses, errors,
+  copies, replication, and compressed MySQL packets.
+- Add `TLSSessionDecryptor`, which opens all records of a TLS 1.2 or 1.3
+  connection with the secrets of a key log, and `TLSRecord.parse(_:)`.
+- NTP: name kiss codes and reference clocks, read extension fields and
+  authenticators, check MD5, SHA-1 and AES-CMAC codes, open the encrypted fields
+  of Network Time Security, and read control variables and lists of hosts.
+- DHCPv4: `DHCPOption.content` gives typed values for all common options, relay
+  agent facts and vendor options. Name the messages of lease queries. Add
+  `bootServerName` and `bootFile`.
+- Add `Syslog.contents` with the header, the structured data and the text of
+  both forms, and CEF, LEEF, JSON, Cisco and name-value bodies.
+- DNS: `DNSResourceRecord.content` gives the meaning of 40 record types, and
+  `DNSOPTInfo.options` those of EDNS options. Add `authenticData`,
+  `checkingDisabled`, `opcodeName` and more names of types and codes.
+- Add `LDAPMessage.body` with every field of all operations, `controls`, filters
+  in the form of RFC 4515, and messages under the protection of a SASL login.
+- Add `KerberosMessage.contents` with names, options, addresses, tickets, errors
+  and preauthentication data, and `KerberosMessage.parse(token:)`.
+- Add `SMB2Message.contents` with every field of all SMB 2 and 3 messages,
+  `SMB2Message.parseAll(_:)` for chained ones, and parsers for file information,
+  directory lists, changes, security descriptors, control requests, DFS
+  referrals and remote procedure calls (`DCERPCMessage`).
+- Add `SMB2Connection`, which opens encrypted SMB 3 messages and checks
+  signatures with a session key, and `SPNEGOToken`.
+- Add `TLSHandshakeReader`, which reads every handshake message of SSL 3 to
+  TLS 1.3 with typed extensions, and AES-CCM for TLS 1.3 records.
+- Add `HTTP2Connection`, which follows both sides with header compression and
+  flow control, `HTTP2Frame.contents()` for every frame type, and
+  `HPACKDecoder.decodeBlock`, which keeps how each field was written.
+- Add `QUICConnection`, which opens the packets of QUIC versions 1 and 2 with
+  the secrets of a key log, across key updates and retries. Read all frames,
+  streams in order, and more transport parameters.
+- Add `HTTP3Connection` and `QPACKDecoder` for the streams, frames and dynamic
+  tables of HTTP/3, and `HTTP3Datagram`.
+- Add `SSHConnection`, which opens SSH packets with the secrets of a key log,
+  `SSHMessage` for all messages, `SFTPPacket` and `SCPMessage`.
+- Add `GRPCMessage` and `WebSocketFrame`.
+- Add `SMTPConnection`, `POP3Connection`, `IMAPConnection`, `HTTPConnection` and
+  `FTPConnection`, which follow both sides and pair commands with replies, with
+  SASL logins and the change to TLS.
+- Add `MIMEEntity` with parts, encodings and addresses, `DKIMSignature`, which
+  checks the body hash but not the signature, and `PGPArmor`.
+- Add typed IMAP data: `IMAPFetch`, `IMAPEnvelope` and `IMAPBodyStructure`.
+- SIP: read addresses, routes, credentials, events, presence, tones and session
+  descriptions (`SessionDescription`).
+- HTTP: read cookies, ranges, preferences, credentials, forms and server-sent
+  events, and expand gzip and deflate bodies.
+- Add `NetFlowSession`, which keeps the templates of NetFlow 9 and IPFIX and
+  reads their records with the names and types of IANA's registry.
+- **Breaking:** `RESPValue.null` is now `.null(_:)` with the form it was written
+  in. `RESPValue` also has cases for the rest of RESP3, so a `switch` over it
+  needs them.
+- Decode IPFIX on its registered UDP port 4739. It was read only on port 2055.
+- `SwiftPacket.version` said 0.7.0 in release 0.8.0.
+- NetFlow 9: `observationDomainID` now gives the source ID. It was nil.
+- `TLSSessionDecryptor` returns nil for a record that it cannot open. It gave
+  the sealed bytes as if they were clear.
+- Add `Inflate` for DEFLATE, zlib and gzip data, and `JSONValue`.
+
 ## [0.8.0] — 2026-12-31
 
 - Serialize decoded TLS, DTLS, QUIC, SIP, NetFlow, sFlow and Linux SLL2 layers

@@ -35,6 +35,19 @@ struct KerberosTests {
         #expect(ldap.isStartTLS)
     }
 
+    @Test("a datagram on port 88 decodes and a length before it does not")
+    func datagram() throws {
+        let error = X509Fixtures.der(
+            0x7E,
+            X509Fixtures.der(
+                0x30, [0xA0, 3, 2, 1, 5, 0xA1, 3, 2, 1, 30, 0xA6, 3, 2, 1, 25]))
+        let udp = [0x00, 0x58, 0xC3, 0x50, 0, UInt8(8 + error.count), 0, 0] + error
+        let packet = Packet.decode(Data(udp), startingAt: .udp, using: .standard)
+        #expect(packet.layer(Kerberos.self)?.message.errorCode == 25)
+        #expect(throws: DecodingError.self) { try KerberosDecoder().decode(Data([0, 0, 0, UInt8(error.count)] + error)) }
+        #expect(throws: DecodingError.self) { try KerberosDecoder().decode(Data()) }
+    }
+
     @Test("versions too large for Int are rejected without trapping")
     func hugeVersions() {
         let der = X509Fixtures.der
