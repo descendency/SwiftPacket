@@ -1060,13 +1060,14 @@ private func allCases() -> [any RoundTripCase] {
             transmitTimestamp: $0.transmitTimestamp)
     }
     ntp.craft = { r in
-        (NTP(leapIndicator: UInt8(r.int(0...3)), version: UInt8(r.int(0...7)), mode: UInt8(r.int(0...7)),
+        (NTP(leapIndicator: UInt8(r.int(0...3)), version: UInt8(r.int(0...7)), mode: UInt8(r.int(0...5)),
              stratum: r.u8(), poll: Int8(bitPattern: r.u8()), precision: Int8(bitPattern: r.u8()), rootDelay: r.u32(),
              rootDispersion: r.u32(), referenceID: r.u32(), referenceTimestamp: r.u64(), originTimestamp: r.u64(),
              receiveTimestamp: r.u64(), transmitTimestamp: r.u64()), Data())
     }
     ntp.fields = [\.leapIndicator, \.version, \.mode, \.stratum, \.poll, \.precision, \.rootDelay, \.rootDispersion,
                   \.referenceID, \.referenceTimestamp, \.originTimestamp, \.receiveTimestamp, \.transmitTimestamp]
+    ntp.notes = ["NTP: control and private messages (modes 6 and 7) are decode-only; the field initializer writes a time message."]
     cases.append(ntp)
 
     var radius = Case(RADIUS.self, decoder: RADIUSDecoder())

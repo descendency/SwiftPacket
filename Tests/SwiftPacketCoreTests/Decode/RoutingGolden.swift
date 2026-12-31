@@ -6,6 +6,7 @@
 // 95 lines were later updated for decoder fixes, not routing changes:
 // atomic IPv6 fragments and bytes after "no next header" decode further, L2TP
 // versions other than 2 are rejected, ERSPAN III follows its frame type.
+// 13 lines were updated later: NTP control and private messages decode.
 // swiftlint:disable all
 enum RoutingGolden {
     static let text = #"""
@@ -2386,7 +2387,7 @@ e9d1c3bf7f8a5278 1 Ethernet|ARP
 be249d760222743b 1 Ethernet|IPv4|UDP|DecodeFailure @ Ethernet|IPv4|UDP|!DNS
 7503213508e953fa 12 IPv4|SCTP
 274dda408f3caa32 113 LinuxSLL|Payload
-83752a23df87a41f 1 Ethernet|IPv6|UDP|DecodeFailure @ Ethernet|IPv6|UDP|!NTP
+83752a23df87a41f 1 Ethernet|IPv6|UDP|NTP
 151eb41c71880796 1 Ethernet|802.1Q|MPLS|Payload
 63106cecdebb5aa7 12 IPv6|Payload
 ce3360c700be5c5b 1 Ethernet|MPLS|Payload
@@ -4800,8 +4801,8 @@ daaabdc533e23a17 12 IPv4|UDP|DHCPv6
 ff972063bb2a695d 12 IPv4|UDP|DHCPv6
 94ccfd6ea9316962 12 IPv4|TCP|Payload
 2ad5fb54744dab2c 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
-781b288b44bbfd7f 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
-fbb36df00717467c 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
+781b288b44bbfd7f 12 IPv4|UDP|NTP
+fbb36df00717467c 12 IPv4|UDP|NTP
 2035e136f01b5b54 12 IPv4|TCP|Payload
 ad0d39abe01c9bd2 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 4823552609e3c50b 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
@@ -4811,8 +4812,8 @@ ad0d39abe01c9bd2 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 cfad21f4c6232725 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 d9875528de040d2e 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 741b51dbd7d7281c 12 IPv4|TCP|Payload
-19aa907d8240c901 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
-ec53ed917623fb2f 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
+19aa907d8240c901 12 IPv4|UDP|NTP
+ec53ed917623fb2f 12 IPv4|UDP|NTP
 6163fbb41148b3a3 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 7c2349ba08766bf2 12 IPv4|TCP|TLS
 f6dfabb9f1a368f3 12 IPv4|UDP|NTP
@@ -4821,9 +4822,9 @@ df165982feae5f07 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 c2e3074907699d2b 12 IPv4|TCP|Payload
 32e0d7533e5ffc9c 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 325ff26ab02744da 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
-b340d3938e3282af 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
+b340d3938e3282af 12 IPv4|UDP|NTP
 a9b8c26a26211661 12 IPv4|TCP|Payload
-5b21d8baae3ccbf1 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
+5b21d8baae3ccbf1 12 IPv4|UDP|NTP
 526ca6d8f54e5d47 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 fe9f07f29fe24133 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
 7b711f931bb6b05b 12 IPv4|TCP|Payload
@@ -4919,7 +4920,7 @@ ecacdc68072f8530 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!DNS
 55220726f1b1e3b7 12 IPv4|UDP|DHCPv6
 166d3843e5ead96f 12 IPv4|UDP|DHCPv6
 1cb9c4ef1bb43c9f 12 IPv4|TCP|Payload
-e472ef136b1dfbba 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
+e472ef136b1dfbba 12 IPv4|UDP|NTP
 2a18a21fa82e680a 12 IPv4|UDP|VXLAN|Ethernet|LLC|Payload
 120ab0f6f2158eec 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 90385648b6132e0c 12 IPv4|TCP|Payload
@@ -4999,7 +5000,7 @@ f294099b925caa72 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!DHCPv4
 b5d5e8fb0b162efe 12 IPv4|UDP|DHCPv6
 e1e4abe3c043fe4b 12 IPv4|UDP|DHCPv6
 e4a9bb7988e668b8 12 IPv4|TCP|Payload
-0612be6069a69499 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
+0612be6069a69499 12 IPv4|UDP|NTP
 191de798a5756d76 12 IPv4|UDP|VXLAN|Ethernet|Payload
 be143fcfdbb962a2 12 IPv4|UDP|Geneve|Payload
 a1460ae245aa377b 12 IPv4|TCP|Payload
@@ -5239,7 +5240,7 @@ da9df9d3a2ad3984 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!DNS
 7eec7fd5f5dc0e52 12 IPv4|UDP|DHCPv6
 76308f04ad846abd 12 IPv4|UDP|DHCPv6
 237ce1fc78aa6536 12 IPv4|TCP|Payload
-2a9134081a42b87f 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
+2a9134081a42b87f 12 IPv4|UDP|NTP
 65b94c4800c5aebf 12 IPv4|UDP|VXLAN|Ethernet|LLC|Payload
 742666cd64d79f5a 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 4e42e3238d5fc045 12 IPv4|TCP|Payload
@@ -5399,7 +5400,7 @@ dfb7e3ebc5331e89 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!DHCPv4
 3b202de5d81874af 12 IPv4|UDP|DHCPv6
 bcd7b3c257f5860c 12 IPv4|UDP|DHCPv6
 53665599636bc959 12 IPv4|TCP|Payload
-75be5d2b4600acb9 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
+75be5d2b4600acb9 12 IPv4|UDP|NTP
 1e48d42e55dcc75a 12 IPv4|UDP|VXLAN|Ethernet|LLC|Payload
 67c6d4ef8440f2e1 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 4e6aa1f63f752998 12 IPv4|TCP|Payload
@@ -5559,7 +5560,7 @@ d2d360b17bf40f89 12 IPv4|TCP|TLS
 94d8547e9845667f 12 IPv4|UDP|DHCPv6
 9e914321aa8114eb 12 IPv4|UDP|DHCPv6
 0158099e28a01542 12 IPv4|TCP|Payload
-83b637754a0d1a21 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
+83b637754a0d1a21 12 IPv4|UDP|NTP
 3a086d0eb9163853 12 IPv4|UDP|VXLAN|Ethernet|LLC|Payload
 6e218d80353f2cdf 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!Geneve
 38e5ec3c9c073e89 12 IPv4|TCP|Payload
@@ -5639,7 +5640,7 @@ c1ef8f910e58370b 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!DHCPv4
 36f81264b2944d0c 12 IPv4|UDP|DHCPv6
 19d838163b705046 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!DHCPv6
 76b70a97e6d35265 12 IPv4|TCP|Payload
-3f1b426da91a8097 12 IPv4|UDP|DecodeFailure @ IPv4|UDP|!NTP
+3f1b426da91a8097 12 IPv4|UDP|NTP
 2f729ab9dfd63474 12 IPv4|UDP|VXLAN|Ethernet|Payload
 2df6a271ed0e5468 12 IPv4|UDP|Geneve|Payload
 76a5afd7c5479186 12 IPv4|TCP|Payload

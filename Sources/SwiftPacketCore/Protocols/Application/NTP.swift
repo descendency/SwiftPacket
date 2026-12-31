@@ -1,6 +1,10 @@
 import Foundation
 
 /// An NTP packet header (RFC 5905), UDP port 123.
+///
+/// Messages of mode 6 and 7 are not about time. Their content is in ``control``
+/// or ``privateMessage``, and the leap indicator and all fields from
+/// ``stratum`` to ``transmitTimestamp`` have no meaning.
 public struct NTP: Layer {
     public static let layerType = LayerType.ntp
 
@@ -22,6 +26,45 @@ public struct NTP: Layer {
     public let originTimestamp: UInt64
     public let receiveTimestamp: UInt64
     public let transmitTimestamp: UInt64
+    /// The content of a decoded control message (mode 6).
+    public let control: Control?
+    /// The content of a decoded private message (mode 7).
+    public let privateMessage: Private?
+
+    /// An NTP control message (RFC 9327 §2), as `ntpq` sends it.
+    public struct Control: Sendable, Hashable {
+        public let isResponse: Bool
+        public let isError: Bool
+        /// More fragments of the response follow.
+        public let hasMore: Bool
+        /// 1 = read status, 2 = read variables, …
+        public let opcode: UInt8
+        public let sequence: UInt16
+        public let status: UInt16
+        public let associationID: UInt16
+        /// Where ``data`` belongs in the whole response.
+        public let offset: UInt16
+        /// The captured data, without padding and authenticator.
+        public let data: Data
+    }
+
+    /// A private message of the reference implementation, as `ntpdc` sends it.
+    public struct Private: Sendable, Hashable {
+        public let isResponse: Bool
+        /// More packets of the response follow.
+        public let hasMore: Bool
+        public let isAuthenticated: Bool
+        public let sequence: UInt8
+        public let implementation: UInt8
+        /// 42 = list of recent clients (`monlist`), …
+        public let requestCode: UInt8
+        /// 0 = no error.
+        public let errorCode: UInt8
+        public let itemCount: UInt16
+        public let itemSize: UInt16
+        /// Everything after the eight bytes of the header.
+        public let data: Data
+    }
 
     fileprivate let bytes: Data
     public var layerContents: Data { bytes }
@@ -55,18 +98,26 @@ public struct NTP: Layer {
         self.originTimestamp = originTimestamp
         self.receiveTimestamp = receiveTimestamp
         self.transmitTimestamp = transmitTimestamp
+        self.control = nil
+        self.privateMessage = nil
         self.bytes = Data()
     }
 
+    fileprivate init(first: UInt8, control: Control? = nil, privateMessage: Private? = nil, bytes: Data) {
+        self.init(
+            first: first, stratum: 0, poll: 0, precision: 0, rootDelay: 0, rootDispersion: 0, referenceID: 0,
+            referenceTimestamp: 0, originTimestamp: 0, receiveTimestamp: 0, transmitTimestamp: 0,
+            control: control, privateMessage: privateMessage, bytes: bytes)
+    }
+
     fileprivate init(
-        leapIndicator: UInt8, version: UInt8, mode: UInt8, stratum: UInt8, poll: Int8,
-        precision: Int8, rootDelay: UInt32, rootDispersion: UInt32, referenceID: UInt32,
-        referenceTimestamp: UInt64, originTimestamp: UInt64, receiveTimestamp: UInt64,
-        transmitTimestamp: UInt64, bytes: Data
+        first: UInt8, stratum: UInt8, poll: Int8, precision: Int8, rootDelay: UInt32, rootDispersion: UInt32,
+        referenceID: UInt32, referenceTimestamp: UInt64, originTimestamp: UInt64, receiveTimestamp: UInt64,
+        transmitTimestamp: UInt64, control: Control? = nil, privateMessage: Private? = nil, bytes: Data
     ) {
-        self.leapIndicator = leapIndicator
-        self.version = version
-        self.mode = mode
+        self.leapIndicator = first >> 6
+        self.version = (first >> 3) & 0x07
+        self.mode = first & 0x07
         self.stratum = stratum
         self.poll = poll
         self.precision = precision
@@ -77,6 +128,8 @@ public struct NTP: Layer {
         self.originTimestamp = originTimestamp
         self.receiveTimestamp = receiveTimestamp
         self.transmitTimestamp = transmitTimestamp
+        self.control = control
+        self.privateMessage = privateMessage
         self.bytes = bytes
     }
 
@@ -88,6 +141,7 @@ public struct NTP: Layer {
         case 4: return "server"
         case 5: return "broadcast"
         case 6: return "control"
+        case 7: return "private"
         default: return "mode-\(mode)"
         }
     }
@@ -105,13 +159,23 @@ public struct NTP: Layer {
     public var transmitDate: Date? { Self.date(fromTimestamp: transmitTimestamp) }
 }
 
-/// Decodes the fixed 48-byte NTP header.
+/// Decodes the fixed 48-byte NTP header, or a control or private message.
 public struct NTPDecoder: LayerDecoder {
     public init() {}
 
     public func decode(_ data: Data) throws -> DecodeResult {
         var reader = ByteReader(data)
         let first = try reader.readUInt8()
+        switch first & 0x07 {
+        case 6:
+            return DecodeResult(
+                layer: NTP(first: first, control: try Self.control(&reader), bytes: data), next: .done)
+        case 7:
+            return DecodeResult(
+                layer: NTP(first: first, privateMessage: try Self.privateMessage(first, &reader), bytes: data),
+                next: .done)
+        default: break
+        }
         let stratum = try reader.readUInt8()
         let poll = Int8(bitPattern: try reader.readUInt8())
         let precision = Int8(bitPattern: try reader.readUInt8())
@@ -124,9 +188,7 @@ public struct NTPDecoder: LayerDecoder {
         let transmitTimestamp = try reader.readUInt64()
 
         let layer = NTP(
-            leapIndicator: first >> 6,
-            version: (first >> 3) & 0x07,
-            mode: first & 0x07,
+            first: first,
             stratum: stratum,
             poll: poll,
             precision: precision,
@@ -140,6 +202,34 @@ public struct NTPDecoder: LayerDecoder {
             bytes: data
         )
         return DecodeResult(layer: layer, next: .done)
+    }
+
+    private static func control(_ reader: inout ByteReader) throws -> NTP.Control {
+        let flags = try reader.readUInt8()
+        let sequence = try reader.readUInt16()
+        let status = try reader.readUInt16()
+        let associationID = try reader.readUInt16()
+        let offset = try reader.readUInt16()
+        let count = Int(try reader.readUInt16())
+        return NTP.Control(
+            isResponse: flags & 0x80 != 0, isError: flags & 0x40 != 0, hasMore: flags & 0x20 != 0,
+            opcode: flags & 0x1F, sequence: sequence, status: status, associationID: associationID,
+            offset: offset, data: Data(try reader.readBytes(min(count, reader.remaining))))
+    }
+
+    /// RFC 5905 reserves mode 7 for private use. This is the header of the
+    /// reference implementation, from its `ntp_request.h`.
+    private static func privateMessage(_ first: UInt8, _ reader: inout ByteReader) throws -> NTP.Private {
+        let second = try reader.readUInt8()
+        let implementation = try reader.readUInt8()
+        let requestCode = try reader.readUInt8()
+        let errorAndCount = try reader.readUInt16()
+        let itemSize = try reader.readUInt16()
+        return NTP.Private(
+            isResponse: first & 0x80 != 0, hasMore: first & 0x40 != 0, isAuthenticated: second & 0x80 != 0,
+            sequence: second & 0x7F, implementation: implementation, requestCode: requestCode,
+            errorCode: UInt8(errorAndCount >> 12), itemCount: errorAndCount & 0x0FFF,
+            itemSize: itemSize & 0x0FFF, data: Data(try reader.readBytes(reader.remaining)))
     }
 }
 
