@@ -28,10 +28,17 @@ public struct SIP: Layer {
     public var to: String? { header("To") ?? header("t") }
 }
 
+/// Decodes a SIP message. Line breaks before it are skipped (RFC 3261 §7.5).
+/// A packet with nothing but line breaks is a keep-alive (RFC 5626 §3.5.1) and
+/// becomes a ``Payload``.
 public struct SIPDecoder: LayerDecoder {
     public init() {}
 
-    public func decode(_ data: Data) throws -> DecodeResult {
+    public func decode(_ packet: Data) throws -> DecodeResult {
+        let data = packet.drop { $0 == 0x0D || $0 == 0x0A }
+        if data.isEmpty, !packet.isEmpty {
+            return DecodeResult(layer: Payload(packet), next: .done)
+        }
         let headText: String
         var body = Data()
         if let separator = data.range(of: Data("\r\n\r\n".utf8)) {
@@ -81,7 +88,7 @@ public struct SIPDecoder: LayerDecoder {
         if let length = contentLength.flatMap({ Int($0.value) }), length >= 0 {
             body = body.prefix(length)
         }
-        let layer = SIP(kind: kind, headers: headers, body: Data(body), bytes: data)
+        let layer = SIP(kind: kind, headers: headers, body: Data(body), bytes: packet)
         return DecodeResult(layer: layer, next: .done)
     }
 }

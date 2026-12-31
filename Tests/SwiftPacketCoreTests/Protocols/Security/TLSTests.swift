@@ -179,6 +179,9 @@ struct TLSTests: TLSHelloBuilding {
 
         let sh = try #require(TLSServerHello.parse(Self.buildTLSServerHelloBody(cipher: 0x1302)))
         #expect(sh.cipherSuite == 0x1302)
+        #expect(TLSCipherSuite.name(for: 0x0005) == "TLS_RSA_WITH_RC4_128_SHA")
+        #expect(TLSCipherSuite.name(for: 0x000A) == "TLS_RSA_WITH_3DES_EDE_CBC_SHA")
+        #expect(TLSCipherSuite.name(for: 0x00A8) == "TLS_PSK_WITH_AES_128_GCM_SHA256")
         #expect(TLSCipherSuite.name(for: 0x1301) == "TLS_AES_128_GCM_SHA256")
         #expect(TLSCipherSuite.name(for: 0x1302) == "TLS_AES_256_GCM_SHA384")
         #expect(TLSCipherSuite.name(for: 0xC02F) == "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256")

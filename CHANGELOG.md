@@ -12,6 +12,13 @@ All notable changes to SwiftPacket are documented here. The format follows
   so a packet can be rebuilt without loss.
 - Stop reading the HTTP/2 connection preface as an HTTP/1 request.
 - Make `LayerType.allBuiltIn` public.
+- Decode NTP control and private messages into `NTP.control` and
+  `NTP.privateMessage`. They were read as time messages, so short ones failed
+  and long ones had meaningless times.
+- Decode a SIP keep-alive of line breaks as a `Payload`, and skip line breaks
+  before a SIP message. Both were reported as malformed.
+- Name the cipher suites `TLS_RSA_WITH_RC4_128_SHA`,
+  `TLS_RSA_WITH_3DES_EDE_CBC_SHA` and `TLS_PSK_WITH_AES_128_GCM_SHA256`.
 
 ## [0.7.0] — 2026-12-29
 

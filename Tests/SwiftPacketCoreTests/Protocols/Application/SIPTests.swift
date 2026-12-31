@@ -32,4 +32,22 @@ struct SIPTests {
         let sip = try Self.decode("MESSAGE sip:b@x SIP/2.0\r\n\(header)\r\n\r\n", body: Data("hi there".utf8))
         #expect(sip.body == Data(body.utf8))
     }
+
+    @Test("a keep-alive is a payload and not a broken message", arguments: ["\r\n\r\n", "\r\n"])
+    func keepAlive(text: String) throws {
+        let result = try SIPDecoder().decode(Data(text.utf8))
+        #expect((result.layer as? Payload)?.bytes == Data(text.utf8))
+        #expect(throws: DecodingError.self) { try SIPDecoder().decode(Data()) }
+        #expect(throws: DecodingError.self) { try SIPDecoder().decode(Data("\r\nhello".utf8)) }
+    }
+
+    @Test("line breaks before a message are skipped and kept in its bytes")
+    func leadingLineBreaks() throws {
+        let text = "\r\n\r\nOPTIONS sip:b@x SIP/2.0\r\nCall-ID: 1\r\n\r\nhi"
+        let sip = try Self.decode(text)
+        #expect(sip.kind == .request(method: "OPTIONS", requestURI: "sip:b@x", version: "SIP/2.0"))
+        #expect(sip.callID == "1")
+        #expect(sip.body == Data("hi".utf8))
+        #expect(sip.layerContents == Data(text.utf8))
+    }
 }
