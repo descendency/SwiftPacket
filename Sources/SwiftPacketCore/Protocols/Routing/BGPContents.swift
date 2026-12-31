@@ -508,7 +508,7 @@ public struct BGPPathAttribute: Hashable, Sendable {
                     throw DecodingError.malformed("AS path segment")
                 }
                 let count = try reader.readUInt8()
-                return BGPPathSegment(kind: kind, numbers: try (0..<count).map { _ in try number(wide, &reader) })
+                return BGPPathSegment(kind: kind, numbers: try readList(count) { _ in try number(wide, &reader) })
             }
         }
         func parts(shortType: Bool) throws -> [TLV] {

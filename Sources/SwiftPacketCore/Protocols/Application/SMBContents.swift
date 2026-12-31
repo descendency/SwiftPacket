@@ -79,7 +79,7 @@ public enum SMB2NegotiateContext: Sendable, Equatable {
 
     static func list(_ reader: ByteReader, _ count: Int) throws -> [SMB2NegotiateContext] {
         var reader = reader
-        return try (0..<count).map { index in
+        return try readList(count) { index in
             if index > 0 { try reader.skip((8 - reader.bytesRead % 8) % 8) }
             let (type, length) = (try reader.readUInt16LE(), Int(try reader.readUInt16LE()))
             try reader.skip(4)
@@ -89,7 +89,7 @@ public enum SMB2NegotiateContext: Sendable, Equatable {
 
     private static func parse(_ type: UInt16, _ data: Data) throws -> SMB2NegotiateContext {
         var reader = ByteReader(data)
-        func numbers(_ count: UInt16) throws -> [UInt16] { try (0..<count).map { _ in try reader.readUInt16LE() } }
+        func numbers(_ count: UInt16) throws -> [UInt16] { try readList(count) { _ in try reader.readUInt16LE() } }
         switch type {
         case 1:
             let (count, size) = (try reader.readUInt16LE(), Int(try reader.readUInt16LE()))
@@ -299,7 +299,7 @@ extension SMB2Message {
             let (capabilities, guid) = (try reader.readUInt32LE(), try reader.readWindowsUUID())
             let (place, contexts) = (Int(try reader.readUInt32LE()), Int(try reader.readUInt16LE()))
             try reader.skip(2)
-            let dialects = try (0..<count).map { _ in try reader.readUInt16LE() }
+            let dialects = try readList(count) { _ in try reader.readUInt16LE() }
             // Older dialects have a time in the place of the contexts.
             let hasContexts = dialects.contains(0x0311) && contexts > 0
             return .negotiate(
@@ -337,7 +337,7 @@ extension SMB2Message {
             let file = try reader.readFileID()
             return .lock(
                 file,
-                try (0..<count).map { _ in
+                try readList(count) { _ in
                     let (offset, length) = (try reader.readUnsignedLE(8), try reader.readUnsignedLE(8))
                     let flags = try reader.readUInt32LE()
                     try reader.skip(4)
@@ -387,7 +387,7 @@ extension SMB2Message {
         case .negotiate:
             let (mode, dialect, contexts) = (try reader.readUInt16LE(), try reader.readUInt16LE(), Int(try reader.readUInt16LE()))
             let (guid, capabilities) = (try reader.readWindowsUUID(), try reader.readUInt32LE())
-            let sizes = try (0..<3).map { _ in try reader.readUInt32LE() }
+            let sizes = try readList(3) { _ in try reader.readUInt32LE() }
             let time = try reader.readWindowsTime()
             try reader.skip(8)
             let (place, count) = (Int(try reader.readUInt16LE()), Int(try reader.readUInt16LE()))
@@ -489,7 +489,7 @@ extension SMB2Message {
         guard let action = SMB2CreateReply.Action(rawValue: rawAction) else {
             throw DecodingError.invalidValue(field: "SMB create action", value: UInt64(rawAction))
         }
-        let times = try (0..<4).map { _ in try reader.readWindowsTime() }
+        let times = try readList(4) { _ in try reader.readWindowsTime() }
         let (allocated, fileSize) = (try reader.readUnsignedLE(8), try reader.readUnsignedLE(8))
         let attributes = try reader.readUInt32LE()
         try reader.skip(4)

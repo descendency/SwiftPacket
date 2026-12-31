@@ -193,8 +193,8 @@ public struct PostgreSQLSession: Sendable {
             isReplicating = false
             guard let state = PostgreSQLTransactionState(rawValue: try reader.readUInt8()) else { break }
             return .ready(state)
-        case "T": return .rowDescription(try (0..<reader.readUInt16()).map { _ in try PostgreSQLColumn(&reader) })
-        case "D": return .row(try (0..<reader.readUInt16()).map { _ in try Self.value(&reader) })
+        case "T": return .rowDescription(try readList(reader.readUInt16()) { _ in try PostgreSQLColumn(&reader) })
+        case "D": return .row(try readList(reader.readUInt16()) { _ in try Self.value(&reader) })
         case "C": return .commandComplete(PostgreSQLCommandTag(try reader.readZeroTerminatedText()))
         case "I": return .emptyQuery
         case "E": return .error(try PostgreSQLNotice(&reader))
@@ -223,7 +223,7 @@ public struct PostgreSQLSession: Sendable {
         case "v":
             let minor = try reader.readUInt32()
             return .negotiateProtocolVersion(
-                newestMinor: minor, unknownOptions: try (0..<reader.readUInt32()).map { _ in try reader.readZeroTerminatedText() })
+                newestMinor: minor, unknownOptions: try readList(reader.readUInt32()) { _ in try reader.readZeroTerminatedText() })
         case "d": return copy(body)
         case "c": return .copyDone
         default: break
@@ -239,10 +239,10 @@ public struct PostgreSQLSession: Sendable {
     // MARK: Lists
 
     private static func types(_ reader: inout ByteReader) throws -> [PostgreSQLType] {
-        try (0..<reader.readUInt16()).map { _ in PostgreSQLType(id: try reader.readUInt32()) }
+        try readList(reader.readUInt16()) { _ in PostgreSQLType(id: try reader.readUInt32()) }
     }
     private static func formats(_ reader: inout ByteReader) throws -> [PostgreSQLFormat] {
-        try (0..<reader.readUInt16()).map { _ in PostgreSQLFormat(rawValue: try reader.readUInt16()) ?? .text }
+        try readList(reader.readUInt16()) { _ in PostgreSQLFormat(rawValue: try reader.readUInt16()) ?? .text }
     }
     private static func value(_ reader: inout ByteReader) throws -> Data? {
         let count = try reader.readUInt32()
@@ -250,7 +250,7 @@ public struct PostgreSQLSession: Sendable {
     }
     /// No format means text for all values, and one format is that of all values.
     private static func values(_ reader: inout ByteReader, _ formats: [PostgreSQLFormat]) throws -> [PostgreSQLValue] {
-        try (0..<Int(reader.readUInt16())).map { index in
+        try readList(Int(reader.readUInt16())) { index in
             PostgreSQLValue(
                 format: index < formats.count ? formats[index] : formats.first ?? .text, bytes: try value(&reader))
         }

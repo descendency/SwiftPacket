@@ -398,3 +398,13 @@ extension UnsafeRawBufferPointer {
         return bits & 0x8080_8080_8080_8080 == 0
     }
 }
+
+/// Reads a list whose length comes from the packet. A damaged length can promise billions of
+/// elements, so memory grows only with those that are there. `(0..<count).map` would reserve all.
+func readList<Element>(_ count: some BinaryInteger, _ element: (Int) throws -> Element) rethrows -> [Element] {
+    let count = max(0, Int(clamping: count))
+    var result: [Element] = []
+    result.reserveCapacity(min(count, 16))
+    for index in 0..<count { result.append(try element(index)) }
+    return result
+}

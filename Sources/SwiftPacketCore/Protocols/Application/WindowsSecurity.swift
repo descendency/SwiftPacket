@@ -11,7 +11,7 @@ public struct WindowsSID: Sendable, Hashable, CustomStringConvertible {
         guard version == 1 else { throw DecodingError.invalidValue(field: "SID revision", value: UInt64(version)) }
         let count = try reader.readUInt8()
         authority = try reader.readUnsigned(6)
-        parts = try (0..<count).map { _ in try reader.readUInt32LE() }
+        parts = try readList(count) { _ in try reader.readUInt32LE() }
     }
 }
 
@@ -38,7 +38,7 @@ public struct WindowsSecurityDescriptor: Sendable, Equatable {
         guard try reader.readUInt8() == 1 else { throw DecodingError.malformed("An unknown security descriptor") }
         try reader.skip(1)
         control = try reader.readUInt16LE()
-        let places = try (0..<4).map { _ in Int(try reader.readUInt32LE()) }
+        let places = try readList(4) { _ in Int(try reader.readUInt32LE()) }
         func part(_ index: Int) throws -> ByteReader? {
             guard places[index] > 0 else { return nil }
             var reader = ByteReader(data)
@@ -54,7 +54,7 @@ public struct WindowsSecurityDescriptor: Sendable, Equatable {
             try reader.skip(4)
             let count = try reader.readUInt16LE()
             try reader.skip(2)
-            return try (0..<count).map { _ in
+            return try readList(count) { _ in
                 let (type, flags, size) = (try reader.readUInt8(), try reader.readUInt8(), Int(try reader.readUInt16LE()))
                 guard size >= 8 else { throw DecodingError.invalidLength(size) }
                 let mask = try reader.readUInt32LE()

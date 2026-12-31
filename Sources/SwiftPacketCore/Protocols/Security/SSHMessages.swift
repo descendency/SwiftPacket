@@ -158,7 +158,7 @@ public enum SSHMessage: Sendable {
         case 7:
             let count = try reader.readUInt32()
             guard count <= 1024 else { throw DecodingError.malformed("SSH extension count \(count)") }
-            return .extensions(try (0..<count).map { _ in (try reader.readText32(), try reader.readVector32()) })
+            return .extensions(try readList(count) { _ in (try reader.readText32(), try reader.readVector32()) })
         case 20:
             guard let offer = SSHKEXInit.parsePayload(payload) else { throw DecodingError.malformed("SSH KEXINIT") }
             return .keyExchangeInit(offer)
@@ -184,14 +184,14 @@ public enum SSHMessage: Sendable {
                 guard count <= 1024 else { throw DecodingError.malformed("SSH prompt count \(count)") }
                 return .authPrompts(
                     name: name, instruction: instruction,
-                    try (0..<count).map { _ in Prompt(text: try reader.readText32(), echoes: try reader.readFlag()) })
+                    try readList(count) { _ in Prompt(text: try reader.readText32(), echoes: try reader.readFlag()) })
             default: return .other(type: type, reader.readRemaining())
             }
         case 61:
             guard case .keyboardInteractive = method else { return .other(type: type, reader.readRemaining()) }
             let count = try reader.readUInt32()
             guard count <= 1024 else { throw DecodingError.malformed("SSH answer count \(count)") }
-            return .authAnswers(try (0..<count).map { _ in try reader.readText32() })
+            return .authAnswers(try readList(count) { _ in try reader.readText32() })
 
         case 80:
             let (name, wantsReply) = (try reader.readText32(), try reader.readFlag())

@@ -280,7 +280,7 @@ public enum SMB2ControlData: Sendable, Equatable {
             let count = isReply ? 1 : try reader.readUInt16LE()
             return .validateNegotiate(
                 capabilities: capabilities, guid: guid, securityMode: mode,
-                dialects: try (0..<count).map { _ in try reader.readUInt16LE() })
+                dialects: try readList(count) { _ in try reader.readUInt16LE() })
         case "resume-key" where isReply: return .resumeKey(try reader.readBytes(24))
         case "copy-chunk", "copy-chunk-write":
             if isReply {
@@ -291,7 +291,7 @@ public enum SMB2ControlData: Sendable, Equatable {
             guard count <= reader.remaining / 24 else { throw DecodingError.invalidLength(count) }
             return .copyChunks(
                 sourceKey: key,
-                try (0..<count).map { _ in
+                try readList(count) { _ in
                     let chunk = (try reader.readUnsignedLE(8), try reader.readUnsignedLE(8), try reader.readUInt32LE())
                     try reader.skip(4)
                     return chunk
@@ -354,7 +354,7 @@ public struct DFSReferralReply: Sendable, Equatable {
         let count = try reader.readUInt16LE()
         flags = try reader.readUInt32LE()
         var rest = data.dropFirst(8)
-        entries = try (0..<count).map { _ in
+        entries = try readList(count) { _ in
             var reader = ByteReader(rest)
             let entry = rest
             func text(_ place: UInt16) throws -> String {
@@ -378,7 +378,7 @@ public struct DFSReferralReply: Sendable, Equatable {
             }
             if version == 2 { try reader.skip(4) }
             let life = try reader.readUInt32LE()
-            let places = try (0..<3).map { _ in try reader.readUInt16LE() }
+            let places = try readList(3) { _ in try reader.readUInt16LE() }
             if version > 2, flags & 2 != 0 {
                 // A list of names, one after the other.
                 var names = [String]()

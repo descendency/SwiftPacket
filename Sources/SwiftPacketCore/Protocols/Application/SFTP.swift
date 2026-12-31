@@ -144,7 +144,7 @@ public struct SFTPPacket: Sendable, Equatable {
             let count = Int(try reader.readUInt32())
             guard count <= reader.remaining / 12 else { throw DecodingError.malformed("SFTP name count \(count)") }
             return .names(
-                try (0..<count).map { _ in
+                try readList(count) { _ in
                     Entry(
                         name: try reader.readText32(), longName: try reader.readText32(),
                         attributes: try attributes(&reader))

@@ -93,11 +93,11 @@ public struct DCERPCMessage: Sendable, Equatable {
             let count = try reader.readUInt8()
             try reader.skip(3)
             return .bind(
-                try (0..<count).map { _ in
+                try readList(count) { _ in
                     let id = try reader.readUInt16LE()
                     let encodings = try reader.readUInt8()
                     try reader.skip(1)
-                    return Context(id: id, interface: try interface(), encodings: try (0..<encodings).map { _ in try interface() })
+                    return Context(id: id, interface: try interface(), encodings: try readList(encodings) { _ in try interface() })
                 })
         case 12, 15:
             try reader.skip(8)
@@ -108,7 +108,7 @@ public struct DCERPCMessage: Sendable, Equatable {
             try reader.skip(3)
             return .bindAnswer(
                 address: String(decoding: address.prefix { $0 != 0 }, as: UTF8.self),
-                try (0..<count).map { _ in
+                try readList(count) { _ in
                     Answer(result: try reader.readUInt16LE(), reason: try reader.readUInt16LE(), encoding: try interface())
                 })
         default: return .other(data)

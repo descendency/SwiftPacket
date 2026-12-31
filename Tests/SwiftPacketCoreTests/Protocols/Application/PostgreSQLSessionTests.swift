@@ -65,6 +65,18 @@ struct PostgreSQLSessionTests {
         #expect(receive(typed("E", text("") + hexBytes("00000002")), false, &session) == .execute(portal: "", maximumRows: 2))
     }
 
+    @Test("A count of billions reserves no memory for them")
+    func hugeCount() {
+        var session = PostgreSQLSession()
+        _ = session.receive(hexBytes("00000009 00030000 00"), fromServer: false)
+        let message = session.receive(typed("v", hexBytes("00000002 ffffffff") + text("a")), fromServer: true)?.message
+        if case .negotiateProtocolVersion = message { Issue.record("The options are missing") }
+        #expect(throws: DecodingError.self) {
+            var reader = ByteReader(hexBytes("0001 0002"))
+            _ = try readList(UInt64.max) { _ in try reader.readUInt16() }
+        }
+    }
+
     @Test("A bind message with one format for all values")
     func bind() {
         var session = PostgreSQLSession()

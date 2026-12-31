@@ -214,7 +214,7 @@ public struct TLSExtension: Sendable, Equatable {
         var reader = ByteReader(value)
         func numbers(_ list: Data) throws -> [UInt16] {
             var reader = ByteReader(list)
-            return try (0..<(list.count / 2)).map { _ in try reader.readUInt16() }
+            return try readList(list.count / 2) { _ in try reader.readUInt16() }
         }
         func lists(_ all: Data, wide: Bool) throws -> [Data] {
             var (reader, result) = (ByteReader(all), [Data]())
@@ -392,7 +392,7 @@ public struct TLSHandshakeReader: Sendable {
         let methods: [UInt8]
         if fromClient {
             var list = ByteReader(try reader.readVector16())
-            suites = try (0..<(list.count / 2)).map { _ in try list.readUInt16() }
+            suites = try readList(list.count / 2) { _ in try list.readUInt16() }
             methods = Array(try reader.readVector8())
         } else {
             (suites, methods) = ([try reader.readUInt16()], [try reader.readUInt8()])
@@ -430,7 +430,7 @@ public struct TLSHandshakeReader: Sendable {
         var schemes = [UInt16]()
         if (version ?? 0x0303) == 0x0303 {
             var list = ByteReader(try reader.readVector16())
-            schemes = try (0..<(list.count / 2)).map { _ in try list.readUInt16() }
+            schemes = try readList(list.count / 2) { _ in try list.readUInt16() }
         }
         var (list, authorities) = (ByteReader(try reader.readVector16()), [Data]())
         while !list.isAtEnd { authorities.append(try list.readVector16()) }

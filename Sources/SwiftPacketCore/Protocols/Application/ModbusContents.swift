@@ -114,7 +114,7 @@ extension ModbusTCPMessage {
         func words(_ bytes: Data) throws -> [UInt16] {
             guard bytes.count % 2 == 0 else { throw DecodingError.malformed("half a Modbus register") }
             var list = ByteReader(bytes)
-            return try (0..<bytes.count / 2).map { _ in try list.readUInt16() }
+            return try readList(bytes.count / 2) { _ in try list.readUInt16() }
         }
         /// The bytes after a length of one byte.
         func counted() throws -> Data { try reader.readBytes(Int(try byte())) }

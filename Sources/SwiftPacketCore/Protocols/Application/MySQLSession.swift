@@ -628,7 +628,7 @@ public struct MySQLSession: Sendable {
     private func column(_ payload: Data) throws -> MySQLColumn {
         var reader = ByteReader(payload)
         _ = try reader.readMySQLBytes()
-        let texts = try (0..<5).map { _ in try reader.readMySQLText() }
+        let texts = try readList(5) { _ in try reader.readMySQLText() }
         guard try reader.readMySQLNumber() == 12 else {
             throw DecodingError.malformed("The fixed fields of a MySQL column have the wrong length")
         }
