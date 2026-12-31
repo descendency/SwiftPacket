@@ -82,7 +82,7 @@ struct SMBConnectionTests {
     @Test("A client that also speaks SMB 1")
     func old() {
         let names = Data("\u{2}NT LM 0.12\0\u{2}SMB 2.???\0".utf8)
-        let packet = hexBytes("ff534d42 72") + Data(count: 27) + [0, UInt8(names.count), 0] + names
+        let packet = hexBytes("ff534d42 72") + Data(count: 27) + Data([0, UInt8(names.count), 0]) + names
         #expect(SMB1Negotiate.parse(packet)?.dialects == ["NT LM 0.12", "SMB 2.???"])
         var connection = SMB2Connection()
         #expect(connection.receive([0, 0, 0, UInt8(packet.count)] + packet, fromServer: false) == .oldNegotiate(SMB1Negotiate(dialects: ["NT LM 0.12", "SMB 2.???"])))
@@ -94,7 +94,7 @@ struct SMBConnectionTests {
 struct SMBContentsTests {
     private func wide(_ text: String) -> Data { text.data(using: .utf16LittleEndian)! }
     private func message(_ command: UInt8, flags: UInt8 = 0, status: String = "00000000", next: UInt8 = 0, _ body: Data) -> Data {
-        hexBytes("fe534d42 4000 0100 \(status)") + [command, 0, 1, 0, flags, 0, 0, 0, next, 0, 0, 0] + Data(count: 40) + body
+        hexBytes("fe534d42 4000 0100 \(status)") + Data([command, 0, 1, 0, flags, 0, 0, 0, next, 0, 0, 0]) + Data(count: 40) + body
     }
     private let file = SMB2FileID(persistent: 1, volatile: 2)
     private let fileBytes = hexBytes("0100000000000000 0200000000000000")
@@ -104,11 +104,20 @@ struct SMBContentsTests {
         let name = wide("a.txt")
         let key = Data(repeating: 5, count: 16)
         // Two entries: a lease of the second version and a wish for an older version.
-        let lease = hexBytes("50000000 1000 0400 0000 1800 34000000 52714c73 00000000") + key + hexBytes("07000000 04000000")
-            + Data(count: 8) + Data(repeating: 6, count: 16) + hexBytes("0300 0000 00000000")
+        var lease = hexBytes("50000000 1000 0400 0000 1800 34000000 52714c73 00000000")
+        lease += key
+        lease += hexBytes("07000000 04000000")
+        lease += Data(count: 8)
+        lease += Data(repeating: 6, count: 16)
+        lease += hexBytes("0300 0000 00000000")
         let old = hexBytes("00000000 1000 0400 0000 1800 08000000 54577270 00000000 00806c31ca17da01")
-        let body = hexBytes("3900 00ff 02000000") + Data(count: 16) + hexBytes("89001200 80000000 07000000 03000000 40100000")
-            + hexBytes("7800 0a00 88000000 70000000") + name + Data(count: 6) + lease.prefix(80) + old
+        var body = hexBytes("3900 00ff 02000000")
+        body += Data(count: 16)
+        body += hexBytes("89001200 80000000 07000000 03000000 40100000 7800 0a00 88000000 70000000")
+        body += name
+        body += Data(count: 6)
+        body += lease.prefix(80)
+        body += old
         guard case .create(let create)? = SMB2Message.parse(message(5, body))?.contents else {
             throw DecodingError.malformed("no create")
         }
@@ -159,9 +168,17 @@ struct SMBContentsTests {
     @Test("Directory entries and changes")
     func directory() {
         func entry(_ next: String, _ name: String) -> Data {
-            hexBytes(next + "00000000") + Data(count: 32) + hexBytes("0500000000000000 0010000000000000 10000000")
-                + [UInt8(name.count * 2), 0, 0, 0] + Data(count: 4) + hexBytes("0200") + wide("S") + Data(count: 22)
-                + Data(count: 2) + hexBytes("0a00000000000000") + wide(name)
+            var bytes = hexBytes(next + "00000000")
+            bytes += Data(count: 32)
+            bytes += hexBytes("0500000000000000 0010000000000000 10000000")
+            bytes += [UInt8(name.count * 2), 0, 0, 0] as [UInt8]
+            bytes += Data(count: 4)
+            bytes += hexBytes("0200")
+            bytes += wide("S")
+            bytes += Data(count: 24)
+            bytes += hexBytes("0a00000000000000")
+            bytes += wide(name)
+            return bytes
         }
         let list = SMB2DirectoryEntry.parse(entry("70000000", "abcd") + entry("00000000", "e"), level: 37)
         #expect(list?.map(\.name) == ["abcd", "e"])

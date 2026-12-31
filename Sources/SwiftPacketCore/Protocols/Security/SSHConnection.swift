@@ -331,7 +331,8 @@ public struct SSHConnection: Sendable {
             }
 
             func matches(_ code: Data, _ sequence: UInt32, _ bytes: Data) -> Bool {
-                let input = Data((0..<4).map { UInt8(truncatingIfNeeded: sequence >> UInt32(24 - 8 * $0)) }) + bytes
+                var input = withUnsafeBytes(of: sequence.bigEndian) { Data($0) }
+                input += bytes
                 let key = SymmetricKey(data: key)
                 let found: [UInt8]
                 switch hash {

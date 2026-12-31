@@ -81,13 +81,13 @@ struct DNSContentsTests {
         let options = hexBytes("0003 0002 6e31  0008 0007 0001 18 00 c00002  000a 0008 0102030405060708  000b 0002 0064  000c 0003 000000  000f 0005 0012 616263  ffff 0001 00")
         let message = try #require(
             try DNSDecoder().decode(
-                hexBytes("0001 81b0 0000 0000 0000 0001 00 0029 04d0 0000 8000 00") + [UInt8(options.count)] + options).layer as? DNS)
+                hexBytes("0001 81b0 0000 0000 0000 0001 00 0029 04d0 0000 8000 00") + Data([UInt8(options.count)]) + options).layer as? DNS)
         #expect(message.authenticData && message.checkingDisabled && message.recursionAvailable)
-        #expect(
-            message.edns0?.options == [
+        let expected: [DNSEDNSOption] = [
                 .nameServerIdentifier(Data("n1".utf8)), .clientSubnet(family: 1, sourcePrefix: 24, scopePrefix: 0, address: Data([192, 0, 2])),
                 .cookie(client: Data([1, 2, 3, 4, 5, 6, 7, 8]), server: Data()), .keepalive(timeout: 100), .padding(3),
                 .extendedError(code: 18, text: "abc"), .other(code: 0xffff, Data([0])),
-            ])
+        ]
+        #expect(message.edns0?.options == expected)
     }
 }

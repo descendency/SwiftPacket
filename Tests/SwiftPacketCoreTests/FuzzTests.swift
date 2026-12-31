@@ -198,7 +198,7 @@ struct FuzzTests {
             // Every command in both directions, with the places in the body after the header.
             for command in 0..<19 as Range<UInt8> {
                 for flags in [0, 1] as [UInt8] {
-                    let start = hexBytes("fe534d42 4000 0000 00000000") + [command, 0, 0, 0, flags] + Data(count: 47)
+                    let start = hexBytes("fe534d42 4000 0000 00000000") + Data([command, 0, 0, 0, flags]) + Data(count: 47)
                     _ = SMB2Message.parse(start + data)?.contents
                     if data.count > 8 {
                         // Small numbers reach the parts that places and sizes point to.
@@ -305,7 +305,7 @@ struct FuzzTests {
                 _ = (try? SyslogDecoder().decode(Data(start.utf8) + data).layer as? Syslog)?.contents
             }
             for type in 1...5 as ClosedRange<UInt8> {
-                let bytes = Data(repeating: 0xff, count: 16) + [0, UInt8(19 + data.count), type] + data
+                let bytes = Data(repeating: 0xff, count: 16) + Data([0, UInt8(19 + data.count), type]) + data
                 if let message = BGPMessage.parse(bytes) {
                     _ = (message.open, message.update(), message.notification, message.routeRefresh)
                 }

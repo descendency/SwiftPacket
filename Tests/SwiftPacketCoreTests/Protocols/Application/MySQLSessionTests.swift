@@ -10,8 +10,14 @@ struct MySQLSessionTests {
 
     /// Capabilities: the usual ones, with or without an end marker after the columns.
     private func start(_ capabilities: UInt32, _ session: inout MySQLSession) throws {
-        var greeting = Data([10]) + Data("8.0.36\0".utf8) + [1, 0, 0, 0] + Data(repeating: 65, count: 8)
-        greeting += [0, 0xff, 0xff, 255, 2, 0, 0xff, 0xff, 21] + Data(count: 10) + Data(repeating: 66, count: 12) + [0]
+        var greeting = Data([10])
+        greeting += Data("8.0.36\0".utf8)
+        greeting += [1, 0, 0, 0] as [UInt8]
+        greeting += Data(repeating: 65, count: 8)
+        greeting += [0, 0xff, 0xff, 255, 2, 0, 0xff, 0xff, 21] as [UInt8]
+        greeting += Data(count: 10)
+        greeting += Data(repeating: 66, count: 12)
+        greeting.append(0)
         greeting += Data("mysql_native_password\0".utf8)
         guard case .handshake(let handshake) = send(greeting, true, &session) else {
             Issue.record("Expected a handshake")
@@ -20,9 +26,14 @@ struct MySQLSessionTests {
         #expect(handshake.serverVersion == "8.0.36")
         let flags = (0..<4).map { UInt8(truncatingIfNeeded: capabilities >> (8 * $0)) }
         let attributes = text("_os") + text("Linux")
-        let answer =
-            Data(flags) + [0, 0, 0, 1, 255] + Data(count: 23) + Data("app\0".utf8) + [2, 1, 2]
-            + Data("mysql_native_password\0".utf8) + [UInt8(attributes.count)] + attributes
+        var answer = Data(flags)
+        answer += [0, 0, 0, 1, 255] as [UInt8]
+        answer += Data(count: 23)
+        answer += Data("app\0".utf8)
+        answer += [2, 1, 2] as [UInt8]
+        answer += Data("mysql_native_password\0".utf8)
+        answer.append(UInt8(attributes.count))
+        answer += attributes
         guard case .handshakeResponse(let response) = send(answer, false, &session) else {
             Issue.record("Expected a response")
             return
@@ -38,8 +49,12 @@ struct MySQLSessionTests {
         session.receive(MySQLPacket(sequenceID: 0, payload: payload, bytesConsumed: 4 + payload.count), fromServer: fromServer)
     }
     private func column(_ name: String, _ type: UInt8) -> Data {
-        ["def", "shop", "t", "t", name, name].map(text).reduce(Data(), +) + hexBytes("0c ff00 fc030000") + [type]
-            + hexBytes("0000 00 0000")
+        var bytes = Data()
+        for part in ["def", "shop", "t", "t", name, name] { bytes += text(part) }
+        bytes += hexBytes("0c ff00 fc030000")
+        bytes.append(type)
+        bytes += hexBytes("0000 00 0000")
+        return bytes
     }
     private static let modern: UInt32 = 0x0198_a205
 

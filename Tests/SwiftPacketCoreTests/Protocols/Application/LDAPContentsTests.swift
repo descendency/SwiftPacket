@@ -39,7 +39,8 @@ struct LDAPContentsTests {
         #expect(LDAPFilter.equals("id", Data([0xff, 0])).description == "(id=\\ff\\00)")
         var bytes = hexBytes("8701 61")
         for _ in 0..<70 {
-            bytes = Data([0xa2]) + (bytes.count < 128 ? [UInt8(bytes.count)] : [0x81, UInt8(bytes.count)]) + bytes
+            let size: [UInt8] = bytes.count < 128 ? [UInt8(bytes.count)] : [0x81, UInt8(bytes.count)]
+            bytes = Data([0xa2]) + Data(size) + bytes
         }
         #expect(throws: DecodingError.self) { try LDAPFilter(ASN1Element.parse(bytes)) }
     }

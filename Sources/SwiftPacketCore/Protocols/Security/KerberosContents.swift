@@ -294,9 +294,11 @@ extension KerberosMessage {
                     options: KerberosOptions(rawValue: try body.flags(0)), client: try body[1].map(KerberosName.init),
                     realm: try body.text(2), service: try body[3].map(KerberosName.init), until: try body.text(5),
                     nonce: UInt32(truncatingIfNeeded: try body.need(7).signedIntValue ?? 0),
-                    encryptionTypes: try body.need(8).children().compactMap { $0.signedIntValue.flatMap(Int32.init(exactly:)) },
-                    addresses: try body[9]?.children().map {
-                        let fields = try KerberosFields($0)
+                    encryptionTypes: try body.need(8).children().compactMap { child -> Int32? in
+                        child.signedIntValue.flatMap { Int32(exactly: $0) }
+                    },
+                    addresses: try body[9]?.children().map { child -> KerberosAddress in
+                        let fields = try KerberosFields(child)
                         return KerberosAddress(type: try fields.number(0), bytes: try fields.need(1).content)
                     } ?? [],
                     additionalTickets: try body[11]?.children().map(KerberosTicket.init) ?? []))

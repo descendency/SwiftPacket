@@ -45,7 +45,7 @@ struct NTPContentsTests {
     @Test("Control variables, associations and failures")
     func control() throws {
         let text = Data("version=\"ntpd 4, x\", leap=0,tai\r\n".utf8)
-        let answer = try decode(hexBytes("16 82 0001 0615 0000 0000") + [0, UInt8(text.count)] + text)
+        let answer = try decode(hexBytes("16 82 0001 0615 0000 0000") + Data([0, UInt8(text.count)]) + text)
         let variables = try #require(answer.control?.variables)
         #expect(variables.map(\.name) == ["version", "leap", "tai"])
         #expect(variables.map(\.value) == ["ntpd 4, x", "0", nil])

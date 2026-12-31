@@ -8,11 +8,13 @@ enum ChaCha20 {
     static func block(key: Data, input: [UInt8]) -> [UInt8] {
         func words(_ bytes: some Collection<UInt8>) -> [UInt32] {
             let bytes = Array(bytes)
-            return stride(from: 0, to: bytes.count, by: 4).map {
-                UInt32(bytes[$0]) | UInt32(bytes[$0 + 1]) << 8 | UInt32(bytes[$0 + 2]) << 16 | UInt32(bytes[$0 + 3]) << 24
+            return stride(from: 0, to: bytes.count, by: 4).map { (place: Int) -> UInt32 in
+                bytes[place..<place + 4].reversed().reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
             }
         }
-        let start = [0x6170_7865, 0x3320_646E, 0x7962_2D32, 0x6B20_6574] + words(key) + words(input)
+        var start: [UInt32] = [0x6170_7865, 0x3320_646E, 0x7962_2D32, 0x6B20_6574]
+        start += words(key)
+        start += words(input)
         var state = start
         func turn(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
             func mix(_ x: Int, _ y: Int, _ z: Int, _ bits: UInt32) {
@@ -33,7 +35,7 @@ enum ChaCha20 {
         }
         return zip(state, start).flatMap { pair in
             let word = pair.0 &+ pair.1
-            return (0..<4).map { UInt8(truncatingIfNeeded: word >> UInt32(8 * $0)) }
+            return (0..<4).map { (place: Int) -> UInt8 in UInt8(truncatingIfNeeded: word >> UInt32(8 * place)) }
         }
     }
 
@@ -42,7 +44,8 @@ enum ChaCha20 {
         var output = Data(bytes)
         for start in stride(from: 0, to: output.count, by: 64) {
             let number = counter + UInt64(start / 64)
-            let input = (0..<8).map { UInt8(truncatingIfNeeded: number >> UInt64(8 * $0)) } + nonce
+            var input = (0..<8).map { (place: Int) -> UInt8 in UInt8(truncatingIfNeeded: number >> UInt64(8 * place)) }
+            input += nonce
             let mask = block(key: key, input: input)
             for place in start..<min(start + 64, output.count) { output[place] ^= mask[place - start] }
         }
@@ -120,7 +123,9 @@ enum Poly1305 {
             value |= part << bits
             bits += 26
             while bits >= 8, output.count < 16 {
-                rest = rest >> 8 + UInt16(UInt8(truncatingIfNeeded: value)) + UInt16(key[16 + output.count])
+                rest = rest >> 8
+                rest += UInt16(truncatingIfNeeded: value & 0xFF)
+                rest += UInt16(key[16 + output.count])
                 output.append(UInt8(truncatingIfNeeded: rest))
                 value >>= 8
                 bits -= 8

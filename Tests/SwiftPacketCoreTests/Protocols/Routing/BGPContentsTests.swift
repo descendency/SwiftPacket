@@ -9,7 +9,7 @@ struct BGPContentsTests {
     private func message(_ type: UInt8, _ body: String) throws -> BGPMessage {
         let body = hexBytes(body)
         let length = 19 + body.count
-        let bytes = Data(repeating: 0xff, count: 16) + [UInt8(length >> 8), UInt8(length & 255), type] + body
+        let bytes = Data(repeating: 0xff, count: 16) + Data([UInt8(length >> 8), UInt8(length & 255), type]) + body
         return try #require(BGPMessage.parse(bytes))
     }
 

@@ -117,12 +117,13 @@ struct QUICConnectionTests {
             03 0a 01 01 02 00 03 01 02 03  04 04 4100 05  15 08 10  18 01 00 04 01020304 000102030405060708090a0b0c0d0e0f
             1c 4128 06 03 627965  00 00 00  21 01
             """))
-        #expect(frames == [
+        let expected: [QUICFrame] = [
             .acknowledgment(.init(delay: 1, ranges: [8...10, 3...6], congestion: .init(ect0: 1, ect1: 2, congestionExperienced: 3))),
             .resetStream(streamID: 4, error: 0x100, finalSize: 5), .streamDataBlocked(streamID: 8, limit: 16),
             .newConnectionID(sequence: 1, retirePriorTo: 0, connectionID: Data([1, 2, 3, 4]), resetToken: Data(0..<16)),
             .connectionClose(QUICTransportError(rawValue: 0x128), frameType: 6, reason: "bye"), .padding(count: 3),
-        ])
+        ]
+        #expect(frames == expected)
         #expect(unread == Data([0x21, 1]))
         #expect(QUICTransportError(rawValue: 0x128).alert?.descriptionName == "handshake_failure")
         #expect(QUICFrame.parseAll(hexBytes("02 01 00 00 05")).unread.count == 5)

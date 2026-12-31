@@ -78,7 +78,8 @@ public struct SMTPReply: Sendable, Hashable {
         for line in lines.dropFirst() {
             // Old servers write AUTH=LOGIN.
             let isOld = line.uppercased().hasPrefix("AUTH=")
-            let words = (isOld ? "AUTH " + line.dropFirst(5) : line).split(separator: " ").map(String.init)
+            let text: String = isOld ? "AUTH \(line.dropFirst(5))" : line
+            let words = text.split(separator: " ").map(String.init)
             guard let name = words.first else { continue }
             result[name.uppercased(), default: []] += words.dropFirst()
         }
