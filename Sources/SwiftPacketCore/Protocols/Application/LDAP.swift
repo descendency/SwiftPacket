@@ -31,6 +31,10 @@ public struct LDAPMessage: Sendable, Equatable {
 
     public let messageID: Int
     public let operation: LDAPOperation
+    /// What the client or server adds to the operation, such as paging.
+    public let controls: [LDAPControl]
+    /// The operation as encoded. ``body`` reads all of it.
+    let element: Data
     /// Total DER/BER message bytes consumed from the input buffer.
     public let bytesConsumed: Int
 
@@ -133,6 +137,8 @@ public struct LDAPMessage: Sendable, Equatable {
         return LDAPMessage(
             messageID: Int(msgIDRaw),
             operation: op,
+            controls: children.dropFirst(2).first { $0.isContextSpecific(0) }.map(LDAPControl.list) ?? [],
+            element: opElem.raw,
             bytesConsumed: outer.raw.count)
     }
 }

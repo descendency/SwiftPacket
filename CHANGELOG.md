@@ -32,6 +32,19 @@ All notable changes to SwiftPacket are documented here. The format follows
   `bootServerName` and `bootFile`.
 - Add `Syslog.contents` with the header, the structured data and the text of
   both forms, and CEF, LEEF, JSON, Cisco and name-value bodies.
+- DNS: `DNSResourceRecord.content` gives the meaning of 40 record types, and
+  `DNSOPTInfo.options` those of EDNS options. Add `authenticData`,
+  `checkingDisabled`, `opcodeName` and more names of types and codes.
+- Add `LDAPMessage.body` with every field of all operations, `controls`, filters
+  in the form of RFC 4515, and messages under the protection of a SASL login.
+- Add `KerberosMessage.contents` with names, options, addresses, tickets, errors
+  and preauthentication data, and `KerberosMessage.parse(token:)`.
+- Add `SMB2Message.contents` with every field of all SMB 2 and 3 messages,
+  `SMB2Message.parseAll(_:)` for chained ones, and parsers for file information,
+  directory lists, changes, security descriptors, control requests, DFS
+  referrals and remote procedure calls (`DCERPCMessage`).
+- Add `SMB2Connection`, which opens encrypted SMB 3 messages and checks
+  signatures with a session key, and `SPNEGOToken`.
 - Add `Inflate` for DEFLATE, zlib and gzip data, and `JSONValue`.
 
 ## [0.8.0] — 2026-12-31

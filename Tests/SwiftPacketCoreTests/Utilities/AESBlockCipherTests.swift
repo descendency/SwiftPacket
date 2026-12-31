@@ -46,6 +46,16 @@ struct AESBlockCipherTests {
         #expect(Data(cipher.authenticationCode(hexBytes(message))) == hexBytes(expected))
     }
 
+    @Test("CCM of RFC 3610, packet vector 1")
+    func ccm() throws {
+        let cipher = try #require(AESBlockCipher(hexBytes("c0c1c2c3c4c5c6c7c8c9cacbcccdcecf")))
+        let text = hexBytes("588c979a61c663d2f066d0c2c0f989806d5f6b61dac384")
+        let nonce = hexBytes("00000003020100a0a1a2a3a4a5")
+        let data = hexBytes("0001020304050607")
+        #expect(cipher.openCCM(text, tag: hexBytes("17e8d12cfdf926e0"), nonce: nonce, authenticating: data) == Array(8...0x1e))
+        #expect(cipher.openCCM(text, tag: hexBytes("17e8d12cfdf926e1"), nonce: nonce, authenticating: data) == nil)
+    }
+
     @Test("SIV of RFC 5297 appendix A.1")
     func siv() {
         let key = hexBytes("fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0 f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")

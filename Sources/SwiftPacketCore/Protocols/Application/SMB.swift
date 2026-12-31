@@ -62,6 +62,8 @@ public struct SMB2Message: Sendable, Equatable {
     public let sessionID: UInt64
     public let signature: Data
     public let body: SMB2Body
+    /// The message without its length, and without later messages of the same packet.
+    let bytes: Data
 
     /// True if `SMB2_FLAGS_SERVER_TO_REDIR` (bit 0) is set.
     public var isResponse: Bool { (flags & 0x0000_0001) != 0 }
@@ -163,7 +165,8 @@ public struct SMB2Message: Sendable, Equatable {
             asyncID: isAsync ? asyncID : nil,
             sessionID: sessionID,
             signature: sig,
-            body: body)
+            body: body,
+            bytes: smb[base..<(base + msgEnd)])
     }
 
     private static func parseBody(

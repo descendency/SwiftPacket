@@ -63,6 +63,8 @@ public struct KerberosMessage: Sendable, Equatable {
     public let errorCode: Int32?
     /// Optional human-readable `e-text` from `KRB-ERROR`.
     public let errorText: String?
+    /// The message without the length that TCP has before it.
+    let bytes: Data
 
     /// Parses a Kerberos v5 message from UDP payload or 4-byte TCP-framed bytes.
     public static func parse(_ data: Data) -> KerberosMessage? {
@@ -200,7 +202,8 @@ public struct KerberosMessage: Sendable, Equatable {
             serviceName: sname,
             encryptionTypes: etypes,
             errorCode: errorCode,
-            errorText: errorText)
+            errorText: errorText,
+            bytes: outer.raw)
     }
 
     private static func parsePrincipalName(_ contextElement: ASN1Element) -> String? {

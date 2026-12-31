@@ -153,6 +153,34 @@ struct AESBlockCipher: Sendable {
         return result
     }
 
+    /// Opens CCM (RFC 3610). The nonce has 7 to 13 bytes, and the tag 4 to 16.
+    func openCCM(
+        _ sealed: some Collection<UInt8>, tag: some Collection<UInt8>, nonce: some Collection<UInt8>,
+        authenticating data: some Collection<UInt8>
+    ) -> [UInt8]? {
+        let size = 15 - nonce.count
+        guard (2...8).contains(size), (4...16).contains(tag.count), tag.count % 2 == 0, data.count < 0xFF00,
+            size == 8 || UInt64(sealed.count) >> (8 * size) == 0
+        else { return nil }
+        let first = [UInt8(size - 1)] + nonce
+        let mask = applyCTR([UInt8](repeating: 0, count: 16), counter: first + [UInt8](repeating: 0, count: size))
+        let text = applyCTR(sealed, counter: mask.next).bytes
+
+        // The tag covers the lengths, the data and the text, each up to a whole block.
+        var state = [UInt8(data.isEmpty ? 0 : 0x40) | UInt8((tag.count - 2) / 2 * 8) | UInt8(size - 1)] + nonce
+        for place in (0..<size).reversed() { state.append(UInt8(truncatingIfNeeded: UInt64(text.count) >> (8 * place))) }
+        encrypt(&state)
+        func add(_ bytes: [UInt8]) {
+            for start in stride(from: 0, to: bytes.count, by: 16) {
+                for place in start..<min(start + 16, bytes.count) { state[place - start] ^= bytes[place] }
+                encrypt(&state)
+            }
+        }
+        if !data.isEmpty { add([UInt8(data.count >> 8), UInt8(data.count & 0xFF)] + data) }
+        add(text)
+        return zip(tag, zip(state, mask.bytes)).allSatisfy { $0 == $1.0 ^ $1.1 } ? text : nil
+    }
+
     /// Opens AES-SIV-CMAC (RFC 5297), whose key is twice as long. `sealed` starts with the code.
     static func openSIV(
         _ sealed: some Collection<UInt8>, key: some Collection<UInt8>, authenticating parts: [Data]

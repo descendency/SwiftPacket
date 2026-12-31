@@ -148,6 +148,21 @@ struct FuzzTests {
         }
     }
 
+    private let kerberosRequest = hexBytes(
+        """
+        6a81c23081bfa103020105a20302010aa330302e3019a103020102a2120410300ea003020112a207040570726f6f663011a104
+        02020080a20904073005a0030101ffa48180307ea00703050040810010a1123010a003020101a10930071b05616c696365a20e
+        1b0c4558414d504c452e54455354a511180f32303337303931333032343830355aa706020412345678a80930070201120202ff
+        79a911300f300da003020102a10604040a010001ab17301561133011a003020105a1041b024558a2043002a000
+        """)
+    private let ldapSearch = hexBytes(
+        """
+        30819e020107636d040a64633d6578616d706c650a01020a010002010a020105010100a04aa315040b6f626a656374436c6173
+        730406706572736f6ea211a40f0402636e3009800161810162820163a114a5080403756964040135a6080403756964040139a4
+        0804046d61696c300030040402636ea02a30280416312e322e3834302e3131333535362e312e342e333139010101040b300902
+        016404046e657874
+        """)
+
     @Test("Deterministic fuzzing across DTLS, HTTP2/HPACK, HTTPChunk, SSH, SMB2/NTLM, Kerberos, LDAP, PG/MySQL/RESP, OSPFv3, LLDP never traps")
     func fuzzNewParsers() {
         var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
@@ -180,9 +195,41 @@ struct FuzzTests {
             _ = IMAPFramer.parse(data)
             _ = POP3Framer.parse(data)
             _ = NTLMMessage.parse(data)
-            _ = SMB2Message.parse(data)
-            _ = KerberosMessage.parse(data)
-            _ = LDAPMessage.parse(data)
+            // Every command in both directions, with the places in the body after the header.
+            for command in 0..<19 as Range<UInt8> {
+                for flags in [0, 1] as [UInt8] {
+                    let start = hexBytes("fe534d42 4000 0000 00000000") + [command, 0, 0, 0, flags] + Data(count: 47)
+                    _ = SMB2Message.parse(start + data)?.contents
+                    if data.count > 8 {
+                        // Small numbers reach the parts that places and sizes point to.
+                        _ = SMB2Message.parse(start + Data(data.map { $0 & 0x63 * ($0 & 1) }))?.contents
+                    }
+                }
+            }
+            for level in 0..<48 as Range<UInt8> {
+                for type in 1...3 as ClosedRange<UInt8> { _ = SMB2Information.parse(data, .init(type: type, level: level)) }
+                _ = SMB2DirectoryEntry.parse(data, level: level)
+            }
+            for code in [0x0006_0194, 0x0011_C017, 0x0014_0204, 0x0014_0078, 0x0014_40F2, 0x0014_01FC] as [UInt32] {
+                for isReply in [false, true] { _ = SMB2ControlData.parse(data, code: code, isReply: isReply) }
+            }
+            for type in 0..<20 as Range<UInt8> {
+                _ = DCERPCMessage.parse([5, 0, type, 3, 0x10, 0, 0, 0, UInt8(16 + data.count), 0, 0, 0, 0, 0, 0, 0] + data)
+            }
+            _ = (SMB2Change.parse(data), SMB1Negotiate.parse(hexBytes("ff534d42 72") + Data(count: 27) + data), SPNEGOToken.parse(data))
+            // Whole messages with one or two changed bytes.
+            for fixture in [kerberosRequest, ldapSearch] {
+                var changed = fixture
+                for _ in 0...(i % 2) { changed[Int(nextByte()) % changed.count] = nextByte() }
+                _ = (KerberosMessage.parse(changed)?.contents, LDAPMessage.parse(changed)?.body, LDAPMessage.parse(changed)?.controls)
+            }
+            for type in [1, 2, 3, 11, 19, 128, 129, 133, 136, 138, 165, 167] as [Int32] {
+                _ = KerberosPreauthentication(type: type, value: data).content
+            }
+            for type in Array(0...64) + [99, 108, 109, 249, 250, 256, 257] as [UInt16] {
+                _ = DNSResourceRecord(name: "a", type: type, rdata: data).content
+            }
+            for code in 0..<20 as Range<UInt16> { _ = DNSEDNSOption(code: code, data) }
             _ = PostgreSQLFramer.parseStartup(data)
             _ = PostgreSQLFramer.parseMessage(data)
             if let mp = MySQLPacket.parse(data) {
