@@ -190,6 +190,47 @@ struct FuzzTests {
                 _ = mp.parseHandshakeResponse()
                 _ = mp.comQuerySQL
             }
+            // One session of each protocol, with the bytes on both sides and in several states.
+            var mysql = MySQLSession()
+            for (fromServer, start) in [(true, hexBytes("0a3800") + Data(count: 40)), (false, hexBytes("00a29b09") + Data(count: 36))] {
+                _ = mysql.receive(MySQLPacket(sequenceID: 0, payload: start, bytesConsumed: 0), fromServer: fromServer)
+            }
+            _ = mysql.receive(MySQLPacket(sequenceID: 0, payload: hexBytes("00000002000000"), bytesConsumed: 0), fromServer: true)
+            for command in 0..<36 {
+                _ = mysql.receive(MySQLPacket(sequenceID: 0, payload: Data([UInt8(command)]) + data, bytesConsumed: 0), fromServer: false)
+                for first in [0, 1, 2, 0xfb, 0xfe, 0xff] as [UInt8] {
+                    _ = mysql.receive(MySQLPacket(sequenceID: 0, payload: Data([first]) + data, bytesConsumed: 0), fromServer: true)
+                }
+            }
+            var postgres = PostgreSQLSession()
+            _ = postgres.receive(data, fromServer: false)
+            _ = postgres.receive(hexBytes("00000009 00030000 00"), fromServer: false)
+            for type in 0x30..<0x7b as Range<UInt8> {
+                let message = Data([type, 0, 0, 0, UInt8(4 + data.count)]) + data
+                _ = postgres.receive(message, fromServer: true)
+                _ = postgres.receive(message, fromServer: false)
+            }
+            for code in 0...255 as ClosedRange<UInt8> { _ = DHCPOptionValue(code: code, bytes: data) }
+            for format in [Inflate.Format.raw, .zlib, .gzip] { _ = Inflate.expand(data, format) }
+            if let ntp = try? NTPDecoder().decode(data).layer as? NTP {
+                _ = (ntp.extensions, ntp.authenticator, ntp.encryptedExtensions(key: data.prefix(32)))
+                _ = (ntp.control?.variables, ntp.control?.associations, ntp.privateMessage?.hosts)
+            }
+            for start in ["<1>1 - - - - - ", "<1>Nov 14 22:13:20 a ", "CEF:0|", "LEEF:2.0|a|b|c|d|x", "<1>1 2023-11-14T22:13:20"] {
+                _ = (try? SyslogDecoder().decode(Data(start.utf8) + data).layer as? Syslog)?.contents
+            }
+            for type in 1...5 as ClosedRange<UInt8> {
+                let bytes = Data(repeating: 0xff, count: 16) + [0, UInt8(19 + data.count), type] + data
+                if let message = BGPMessage.parse(bytes) {
+                    _ = (message.open, message.update(), message.notification, message.routeRefresh)
+                }
+            }
+            for function in 0...255 as ClosedRange<UInt8> {
+                let bytes = Data([0, 0, 0, 0, 0, UInt8(2 + data.count), 1, function]) + data
+                if let message = ModbusTCPMessage.parse(bytes) {
+                    _ = (message.body(isRequest: true), message.body(isRequest: false))
+                }
+            }
             _ = RESPFramer.parse(data)
             _ = try? OSPFDecoder().decode(data)
             _ = try? LLDPDecoder().decode(data)

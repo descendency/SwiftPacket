@@ -14,6 +14,25 @@ All notable changes to SwiftPacket are documented here. The format follows
 - `SIP.header(_:)` finds a header by its full name when the message uses the
   one-letter form, and `SIP.values(of:)` returns every value.
 - Add `SIPFramer` and `SyslogTCPFramer` for SIP and syslog in TCP streams.
+- Read what BGP messages hold: capabilities, path attributes, communities,
+  routes of all common families, EVPN routes, flow specifications,
+  notifications and route refreshes. Accept messages of up to 65535 bytes.
+- Read the bodies of all public Modbus functions, with diagnostics, exceptions
+  and device identification.
+- Add `MySQLSession` and `PostgreSQLSession`, which follow a connection and give
+  each packet its meaning: logins, commands, columns, rows, statuses, errors,
+  copies, replication, and compressed MySQL packets.
+- Add `TLSSessionDecryptor`, which opens all records of a TLS 1.2 or 1.3
+  connection with the secrets of a key log, and `TLSRecord.parse(_:)`.
+- NTP: name kiss codes and reference clocks, read extension fields and
+  authenticators, check MD5, SHA-1 and AES-CMAC codes, open the encrypted fields
+  of Network Time Security, and read control variables and lists of hosts.
+- DHCPv4: `DHCPOption.content` gives typed values for all common options, relay
+  agent facts and vendor options. Name the messages of lease queries. Add
+  `bootServerName` and `bootFile`.
+- Add `Syslog.contents` with the header, the structured data and the text of
+  both forms, and CEF, LEEF, JSON, Cisco and name-value bodies.
+- Add `Inflate` for DEFLATE, zlib and gzip data, and `JSONValue`.
 
 ## [0.8.0] — 2026-12-31
 

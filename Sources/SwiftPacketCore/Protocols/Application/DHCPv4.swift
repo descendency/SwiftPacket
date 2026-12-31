@@ -110,7 +110,7 @@ public struct DHCPv4: Layer {
         options.first { $0.code == code }?.value
     }
 
-    /// The DHCP message type (option 53): 1 DISCOVER … 8 INFORM.
+    /// The DHCP message type (option 53): 1 DISCOVER … 8 INFORM, and more for lease queries.
     public var messageType: UInt8? { option(53)?.first }
 
     public var messageTypeName: String {
@@ -123,6 +123,16 @@ public struct DHCPv4: Layer {
         case 6: return "NAK"
         case 7: return "RELEASE"
         case 8: return "INFORM"
+        case 9: return "FORCERENEW"
+        case 10: return "LEASEQUERY"
+        case 11: return "LEASEUNASSIGNED"
+        case 12: return "LEASEUNKNOWN"
+        case 13: return "LEASEACTIVE"
+        case 14: return "BULKLEASEQUERY"
+        case 15: return "LEASEQUERYDONE"
+        case 16: return "ACTIVELEASEQUERY"
+        case 17: return "LEASEQUERYSTATUS"
+        case 18: return "TLS"
         default: return "BOOTP"
         }
     }

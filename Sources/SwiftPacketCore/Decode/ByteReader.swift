@@ -108,6 +108,31 @@ public struct ByteReader: Sendable {
         return value
     }
 
+    /// An unsigned integer of `n` bytes, at most eight, with the lowest first.
+    mutating func readUnsignedLE(_ n: Int) throws -> UInt64 {
+        try readBytes(n).reversed().reduce(0) { $0 << 8 | UInt64($1) }
+    }
+
+    /// An unsigned integer of `n` bytes, at most eight, with the highest first.
+    mutating func readUnsigned(_ n: Int) throws -> UInt64 {
+        try readBytes(n).reduce(0) { $0 << 8 | UInt64($1) }
+    }
+
+    /// The bytes before the next zero byte, which it passes.
+    mutating func readZeroTerminated() throws -> Data {
+        guard let end = data[cursor...].firstIndex(of: 0) else {
+            try require(remaining + 1)
+            return Data()
+        }
+        defer { cursor = end + 1 }
+        return data[cursor..<end]
+    }
+
+    /// The UTF-8 text before the next zero byte, which it passes.
+    mutating func readZeroTerminatedText() throws -> String {
+        String(decoding: try readZeroTerminated(), as: UTF8.self)
+    }
+
     // MARK: - Raw bytes
 
     /// Returns the next `n` bytes as a slice sharing the underlying storage.

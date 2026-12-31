@@ -123,6 +123,17 @@ public struct MySQLPacket: Sendable, Equatable {
             var end = pos
             while end < payload.count && payload[b + end] != 0 { end += 1 }
             authPlugin = String(decoding: payload[(b + pos)..<(b + end)], as: UTF8.self)
+            pos = min(payload.count, end + 1)
+        }
+        var attributes: [String: String] = [:]
+        if (capabilities & 0x0010_0000) != 0, pos < payload.count {  // CLIENT_CONNECT_ATTRS
+            var reader = ByteReader(payload.dropFirst(pos))
+            if let list = try? reader.readMySQLBytes() {
+                var reader = ByteReader(list)
+                while let name = try? reader.readMySQLText(), let value = try? reader.readMySQLText() {
+                    attributes[name] = value
+                }
+            }
         }
 
         return MySQLHandshakeResponse(
@@ -130,7 +141,8 @@ public struct MySQLPacket: Sendable, Equatable {
             maxPacketSize: maxPacketSize,
             username: username,
             database: database,
-            authPluginName: authPlugin)
+            authPluginName: authPlugin,
+            attributes: attributes)
     }
 
     /// If this is a `COM_QUERY` (`0x03`) command packet, returns the SQL string.
@@ -153,4 +165,6 @@ public struct MySQLHandshakeResponse: Sendable, Equatable {
     public let username: String
     public let database: String?
     public let authPluginName: String?
+    /// What the client tells about itself, such as `program_name`.
+    public var attributes: [String: String] = [:]
 }
