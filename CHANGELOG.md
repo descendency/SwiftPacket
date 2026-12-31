@@ -6,6 +6,8 @@ All notable changes to SwiftPacket are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-31
+
 - Serialize decoded TLS, DTLS, QUIC, SIP, NetFlow, sFlow and Linux SLL2 layers
   by replaying their captured bytes.
 - Keep bytes after the last complete TLS or DTLS record as a `Payload` layer
