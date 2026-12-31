@@ -6,6 +6,8 @@ All notable changes to SwiftPacket are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-31
+
 - Decode CoAP on UDP port 5683: message type, code, token, every registered
   option with its typed value, block-wise transfer and content format.
 - Decode Kerberos datagrams on UDP port 88 into a `Kerberos` layer.
@@ -74,6 +76,7 @@ All notable changes to SwiftPacket are documented here. The format follows
   in. `RESPValue` also has cases for the rest of RESP3, so a `switch` over it
   needs them.
 - Decode IPFIX on its registered UDP port 4739. It was read only on port 2055.
+- `SwiftPacket.version` said 0.7.0 in release 0.8.0.
 - NetFlow 9: `observationDomainID` now gives the source ID. It was nil.
 - `TLSSessionDecryptor` returns nil for a record that it cannot open. It gave
   the sealed bytes as if they were clear.
