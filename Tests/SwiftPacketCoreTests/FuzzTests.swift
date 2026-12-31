@@ -230,6 +230,42 @@ struct FuzzTests {
                 _ = DNSResourceRecord(name: "a", type: type, rdata: data).content
             }
             for code in 0..<20 as Range<UInt16> { _ = DNSEDNSOption(code: code, data) }
+            // Messages of TLS, frames of HTTP/2, HTTP/3 and QUIC, and what they carry.
+            for version in [0x0303, 0x0304] as [UInt16] {
+                for type in 0..<26 as Range<UInt8> {
+                    var reader = TLSHandshakeReader(version: version, cipherSuite: i % 2 == 0 ? 0xC02F : 0x0033)
+                    _ = reader.receive(Data([type, 0, UInt8(data.count >> 8), UInt8(data.count & 0xFF)]) + data)
+                }
+            }
+            var http2 = HTTP2Connection()
+            _ = try? http2.receive(HTTP2.connectionPreface, fromServer: false)
+            for type in 0..<18 as Range<UInt8> {
+                let head = Data([0, UInt8(data.count >> 8), UInt8(data.count & 0xFF), type, nextByte(), 0, 0, 0, 1])
+                _ = try? http2.receive(head + data, fromServer: type % 2 == 0)
+                var http3 = HTTP3Connection()
+                _ = http3.receive(hexBytes("00 04 03 01 40dc"), streamID: 3, fromServer: true)
+                _ = http3.receive(hexBytes("02 3fbd01") + data, streamID: 6, fromServer: false)
+                _ = http3.receive(Data([type, UInt8(data.count & 0x3F)]) + data, streamID: 0, fromServer: false, isFinal: true)
+            }
+            for type in 0..<0x34 as Range<UInt8> { _ = QUICFrame.parseAll(Data([type]) + data) }
+            _ = (try? GRPCMessage.parse(data), try? WebSocketFrame.parse(data), try? HTTP3Datagram.parse(data))
+            _ = (try? QPACKDecoderInstruction.parse(data), QUICTransportParameters.parse(data).preferredAddress)
+            _ = QUICTransportParameters.parse(data).versionInformation
+            var quic = QUICConnection()
+            for first in [0x40, 0xC0, 0xD0, 0xF0] as [UInt8] {
+                _ = quic.receive(Data([first, 0, 0, 0, 1]) + data, fromServer: i % 2 == 0)
+                _ = quic.receive(Data([first, 0, 0, 0, 0]) + data, fromServer: i % 2 == 0)
+            }
+            for method in [nil, .password(""), .publicKey(algorithm: "", key: Data(), signature: nil), .keyboardInteractive(submethods: "")] as [SSHAuthMethod?] {
+                for type in 0...255 as ClosedRange<UInt8> { _ = try? SSHMessage.parse(Data([type]) + data, method: method) }
+            }
+            for name in ["pty-req", "x11-req", "env", "exit-signal"] {
+                _ = try? SSHMessage.parse(Data([98, 0, 0, 0, 0, 0, 0, 0, UInt8(name.utf8.count)]) + Data(name.utf8) + Data([1]) + data)
+            }
+            for type in 0...255 as ClosedRange<UInt8> { _ = try? SFTPPacket.parse(Data([0, 0, 0, UInt8(data.count & 0x7F), type]) + data) }
+            _ = (try? SCPMessage.parse(data), try? SCPMessage.parse(Data("C".utf8) + data + Data([10])))
+            var ssh = SSHConnection()
+            _ = ssh.receive(Data("SSH-2.0-a\r\n".utf8) + data, fromServer: i % 2 == 0)
             _ = PostgreSQLFramer.parseStartup(data)
             _ = PostgreSQLFramer.parseMessage(data)
             if let mp = MySQLPacket.parse(data) {

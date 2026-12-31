@@ -40,7 +40,7 @@ struct TLSSessionTests {
             session.receive(TLSRecord.parse(hexBytes(hex))!, fromServer: side).map(\.wasEncrypted)
         }
         #expect(contents.prefix(2) == [false, false])
-        #expect(contents[2] == false)  // reported as it is, since no key says otherwise
+        #expect(contents.dropFirst(2).allSatisfy { $0 == nil })  // sealed
     }
 
     @Test("A record parses only when it is whole")

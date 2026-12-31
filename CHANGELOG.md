@@ -45,6 +45,21 @@ All notable changes to SwiftPacket are documented here. The format follows
   referrals and remote procedure calls (`DCERPCMessage`).
 - Add `SMB2Connection`, which opens encrypted SMB 3 messages and checks
   signatures with a session key, and `SPNEGOToken`.
+- Add `TLSHandshakeReader`, which reads every handshake message of SSL 3 to
+  TLS 1.3 with typed extensions, and AES-CCM for TLS 1.3 records.
+- Add `HTTP2Connection`, which follows both sides with header compression and
+  flow control, `HTTP2Frame.contents()` for every frame type, and
+  `HPACKDecoder.decodeBlock`, which keeps how each field was written.
+- Add `QUICConnection`, which opens the packets of QUIC versions 1 and 2 with
+  the secrets of a key log, across key updates and retries. Read all frames,
+  streams in order, and more transport parameters.
+- Add `HTTP3Connection` and `QPACKDecoder` for the streams, frames and dynamic
+  tables of HTTP/3, and `HTTP3Datagram`.
+- Add `SSHConnection`, which opens SSH packets with the secrets of a key log,
+  `SSHMessage` for all messages, `SFTPPacket` and `SCPMessage`.
+- Add `GRPCMessage` and `WebSocketFrame`.
+- `TLSSessionDecryptor` returns nil for a record that it cannot open. It gave
+  the sealed bytes as if they were clear.
 - Add `Inflate` for DEFLATE, zlib and gzip data, and `JSONValue`.
 
 ## [0.8.0] — 2026-12-31

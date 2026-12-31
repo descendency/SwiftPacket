@@ -130,24 +130,48 @@ public enum TLS13AEAD: Sendable, Hashable {
     case aes128GCM
     case aes256GCM
     case chacha20Poly1305
+    case aes128CCM
+    /// With a tag of only 8 bytes.
+    case aes128CCM8
 
     public init?(cipherSuite: UInt16) {
         switch cipherSuite {
         case 0x1301: self = .aes128GCM
         case 0x1302: self = .aes256GCM
         case 0x1303: self = .chacha20Poly1305
+        case 0x1304: self = .aes128CCM
+        case 0x1305: self = .aes128CCM8
         default: return nil
         }
     }
 
     public var keyLength: Int {
         switch self {
-        case .aes128GCM: return 16
+        case .aes128GCM, .aes128CCM, .aes128CCM8: return 16
         case .aes256GCM, .chacha20Poly1305: return 32
         }
     }
 
     public var usesSHA384: Bool { self == .aes256GCM }
+    public var tagLength: Int { self == .aes128CCM8 ? 8 : 16 }
+
+    /// Opens and verifies sealed bytes. Returns nil if they do not match the tag.
+    func open(_ text: Data, tag: Data, key: Data, nonce: [UInt8], authenticating aad: Data) -> Data? {
+        switch self {
+        case .aes128GCM, .aes256GCM:
+            guard let nonce = try? AES.GCM.Nonce(data: nonce),
+                let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: text, tag: tag)
+            else { return nil }
+            return try? AES.GCM.open(box, using: SymmetricKey(data: key), authenticating: aad)
+        case .chacha20Poly1305:
+            guard let nonce = try? ChaChaPoly.Nonce(data: nonce),
+                let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: text, tag: tag)
+            else { return nil }
+            return try? ChaChaPoly.open(box, using: SymmetricKey(data: key), authenticating: aad)
+        case .aes128CCM, .aes128CCM8:
+            return AESBlockCipher(key)?.openCCM(text, tag: tag, nonce: nonce, authenticating: aad).map { Data($0) }
+        }
+    }
 }
 
 /// The decrypted payload and inner record content type of a TLS 1.3
@@ -238,7 +262,7 @@ public struct TLS13TrafficKeys: Sendable, Equatable {
         ciphertext: Data,
         sequenceNumber: UInt64
     ) -> TLS13DecryptedRecord? {
-        guard ciphertext.count >= 17 else { return nil }  // ≥1 inner type byte + 16-byte tag
+        guard ciphertext.count > aead.tagLength else { return nil }  // ≥1 inner type byte + tag
 
         var nonceBytes = Array(iv)
         for i in 0..<8 {
@@ -252,26 +276,12 @@ public struct TLS13TrafficKeys: Sendable, Equatable {
             UInt8(len >> 8), UInt8(len & 0xFF),
         ])
 
-        let bodyEnd = ciphertext.endIndex - 16
+        let bodyEnd = ciphertext.endIndex - aead.tagLength
         let ct = ciphertext[ciphertext.startIndex..<bodyEnd]
         let tag = ciphertext[bodyEnd..<ciphertext.endIndex]
 
-        let innerPlaintext: Data
-        switch aead {
-        case .aes128GCM, .aes256GCM:
-            guard let nonce = try? AES.GCM.Nonce(data: nonceBytes),
-                let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: ct, tag: tag),
-                let plain = try? AES.GCM.open(
-                    box, using: SymmetricKey(data: key), authenticating: aad)
-            else { return nil }
-            innerPlaintext = plain
-        case .chacha20Poly1305:
-            guard let nonce = try? ChaChaPoly.Nonce(data: nonceBytes),
-                let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: ct, tag: tag),
-                let plain = try? ChaChaPoly.open(
-                    box, using: SymmetricKey(data: key), authenticating: aad)
-            else { return nil }
-            innerPlaintext = plain
+        guard let innerPlaintext = aead.open(ct, tag: tag, key: key, nonce: nonceBytes, authenticating: aad) else {
+            return nil
         }
 
         // RFC 8446 §5.4: strip trailing zero padding; last non-zero byte is inner content type.

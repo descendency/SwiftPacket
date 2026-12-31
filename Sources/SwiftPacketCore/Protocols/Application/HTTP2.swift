@@ -30,6 +30,12 @@ public struct HTTP2FrameType: RawRepresentable, Sendable, Hashable {
     public static let goAway = HTTP2FrameType(rawValue: 0x07)
     public static let windowUpdate = HTTP2FrameType(rawValue: 0x08)
     public static let continuation = HTTP2FrameType(rawValue: 0x09)
+    /// Other services for an origin (RFC 7838).
+    public static let alternativeService = HTTP2FrameType(rawValue: 0x0A)
+    /// The origins of a connection (RFC 8336).
+    public static let origin = HTTP2FrameType(rawValue: 0x0C)
+    /// A new priority for a stream (RFC 9218).
+    public static let priorityUpdate = HTTP2FrameType(rawValue: 0x10)
 }
 
 /// Common HTTP/2 frame flags (RFC 9113 §6).
@@ -230,6 +236,8 @@ public struct HPACKDynamicTable: Sendable, Equatable {
     public private(set) var maxSize: Int
     /// Protocol-negotiated hard upper bound (`SETTINGS_HEADER_TABLE_SIZE`).
     public var protocolMaxSize: Int
+    /// How many entries the table has dropped.
+    public private(set) var evictionCount = 0
 
     public init(maxSize: Int = 4096) {
         let clamped = max(0, maxSize)
@@ -265,6 +273,7 @@ public struct HPACKDynamicTable: Sendable, Equatable {
         currentSize -= oldest.size
         storage[firstUsed] = nil
         firstUsed += 1
+        evictionCount += 1
         // Drop the unused part once it is the larger one.
         if firstUsed * 2 > storage.count {
             storage.removeFirst(firstUsed)
@@ -284,6 +293,51 @@ public struct HPACKDynamicTable: Sendable, Equatable {
 }
 
 /// Stateless RFC 7541 HPACK header-block decoder.
+/// A header field and how the encoder wrote it (RFC 7541 section 6).
+public struct HPACKField: Sendable, Equatable {
+    public enum Coding: Sendable, Equatable {
+        /// The whole field came from a table.
+        case indexed
+        /// A new value that enters the dynamic table.
+        case incremental
+        case withoutIndexing
+        /// A secret that no proxy may add to a table.
+        case neverIndexed
+    }
+    public let header: HTTPHeader
+    public let coding: Coding
+    /// The table entry of the field or of its name. Zero is a literal name, and 1 to 61 are the
+    /// static table.
+    public let index: Int
+    public let isNameHuffman: Bool
+    public let isValueHuffman: Bool
+
+    public init(
+        header: HTTPHeader, coding: Coding, index: Int, isNameHuffman: Bool = false, isValueHuffman: Bool = false
+    ) {
+        self.header = header
+        self.coding = coding
+        self.index = index
+        self.isNameHuffman = isNameHuffman
+        self.isValueHuffman = isValueHuffman
+    }
+}
+
+/// A whole header block.
+public struct HPACKBlock: Sendable, Equatable {
+    public var fields: [HPACKField] = []
+    /// New sizes of the dynamic table, which only begin a block.
+    public var sizeUpdates: [Int] = []
+    /// How many entries left the dynamic table.
+    public var evictionCount = 0
+
+    public init() {}
+
+    public var headers: [HTTPHeader] { fields.map(\.header) }
+    /// The first value of a field, such as `:status`. Names are in lower case here.
+    public subscript(name: String) -> String? { fields.first { $0.header.name == name }?.header.value }
+}
+
 public enum HPACKDecoder {
     /// Decodes an HPACK header block using the caller's `dynamicTable`.
     public static func decode(
@@ -292,16 +346,42 @@ public enum HPACKDecoder {
         maximumHeaderCount: Int = 512
     ) throws -> [HTTPHeader] {
         try block.withUnsafeBytes { bytes in
-            try decode(bytes, dynamicTable: &dynamicTable, maximumHeaderCount: maximumHeaderCount)
+            var headers: [HTTPHeader] = []
+            headers.reserveCapacity(min(block.count, 16))
+            try decode(bytes, dynamicTable: &dynamicTable, maximumHeaderCount: maximumHeaderCount) {
+                headers.append($0.header)
+            } onSizeUpdate: { _ in
+            }
+            return headers
         }
     }
 
+    /// Decodes a header block and keeps how the encoder wrote each field.
+    public static func decodeBlock(
+        _ block: Data,
+        dynamicTable: inout HPACKDynamicTable,
+        maximumHeaderCount: Int = 512
+    ) throws -> HPACKBlock {
+        try block.withUnsafeBytes { bytes in
+            var result = HPACKBlock()
+            let evicted = dynamicTable.evictionCount
+            try decode(bytes, dynamicTable: &dynamicTable, maximumHeaderCount: maximumHeaderCount) {
+                result.fields.append($0)
+            } onSizeUpdate: {
+                result.sizeUpdates.append($0)
+            }
+            result.evictionCount = dynamicTable.evictionCount - evicted
+            return result
+        }
+    }
+
+    @inline(__always)
     private static func decode(
-        _ block: UnsafeRawBufferPointer, dynamicTable: inout HPACKDynamicTable, maximumHeaderCount: Int
-    ) throws -> [HTTPHeader] {
+        _ block: UnsafeRawBufferPointer, dynamicTable: inout HPACKDynamicTable, maximumHeaderCount: Int,
+        onField: (HPACKField) -> Void, onSizeUpdate: (Int) -> Void
+    ) throws {
         var cursor = Cursor(block)
-        var headers: [HTTPHeader] = []
-        headers.reserveCapacity(min(block.count, 16))
+        var count = 0
         var allowSizeUpdate = true
 
         while !cursor.isAtEnd {
@@ -313,7 +393,8 @@ public enum HPACKDecoder {
                 guard index > 0, let header = lookup(index: index, dynamicTable: dynamicTable) else {
                     throw DecodingError.malformed("HPACK invalid indexed header \(index)")
                 }
-                headers.append(header)
+                onField(HPACKField(header: header, coding: .indexed, index: index))
+                count += 1
             } else if (first & 0xC0) == 0x40 {
                 // §6.2.1 Literal Header Field with Incremental Indexing (01xxxxxx)
                 allowSizeUpdate = false
@@ -322,7 +403,11 @@ public enum HPACKDecoder {
                 let value = try cursor.readString()
                 let header = HTTPHeader(name: name.text, value: value.text)
                 dynamicTable.insert(.init(header: header, nameLength: name.length, valueLength: value.length))
-                headers.append(header)
+                onField(
+                    HPACKField(
+                        header: header, coding: .incremental, index: nameIndex, isNameHuffman: name.isHuffman,
+                        isValueHuffman: value.isHuffman))
+                count += 1
             } else if (first & 0xE0) == 0x20 {
                 // §6.3 Dynamic Table Size Update (001xxxxx)
                 guard allowSizeUpdate else {
@@ -333,19 +418,24 @@ public enum HPACKDecoder {
                     throw DecodingError.malformed("HPACK table size update exceeds protocol maximum")
                 }
                 dynamicTable.setMaxSize(newSize)
+                onSizeUpdate(newSize)
             } else {
                 // §6.2.2 Without Indexing (0000xxxx) or §6.2.3 Never Indexed (0001xxxx)
                 allowSizeUpdate = false
                 let nameIndex = try cursor.readInteger(prefixBits: 4)
                 let name = try resolveName(nameIndex: nameIndex, cursor: &cursor, dynamicTable: dynamicTable)
                 let value = try cursor.readString()
-                headers.append(HTTPHeader(name: name.text, value: value.text))
+                onField(
+                    HPACKField(
+                        header: HTTPHeader(name: name.text, value: value.text),
+                        coding: first & 0x10 != 0 ? .neverIndexed : .withoutIndexing, index: nameIndex,
+                        isNameHuffman: name.isHuffman, isValueHuffman: value.isHuffman))
+                count += 1
             }
-            if headers.count > maximumHeaderCount {
+            if count > maximumHeaderCount {
                 throw DecodingError.malformed("HPACK header count exceeded limit")
             }
         }
-        return headers
     }
 
     /// The name and its length on the wire.
@@ -353,17 +443,17 @@ public enum HPACKDecoder {
         nameIndex: Int,
         cursor: inout Cursor,
         dynamicTable: HPACKDynamicTable
-    ) throws -> (text: String, length: Int) {
+    ) throws -> (text: String, length: Int, isHuffman: Bool) {
         if nameIndex == 0 {
             return try cursor.readString()
         }
         if let entry = dynamicTable.entry(at: nameIndex - staticTable.count - 1) {
-            return (entry.header.name, entry.nameLength)
+            return (entry.header.name, entry.nameLength, false)
         }
         guard let existing = lookup(index: nameIndex, dynamicTable: dynamicTable) else {
             throw DecodingError.malformed("HPACK invalid name index \(nameIndex)")
         }
-        return (existing.name, existing.name.utf8.count)
+        return (existing.name, existing.name.utf8.count, false)
     }
 
     private static func lookup(index: Int, dynamicTable: HPACKDynamicTable) -> HTTPHeader? {
@@ -371,7 +461,8 @@ public enum HPACKDecoder {
         return dynamicTable.entry(at: index - staticTable.count - 1)?.header
     }
 
-    private struct Cursor {
+    /// Reads the integers and strings that HPACK and QPACK share.
+    struct Cursor {
         let data: UnsafeRawBufferPointer
         var index = 0
 
@@ -420,17 +511,33 @@ public enum HPACKDecoder {
 
         /// RFC 7541 §5.2 string literal (raw or Huffman-encoded), and its
         /// length without Huffman encoding.
-        mutating func readString() throws -> (text: String, length: Int) {
+        /// Reads things until the end or until one is incomplete. Returns the bytes of the whole ones.
+        mutating func readWhole(_ next: (inout Cursor) throws -> Void) throws -> Int {
+            while !isAtEnd {
+                let start = index
+                do {
+                    try next(&self)
+                } catch DecodingError.insufficientBytes {
+                    index = start
+                    break
+                }
+            }
+            return index
+        }
+
+        /// The bit above the prefix marks Huffman codes.
+        mutating func readString(prefixBits: Int = 7) throws -> (text: String, length: Int, isHuffman: Bool) {
             let first = try peek()
-            let isHuffman = (first & 0x80) != 0
-            let length = try readInteger(prefixBits: 7)
+            let isHuffman = Int(first) & 1 << prefixBits != 0
+            let length = try readInteger(prefixBits: prefixBits)
             guard length >= 0, length <= data.count - index else {
                 throw DecodingError.insufficientBytes(needed: length, available: data.count - index)
             }
             let string = UnsafeRawBufferPointer(rebasing: data[index..<(index + length)])
             index += length
-            return isHuffman
-                ? try HPACKHuffman.decodeString(string) : (String(decoding: string, as: UTF8.self), length)
+            guard isHuffman else { return (String(decoding: string, as: UTF8.self), length, false) }
+            let text = try HPACKHuffman.decodeString(string)
+            return (text.text, text.length, true)
         }
     }
 

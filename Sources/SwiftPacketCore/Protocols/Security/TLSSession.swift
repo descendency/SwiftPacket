@@ -11,6 +11,8 @@ public struct TLSSessionDecryptor: Sendable {
         public let contentType: UInt8
         public let bytes: Data
         public let wasEncrypted: Bool
+        /// Zero bytes that hide the real length (RFC 8446 §5.4).
+        public var paddingLength = 0
     }
 
     private enum Keys: Sendable {
@@ -19,6 +21,8 @@ public struct TLSSessionDecryptor: Sendable {
     }
     private struct Side: Sendable {
         var keys: Keys?
+        /// The side has announced that its records are encrypted from now on.
+        var isSealed = false
         var sequence: UInt64 = 0
         /// Keys of later stages of the handshake.
         var next: [Keys] = []
@@ -42,11 +46,14 @@ public struct TLSSessionDecryptor: Sendable {
         let content: Content?
         if record.isChangeCipherSpec {
             // Version 1.3 sends this only to look like older versions.
-            if version != 0x0304, let block = keyBlock() {
-                side.keys = .older(block)
+            if let version, version != 0x0304 {
+                side.keys = keyBlock().map(Keys.older)
                 side.sequence = 0
+                side.isSealed = true
             }
             content = Content(contentType: 20, bytes: record.fragment, wasEncrypted: false)
+        } else if side.keys == nil, side.isSealed || (version == 0x0304 && record.isApplicationData) {
+            content = nil
         } else if side.keys == nil || (isModern && !record.isApplicationData) {
             content = Content(contentType: record.contentType, bytes: record.fragment, wasEncrypted: false)
         } else {
@@ -79,7 +86,11 @@ public struct TLSSessionDecryptor: Sendable {
         switch keys {
         case .modern(_, let keys):
             keys.decryptRecord(record, sequenceNumber: sequence)
-                .map { Content(contentType: $0.contentType, bytes: $0.plaintext, wasEncrypted: true) }
+                .map {
+                    Content(
+                        contentType: $0.contentType, bytes: $0.plaintext, wasEncrypted: true,
+                        paddingLength: record.fragment.count - keys.aead.tagLength - 1 - $0.plaintext.count)
+                }
         case .older(let block):
             block.decryptRecord(record, sequenceNumber: sequence, isClient: !fromServer)
                 .map { Content(contentType: record.contentType, bytes: $0, wasEncrypted: true) }
