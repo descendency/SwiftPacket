@@ -64,6 +64,20 @@ public enum FTPMessage: Sendable, Equatable {
     }
 }
 
+extension FTPMessage {
+    /// The address of a data connection in `EPRT |1|192.0.2.1|5000|` (RFC 2428 §2).
+    public var extendedEndpoint: (address: String, port: UInt16)? {
+        guard case let .command("EPRT", argument, _) = self, let mark = argument.first else { return nil }
+        let fields = argument.split(separator: mark, omittingEmptySubsequences: false).map(String.init)
+        guard fields.count == 5, let port = UInt16(fields[3]) else { return nil }
+        switch fields[1] {
+        case "1": return IPv4Address(string: fields[2]).map { ($0.description, port) }
+        case "2": return IPv6Address(string: fields[2]).map { ($0.description, port) }
+        default: return nil
+        }
+    }
+}
+
 /// Stateless FTP control-channel command/reply framer.
 public enum FTPFramer {
     public static func parse(_ data: Data) -> FTPMessage? {

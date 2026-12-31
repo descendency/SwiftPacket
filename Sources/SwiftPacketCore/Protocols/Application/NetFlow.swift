@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - NetFlow v5, v9 and IPFIX (UDP 2055)
+// MARK: - NetFlow v5, v9 and IPFIX (UDP 2055 and 4739)
 
 public struct NetFlowV5Record: Sendable, Hashable {
     public let sourceAddress: IPv4Address
@@ -16,6 +16,8 @@ public struct NetFlowV5Record: Sendable, Hashable {
     public let proto: IPProtocol
 }
 
+/// A message of a flow exporter. Give those of version 9 and 10 to a ``NetFlowSession``, which reads
+/// their records.
 public struct NetFlow: Layer {
     public static let layerType = LayerType.netflow
 
@@ -31,7 +33,8 @@ public struct NetFlow: Layer {
     public let flowSequence: UInt32
     /// IPFIX only: the length of the message, header included.
     public let messageLength: UInt16?
-    /// IPFIX only.
+    /// The part of the exporter that sent the message: the observation domain of IPFIX or the source
+    /// ID of NetFlow 9.
     public let observationDomainID: UInt32?
     public let records: [NetFlowV5Record]
 
@@ -64,6 +67,7 @@ public struct NetFlowDecoder: LayerDecoder {
         let sysUptime = try reader.readUInt32()
         let unixSecs = try reader.readUInt32()
         var flowSeq: UInt32 = 0
+        var sourceID: UInt32?
         var records: [NetFlowV5Record] = []
 
         if version == 5 {
@@ -96,12 +100,13 @@ public struct NetFlowDecoder: LayerDecoder {
             }
         } else {
             flowSeq = try reader.readUInt32()
+            sourceID = try reader.readUInt32()
         }
 
         let layer = NetFlow(
             version: version, count: count, sysUptimeMilliseconds: sysUptime,
             unixSeconds: unixSecs, flowSequence: flowSeq, messageLength: nil,
-            observationDomainID: nil, records: records, bytes: data)
+            observationDomainID: sourceID, records: records, bytes: data)
         return DecodeResult(layer: layer, next: .done)
     }
 }

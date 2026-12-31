@@ -58,6 +58,23 @@ All notable changes to SwiftPacket are documented here. The format follows
 - Add `SSHConnection`, which opens SSH packets with the secrets of a key log,
   `SSHMessage` for all messages, `SFTPPacket` and `SCPMessage`.
 - Add `GRPCMessage` and `WebSocketFrame`.
+- Add `SMTPConnection`, `POP3Connection`, `IMAPConnection`, `HTTPConnection` and
+  `FTPConnection`, which follow both sides and pair commands with replies, with
+  SASL logins and the change to TLS.
+- Add `MIMEEntity` with parts, encodings and addresses, `DKIMSignature`, which
+  checks the body hash but not the signature, and `PGPArmor`.
+- Add typed IMAP data: `IMAPFetch`, `IMAPEnvelope` and `IMAPBodyStructure`.
+- SIP: read addresses, routes, credentials, events, presence, tones and session
+  descriptions (`SessionDescription`).
+- HTTP: read cookies, ranges, preferences, credentials, forms and server-sent
+  events, and expand gzip and deflate bodies.
+- Add `NetFlowSession`, which keeps the templates of NetFlow 9 and IPFIX and
+  reads their records with the names and types of IANA's registry.
+- **Breaking:** `RESPValue.null` is now `.null(_:)` with the form it was written
+  in. `RESPValue` also has cases for the rest of RESP3, so a `switch` over it
+  needs them.
+- Decode IPFIX on its registered UDP port 4739. It was read only on port 2055.
+- NetFlow 9: `observationDomainID` now gives the source ID. It was nil.
 - `TLSSessionDecryptor` returns nil for a record that it cannot open. It gave
   the sealed bytes as if they were clear.
 - Add `Inflate` for DEFLATE, zlib and gzip data, and `JSONValue`.

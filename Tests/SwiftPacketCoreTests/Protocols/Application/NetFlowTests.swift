@@ -18,6 +18,12 @@ struct NetFlowTests {
         #expect(flow.sysUptimeMilliseconds == 0)
     }
 
+    @Test("both registered ports lead to the decoder", arguments: [2055, 4739] as [UInt16])
+    func ports(_ port: UInt16) {
+        #expect(UDPDecoder.nextLayerType(source: 50_000, destination: port) == .netflow)
+        #expect(UDPDecoder.nextLayerType(source: port, destination: 50_000) == .payload)
+    }
+
     @Test("a NetFlow v9 header")
     func version9Header() throws {
         let message = hexBytes("0009 0002 00001000 5f000000 00000007 00000063")
@@ -27,6 +33,6 @@ struct NetFlowTests {
         #expect(flow.unixSeconds == 0x5F00_0000)
         #expect(flow.flowSequence == 7)
         #expect(flow.messageLength == nil)
-        #expect(flow.observationDomainID == nil)
+        #expect(flow.observationDomainID == 99)
     }
 }

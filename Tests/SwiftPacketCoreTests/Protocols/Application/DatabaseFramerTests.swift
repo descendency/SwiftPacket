@@ -34,7 +34,7 @@ struct DatabaseFramerTests {
         #expect(consumed == cmd.count)
         #expect(val.commandArguments == ["GET", "mykey"])
         #expect(RESPFramer.parse(Data("#t\r\n".utf8)) == .value(.boolean(true), consumed: 4))
-        #expect(RESPFramer.parse(Data("_\r\n".utf8)) == .value(.null, consumed: 3))
+        #expect(RESPFramer.parse(Data("_\r\n".utf8)) == .value(.null(.null), consumed: 3))
     }
 
     @Test("MySQL auth data of any length is skipped", arguments: [("14", 20), ("fc2c01", 300), ("fd2c0100", 300), ("fe2c01000000000000", 300)])

@@ -50,6 +50,7 @@ let standardUDPPortRoutes: [PortRoute] = [
     PortRoute(port: 4784, match: .destination, layerType: .bfd),
     PortRoute(port: 514, match: .destination, layerType: .syslog),
     PortRoute(port: 2055, match: .destination, layerType: .netflow),
+    PortRoute(port: 4739, match: .destination, layerType: .netflow),
     PortRoute(port: 6343, match: .destination, layerType: .sflow),
 ]
 

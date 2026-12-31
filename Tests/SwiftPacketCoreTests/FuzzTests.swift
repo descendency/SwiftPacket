@@ -266,6 +266,8 @@ struct FuzzTests {
             _ = (try? SCPMessage.parse(data), try? SCPMessage.parse(Data("C".utf8) + data + Data([10])))
             var ssh = SSHConnection()
             _ = ssh.receive(Data("SSH-2.0-a\r\n".utf8) + data, fromServer: i % 2 == 0)
+            // Mail, calls, the web and flow records.
+            fuzzText(data, i)
             _ = PostgreSQLFramer.parseStartup(data)
             _ = PostgreSQLFramer.parseMessage(data)
             if let mp = MySQLPacket.parse(data) {
@@ -359,6 +361,77 @@ struct FuzzTests {
             let a = randomData(length: (i * 7) % 120)
             let b = randomData(length: (i * 11) % 120)
             _ = ByteDiff.diff(a, b)
+        }
+    }
+
+    /// Gives bytes to the parsers of protocols that are text, in several states.
+    private func fuzzText(_ data: Data, _ round: Int) {
+        let text = String(decoding: data, as: UTF8.self)
+        let line = Data([10])
+        for type in ["multipart/mixed; boundary=a", "message/rfc822", "message/delivery-status", "text/plain; charset*0*=x''%"] {
+            let message = MIMEEntity(Data("Content-Type: \(type)\nContent-Transfer-Encoding: quoted-printable\n\n--a\n".utf8) + data + Data("\n--a--".utf8))
+            _ = (message.allParts.map(\.body), message.reportFields, message.signature?.kind, message.text)
+        }
+        _ = (MIMEEntity(data).allParts, MIMEValue(text), MIMEText.headerText("=?utf-8?q?" + text + "?= =?"), MailAddress.parseList(text))
+        _ = (DKIMSignature("a=rsa-sha256;d=;s=;h=;bh=;b=;l=" + text)?.matchesBody(of: MIMEEntity(data)), DotTerminatedText.parse(data))
+        _ = (PGPArmor.parse(Data("-----BEGIN PGP X-----\n\n".utf8) + data + Data("\n-----END PGP X-----".utf8)), ContentLineComponent.parse(text))
+        for name in ["PLAIN", "LOGIN", "CRAM-MD5", "SCRAM-SHA-1", "OAUTHBEARER", "XOAUTH2"] {
+            var login = SASLExchange(mechanism: name, initialResponse: data)
+            login.add(text, fromServer: true)
+            _ = (login.username, login.password, login.bearerToken, login.scramParameters?.salt, login.isAuthentic(password: ""), login.authorizationIdentity)
+        }
+        var smtp = SMTPConnection()
+        var pop3 = POP3Connection()
+        var imap = IMAPConnection()
+        var ftp = FTPConnection()
+        for (server, client) in [("220 a", "EHLO a"), ("250-a", "AUTH LOGIN"), ("334 ", "MAIL FROM:"), ("354 a", "DATA"), ("250 ", "BDAT 9")] {
+            _ = smtp.receive(Data(server.utf8) + data + line, fromServer: true)
+            for event in smtp.receive(Data(client.utf8) + data + line, fromServer: false) {
+                if case .command(let command) = event { _ = (command.mailbox, command.parameters, command.chunk?.size) }
+            }
+        }
+        for (server, client) in [("+OK", "LIST"), ("+OK ", "AUTH PLAIN"), ("+ ", "RETR 1"), ("+OK ", "STAT"), (".", "UIDL")] {
+            for event in pop3.receive(Data(server.utf8) + data + line, fromServer: true) {
+                if case .response(let response) = event { _ = (response.code, response.sizes, response.identifiers, response.mailbox?.size, response.capabilities) }
+            }
+            _ = pop3.receive(Data(client.utf8) + data + line, fromServer: false)
+        }
+        for start in ["* 1 FETCH (ENVELOPE (", "* 1 FETCH (BODYSTRUCTURE ((", "* 1 FETCH (BODY[", "* LIST (", "* ESEARCH ", "* STATUS a (", "* OK [", "+ ", "a OK ", "* "] {
+            for event in imap.receive(Data(start.utf8) + data + line, fromServer: true) {
+                guard case .response(let response) = event else { continue }
+                _ = (response.fetch?.sections.map(\.entity), response.mailbox?.name, response.searchResult, response.mailboxStatus?.name, response.capabilities)
+            }
+            _ = imap.receive(Data("a APPEND {1}\n".utf8) + data + line, fromServer: false)
+        }
+        for (server, client) in [("220 ", "USER "), ("227 (", "PASV"), ("229 (", "EPSV"), ("200 ", "EPRT |"), ("150 ", "RETR ")] {
+            _ = ftp.receive(Data(client.utf8) + data + line, fromServer: false)
+            _ = ftp.receive(Data(server.utf8) + data + line, fromServer: true)
+        }
+        _ = (FTPListEntry.parseFacts(text), FTPListEntry.parseUnixList(text))
+        var http = HTTPConnection()
+        for part in ["GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n", "GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\n"] {
+            _ = http.receive(Data(part.utf8) + data, fromServer: false)
+        }
+        _ = http.receive(Data("HTTP/1.1 101 a\r\nUpgrade: websocket\r\n\r\n".utf8) + data, fromServer: true)
+        _ = (HTTPSetCookie(text), HTTPByteRange.parse("bytes=" + text), HTTPContentRange("bytes " + text), HTTPPreference.parseList(text))
+        _ = (ServerSentEvent.parse(data), HTTPForm(urlEncoded: text), HTTPAuthentication(text), HTTPAuthentication.parseList(text))
+        _ = (try? SessionDescription.parse(data), try? SessionDescription.parse(Data("v=0\nm=audio 1 a 0\na=crypto:".utf8) + data))
+        for type in ["application/sdp", "application/pidf+xml", "application/isup", "application/dtmf-relay", "application/simple-message-summary", "message/sipfrag"] {
+            let head = Data("REGISTER a SIP/2.0\r\nVia: \(text)\r\nContact: \(text)\r\nc: \(type)\r\n\r\n".utf8)
+            guard let sip = try? SIPDecoder().decode(head + data).layer as? SIP else { continue }
+            _ = (sip.vias, sip.registration, sip.sessionDescription, sip.presence, sip.telephoneMessage?.name, sip.keyPress, sip.messageSummary, sip.fragment)
+        }
+        for mark in "+-:$*_#,(!=%~>|" { _ = RESPFramer.parse(Data("\(mark)".utf8) + data + Data("\r\n".utf8)) }
+        _ = (RESPFramer.parseCommand(data + line), RESPFramer.parse(Data("$?\r\n;".utf8) + data))
+        var flows = NetFlowSession()
+        for version in [9, 10] as [UInt8] {
+            for set in [0, 1, 2, 3] as [UInt8] {
+                let header = Data([0, version, 0xFF, 0xFF] + Array(repeating: 0, count: version == 9 ? 16 : 12))
+                let length = UInt8(4 + min(data.count, 200))
+                guard let message = try? NetFlowDecoder().decode(header + Data([0, set, 0, length]) + data.prefix(200) + Data([1, 0, 0, length]) + data).layer as? NetFlow
+                else { continue }
+                _ = try? flows.receive(message)
+            }
         }
     }
 }
