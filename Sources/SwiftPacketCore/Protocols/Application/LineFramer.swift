@@ -4,17 +4,12 @@ import Foundation
 
 enum LineFramer {
     static func nextLine(in data: Data, maxLength: Int = 8192) -> (line: String, consumed: Int)? {
-        guard !data.isEmpty else { return nil }
-        let base = data.startIndex
         let limit = min(data.count, maxLength)
-        for offset in 0..<limit {
-            if data[base + offset] == 0x0A {
-                let end = (offset > 0 && data[base + offset - 1] == 0x0D) ? (offset - 1) : offset
-                let text = String(decoding: data[base..<(base + end)], as: UTF8.self)
-                return (text, offset + 1)
-            }
+        return data.withUnsafeBytes { bytes in
+            guard let feed = bytes.firstOffset(of: 0x0A, in: 0..<limit) else { return nil }
+            let end = feed > 0 && bytes[feed - 1] == 0x0D ? feed - 1 : feed
+            return (String(decoding: bytes[..<end], as: UTF8.self), feed + 1)
         }
-        return nil
     }
 }
 
@@ -32,14 +27,17 @@ struct LineBuffer: Sendable {
 
     /// Removes one line. The result does not hold the line break.
     mutating func line() -> Data? {
-        guard let feed = bytes.dropFirst(searched).firstIndex(of: 0x0A) else {
+        let found: (line: Data, feed: Int)? = bytes.withUnsafeBytes { bytes in
+            guard let feed = bytes.firstOffset(of: 0x0A, in: searched..<bytes.count) else { return nil }
+            let end = feed > 0 && bytes[feed - 1] == 0x0D ? feed - 1 : feed
+            return (Data(bytes[..<end]), feed)
+        }
+        guard let found else {
             searched = bytes.count
             return nil
         }
-        var line = bytes[..<feed]
-        if line.last == 0x0D { line.removeLast() }
-        remove(feed + 1 - bytes.startIndex)
-        return Data(line)
+        remove(found.feed + 1)
+        return found.line
     }
 
     /// Removes a number of bytes, or none if they have not all arrived.

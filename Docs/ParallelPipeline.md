@@ -15,7 +15,6 @@ func monitor(_ source: any PacketSource, archive: CaptureFileWriter) async throw
     var configuration = ParallelPipeline.Configuration()
     configuration.workers = 4
     configuration.batchSize = 2048
-    configuration.inFlight = 4
     let engine = try ParallelPipeline(configuration: configuration)
     let report = try await engine.run(source: source, writer: archive, transform: { event in
         // This closure runs concurrently. Project expensive fields here.
@@ -49,7 +48,7 @@ Invalid configurations throw `ParallelPipeline.Failure.invalidConfiguration`.
 |---|---:|---|
 | `workers` | 4 | 1–64 |
 | `batchSize` | 2,048 | 1–65,536 packets |
-| `inFlight` | 4 | 1–64 batches |
+| `inFlight` | Twice the workers, 4–64 | 1–64 batches |
 | `maximumBatchBytes` | 16 MiB | 1 byte through 1 GiB |
 | `maximumFlows` | 65,536 | At least one slot per worker |
 | `maximumStreams` | 65,536 | At least one slot per worker |
@@ -57,7 +56,7 @@ Invalid configurations throw `ParallelPipeline.Failure.invalidConfiguration`.
 
 ## Failure behavior and ownership
 
-- The default payload limit is 16 MiB per batch and four batches in flight. The limit covers admitted packet payloads. Array capacity, packet metadata, the source mapping, writer, event values and protocol state cost additional memory. Choose a packet count and payload limit compatible with the source's snapshot length. A batch crossing its byte budget throws `batchTooLarge`. It is a terminal failure, and a native dispatch may already have consumed the rest of that batch.
+- The default payload limit is 16 MiB per batch. With four workers eight batches are in flight, so up to 128 MiB of payload. A longer queue keeps workers busy while one flow fills whole batches, but results can wait longer. The limit covers admitted packet payloads. Array capacity, packet metadata, the source mapping, writer, event values and protocol state cost additional memory. Choose a packet count and payload limit compatible with the source's snapshot length. A batch crossing its byte budget throws `batchTooLarge`. It is a terminal failure, and a native dispatch may already have consumed the rest of that batch.
 - Defaults allow 65,536 flow counters, 65,536 TCP half-streams and 4,096 datagrams, divided across workers. Per-worker quotas preserve aggregate limits but may evict earlier under skew. A counter snapshot contains only retained flows. TCP and fragment limits follow their existing engines. Flow eviction counts refer to the counter table only.
 - Reassembly follows the serial benchmark. Completed fragment sets are decoded and counted. TCP processing receives the original stack. A fragment's outer identity takes precedence when the first fragment exposes an inner tunnel. Complex tunnels and traffic dominated by one host pair merit separate workload validation.
 - The writer preserves packet order for a single link type. A source with differing link types must be analyzed without a writer or separated before archival. The pipeline does not replicate pcapng interface tables. Writer errors can leave a valid prefix or a partial final record. This API is not transactional.
@@ -83,7 +82,7 @@ Synthetic file replay does not measure live capture loss. For deployment, measur
 
 ## Sustained throughput tuning
 
-For the mixed-file workload, try setting `configuration.workers = 6` with 2,048 frames per batch, four batches in flight and adaptive routing enabled. Leave the default of four workers for a lower CPU budget. Increasing the worker count repartitions the existing flow, stream and datagram limits. Check eviction counts and distribution on the intended traffic.
+For the mixed-file workload, try setting `configuration.workers = 6` with 2,048 frames per batch and adaptive routing enabled. Leave the default of four workers for a lower CPU budget. Increasing the worker count repartitions the existing flow, stream and datagram limits. Check eviction counts and distribution on the intended traffic.
 
 The generic file path skips a temporary Data slice when copying bytes into worker blocks. The writer reads each recorded byte range directly from its backing buffer. No borrowed pointer escapes its callback. Each active worker reserves initial flow and TCP storage from the size of its first nonempty block, capped at 384 entries and the local quota. Buffer reservations allow for moderate imbalance. These are capacity hints, so account for allocator slack separately from the queued payload metric.
 

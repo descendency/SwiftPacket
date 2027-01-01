@@ -80,6 +80,23 @@ struct SIPTests {
         #expect(second.body.isEmpty && rest == stream.count - consumed)
     }
 
+    @Test("blanks, folded lines and odd bytes in headers")
+    func headerText() throws {
+        let text = "OPTIONS sip:b SIP/2.0\r\n  folded too early\r\nSubject \t: \u{a0}one\r\n\t two \r\n: none\r\nno colon\r\n"
+            + "X-Line: a\nb\r\nX-Empty:\r\nCall-ID: a:b\r\n\r\nbody"
+        var bytes = Data(text.utf8)
+        bytes.replace(Data("a:b".utf8), with: Data([0x61, 0xFF, 0x62]))
+        // The indexes of a slice do not start at zero.
+        for data in [bytes, (Data([1, 2, 3]) + bytes).dropFirst(3)] {
+            let message = try #require(SIPDecoder().decode(data).layer as? SIP)
+            #expect(message.headers == [
+                HTTPHeader(name: "Subject", value: "one two"), HTTPHeader(name: "X-Line", value: "a\nb"),
+                HTTPHeader(name: "X-Empty", value: ""), HTTPHeader(name: "Call-ID", value: "a\u{FFFD}b"),
+            ])
+            #expect(message.body == Data("body".utf8))
+        }
+    }
+
     @Test("a stream that is not SIP", arguments: [
         "GET / HTTP/1.1\r\n\r\n", "OPTIONS sip:b SIP/2.0\r\nl: -1\r\n\r\n", "OPTIONS sip:b SIP/2.0\r\nl: 99999999999999999999\r\n\r\n",
     ])

@@ -10,7 +10,13 @@ public struct ParallelPipeline: Sendable {
     public struct Configuration: Sendable {
         public var workers = 4
         public var batchSize = 2048
-        public var inFlight = 4
+        /// How many batches may wait or run at the same time. The default is twice the number of
+        /// workers, and at least 4, so that a burst for one worker leaves work for the others.
+        public var inFlight: Int {
+            get { chosenInFlight ?? min(max(4, 2 * workers), 64) }
+            set { chosenInFlight = newValue }
+        }
+        private var chosenInFlight: Int?
         public var maximumBatchBytes = 16 << 20
         public var maximumFlows = 65_536
         public var maximumStreams = 65_536

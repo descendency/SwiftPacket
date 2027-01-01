@@ -4,7 +4,7 @@ A packet capture, decoding, and serialization library for macOS and Linux,
 written in idiomatic Swift 6. Spiritually a Swift analogue of Google's
 [GoPacket](https://github.com/google/gopacket).
 
-> **Version 0.9.0** — a complete, tested capture → decode → serialize → filter
+> **Version 0.10.0** — a complete, tested capture → decode → serialize → filter
 > pipeline with GoPacket-class protocol breadth, QUIC/DTLS/HTTP2/TLS decryption,
 > JA4-family fingerprints, zero-copy capture & fast-path decoding, on macOS 13+
 > and Linux (Swift 6 toolchain + libpcap).
@@ -15,7 +15,7 @@ Add SwiftPacket to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/descendency/SwiftPacket.git", from: "0.9.0")
+    .package(url: "https://github.com/descendency/SwiftPacket.git", from: "0.10.0")
 ]
 ```
 
@@ -72,7 +72,7 @@ func analyze(_ source: any PacketSource) async throws {
 }
 ```
 
-The default pipeline runs four workers with four batches of up to 2,048
+The default pipeline runs four workers with eight batches of up to 2,048
 packets in flight. Each worker owns its flow and reassembly state. The
 transform runs concurrently and the consumer receives events in capture order.
 Use a dedicated `CaptureFileWriter` for one output file or a `ContinuousArchive`

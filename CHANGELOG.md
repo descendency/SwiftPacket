@@ -6,6 +6,21 @@ All notable changes to SwiftPacket are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-31
+
+- `ParallelPipeline` chooses a worker for packets with one or two VLAN tags,
+  ARP, ICMP and ordinary UDP without decoding them on the reading thread. A
+  capture of VLAN traffic runs about 50% faster with eight workers.
+- `ParallelPipeline.Configuration.inFlight` now defaults to twice the number of
+  workers, at least 4 and at most 64, so that one busy flow does not leave other
+  workers idle. Batches can wait longer and hold more memory: set it to 4 for
+  the earlier behavior.
+- Read SIP messages in less than half the time, and in about a quarter of the
+  time in TCP streams. Read large mail messages in `SMTPConnection` and
+  `POP3Connection` about ten times as fast.
+- `packet-bench` measures its actors away from the main actor, which had added
+  up to 9 microseconds to each call.
+
 ## [0.9.0] — 2026-12-31
 
 - Decode CoAP on UDP port 5683: message type, code, token, every registered

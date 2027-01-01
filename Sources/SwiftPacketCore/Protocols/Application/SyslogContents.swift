@@ -259,6 +259,10 @@ extension SyslogContents {
                     facility: parts.dropLast(2).joined(separator: "-"), severity: level, mnemonic: String(parts.last!))
             }
         }
+        // Most text does not start with a name and an equals sign.
+        guard let mark = bytes.firstIndex(where: { $0 == 0x3d || $0 == space || $0 == 0x22 }), bytes[mark] == 0x3d,
+            mark > bytes.startIndex
+        else { return .text }
         let pairs = keyValues(String(decoding: bytes, as: UTF8.self))
         return pairs.count > 1 ? .keyValues(pairs) : .text
     }
