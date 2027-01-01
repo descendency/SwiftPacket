@@ -6,6 +6,11 @@ All notable changes to SwiftPacket are documented here. The format follows
 
 ## [Unreleased]
 
+- Decrypt TLS 1.2 with every cipher suite that uses AES-GCM or
+  ChaCha20-Poly1305. Suites with a pre-shared key, among others, were missing.
+- Read the requests that a QUIC client repeats after the server refused its
+  early data.
+
 ## [0.10.1] — 2026-12-31
 
 - `QUICConnection` decrypts about 45% more per second. `SSHConnection` and

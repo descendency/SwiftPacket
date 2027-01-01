@@ -43,6 +43,27 @@ struct TLSSessionTests {
         #expect(contents.dropFirst(2).allSatisfy { $0 == nil })  // sealed
     }
 
+    @Test("Every TLS 1.2 suite with AES-GCM or ChaCha20 has its cipher")
+    func suites() {
+        var counts = [0, 0, 0]
+        for suite in UInt16(0x0001)...0xFFFE where suite >> 8 != 0x13 {
+            let name = TLS.cipherSuiteName(for: suite)
+            guard name.hasPrefix("TLS_"), !name.contains("ARIA"), !name.contains("CAMELLIA") else { continue }
+            let wanted: TLS12AEAD? =
+                name.contains("AES_128_GCM") ? .aes128GCM(useSHA384: false)
+                : name.contains("AES_256_GCM") ? .aes256GCM(useSHA384: true)
+                : name.contains("CHACHA20_POLY1305") ? .chacha20Poly1305 : nil
+            #expect(TLS12AEAD(cipherSuite: suite) == wanted, "\(name)")
+            switch wanted {
+            case .aes128GCM: counts[0] += 1
+            case .aes256GCM: counts[1] += 1
+            case .chacha20Poly1305: counts[2] += 1
+            case nil: break
+            }
+        }
+        #expect(counts.allSatisfy { $0 > 2 }, "\(counts)")
+    }
+
     @Test("A record parses only when it is whole")
     func recordParsing() {
         #expect(TLSRecord.parse(hexBytes("15 0303 0002 01")) == nil)
