@@ -15,7 +15,7 @@ Add SwiftPacket to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/descendency/SwiftPacket.git", from: "0.10.2")
+    .package(url: "https://github.com/descendency/SwiftPacket.git", from: "0.11.0")
 ]
 ```
 
