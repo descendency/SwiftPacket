@@ -6,7 +6,8 @@ import Foundation
 /// It serves to open captured traffic with a known key. Its timing depends on the data, so it must
 /// not protect secrets.
 struct AESBlockCipher: Sendable {
-    private let keys: [UInt8]
+    /// The round keys, four words for each round and four more.
+    private let keys: [UInt32]
     private let rounds: Int
 
     private static let sbox = AES128Block.sbox
@@ -31,52 +32,60 @@ struct AESBlockCipher: Sendable {
     init?(_ key: some Collection<UInt8>) {
         let size = key.count / 4
         guard [16, 24, 32].contains(key.count) else { return nil }
-        var keys = Array(key)
         rounds = size + 6
+        let count = 4 * (size + 7)
+        var keys = [UInt32]()
+        keys.reserveCapacity(count)
+        var word: UInt32 = 0
+        for (index, byte) in key.enumerated() {
+            word = word << 8 | UInt32(byte)
+            if index % 4 == 3 { keys.append(word) }
+        }
         var constant: UInt8 = 1
-        for index in size..<(4 * (rounds + 1)) {
-            var word = Array(keys[(index * 4 - 4)...])
-            if index % size == 0 {
-                word = [word[1], word[2], word[3], word[0]].map { Self.sbox[Int($0)] }
-                word[0] ^= constant
-                constant = Self.doubled(constant)
-            } else if size == 8, index % 8 == 4 {
-                word = word.map { Self.sbox[Int($0)] }
+        Self.sbox.withUnsafeBufferPointer { sbox in
+            func substituted(_ word: UInt32) -> UInt32 { AES128Block.substitute(sbox, word, word, word, word) }
+            for index in size..<count {
+                var word = keys[index - 1]
+                if index % size == 0 {
+                    word = substituted(word << 8 | word >> 24) ^ UInt32(constant) << 24
+                    constant = Self.doubled(constant)
+                } else if size == 8, index % 8 == 4 {
+                    word = substituted(word)
+                }
+                keys.append(keys[index - size] ^ word)
             }
-            for place in 0..<4 { keys.append(keys[(index - size) * 4 + place] ^ word[place]) }
         }
         self.keys = keys
     }
 
+    private func keyByte(_ place: Int) -> UInt8 {
+        UInt8(truncatingIfNeeded: keys[place >> 2] >> UInt32(24 - 8 * (place & 3)))
+    }
+
     func encrypt(_ block: inout [UInt8]) {
-        for place in 0..<16 { block[place] ^= keys[place] }
-        var next = block
-        for round in 1...rounds {
-            // The rows move while the bytes are replaced.
-            for place in 0..<16 { next[place] = Self.sbox[Int(block[(place + place % 4 * 4) % 16])] }
-            if round < rounds {
-                for column in stride(from: 0, to: 16, by: 4) {
-                    let (a, b, c, d) = (next[column], next[column + 1], next[column + 2], next[column + 3])
-                    let all = a ^ b ^ c ^ d
-                    next[column] = a ^ all ^ Self.doubled(a ^ b)
-                    next[column + 1] = b ^ all ^ Self.doubled(b ^ c)
-                    next[column + 2] = c ^ all ^ Self.doubled(c ^ d)
-                    next[column + 3] = d ^ all ^ Self.doubled(d ^ a)
-                }
+        let result = encrypt(block.withUnsafeBytes { $0.loadUnaligned(as: SIMD16<UInt8>.self) })
+        for place in 0..<16 { block[place] = result[place] }
+    }
+
+    func encrypt(_ block: SIMD16<UInt8>) -> SIMD16<UInt8> {
+        keys.withUnsafeBufferPointer { keys in
+            func key(_ round: Int) -> SIMD4<UInt32> {
+                SIMD4(keys[4 * round], keys[4 * round + 1], keys[4 * round + 2], keys[4 * round + 3])
             }
-            for place in 0..<16 { block[place] = next[place] ^ keys[round * 16 + place] }
+            let state = SIMD4<UInt32>(bigEndianBytes: block) ^ key(0)
+            return AES128Block.encrypt(state, rounds: rounds) { round, _ in key(round) }.bigEndianBytes
         }
     }
 
     func decrypt(_ block: inout [UInt8]) {
-        for place in 0..<16 { block[place] ^= keys[rounds * 16 + place] }
+        for place in 0..<16 { block[place] ^= keyByte(rounds * 16 + place) }
         var next = block
         let (nine, eleven, thirteen, fourteen) = (Self.products[0], Self.products[1], Self.products[2], Self.products[3])
         for round in (0..<rounds).reversed() {
             for place in 0..<16 {
                 next[(place + place % 4 * 4) % 16] = Self.inverse[Int(block[place])]
             }
-            for place in 0..<16 { next[place] ^= keys[round * 16 + place] }
+            for place in 0..<16 { next[place] ^= keyByte(round * 16 + place) }
             if round > 0 {
                 for column in stride(from: 0, to: 16, by: 4) {
                     let part = (0..<4).map { Int(next[column + $0]) }

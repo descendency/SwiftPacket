@@ -6,36 +6,48 @@ enum ChaCha20 {
     /// One block of the key stream.
     /// - Parameter input: The counter and the nonce, 16 bytes in all.
     static func block(key: Data, input: [UInt8]) -> [UInt8] {
-        func words(_ bytes: some Collection<UInt8>) -> [UInt32] {
-            let bytes = Array(bytes)
-            return stride(from: 0, to: bytes.count, by: 4).map { (place: Int) -> UInt32 in
-                bytes[place..<place + 4].reversed().reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+        precondition(key.count == 32 && input.count == 16)
+        func words(_ bytes: UnsafeRawBufferPointer, at start: Int) -> SIMD4<UInt32> {
+            var words = SIMD4<UInt32>()
+            for index in 0..<4 {
+                words[index] = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: start + 4 * index, as: UInt32.self))
             }
+            return words
         }
-        var start: [UInt32] = [0x6170_7865, 0x3320_646E, 0x7962_2D32, 0x6B20_6574]
-        start += words(key)
-        start += words(input)
-        var state = start
-        func turn(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
-            func mix(_ x: Int, _ y: Int, _ z: Int, _ bits: UInt32) {
-                state[x] &+= state[y]
-                let value = state[z] ^ state[x]
-                state[z] = value << bits | value >> (32 - bits)
-            }
-            mix(a, b, d, 16)
-            mix(c, d, b, 12)
-            mix(a, b, d, 8)
-            mix(c, d, b, 7)
+        // The rows of the state.
+        let first = SIMD4<UInt32>(0x6170_7865, 0x3320_646E, 0x7962_2D32, 0x6B20_6574)
+        let (second, third) = key.withUnsafeBytes { (words($0, at: 0), words($0, at: 16)) }
+        let fourth = input.withUnsafeBytes { words($0, at: 0) }
+        var (a, b, c, d) = (first, second, third, fourth)
+        func rotated(_ row: SIMD4<UInt32>, _ bits: UInt32) -> SIMD4<UInt32> { row &<< bits | row &>> (32 - bits) }
+        func mix() {
+            a &+= b
+            d = rotated(d ^ a, 16)
+            c &+= d
+            b = rotated(b ^ c, 12)
+            a &+= b
+            d = rotated(d ^ a, 8)
+            c &+= d
+            b = rotated(b ^ c, 7)
         }
         for _ in 0..<10 {
-            for column in 0..<4 { turn(column, 4 + column, 8 + column, 12 + column) }
-            for column in 0..<4 {
-                turn(column, 4 + (column + 1) % 4, 8 + (column + 2) % 4, 12 + (column + 3) % 4)
-            }
+            mix()
+            // The diagonals become columns, and after the second half go back.
+            b = SIMD4(b[1], b[2], b[3], b[0])
+            c = SIMD4(c[2], c[3], c[0], c[1])
+            d = SIMD4(d[3], d[0], d[1], d[2])
+            mix()
+            b = SIMD4(b[3], b[0], b[1], b[2])
+            c = SIMD4(c[2], c[3], c[0], c[1])
+            d = SIMD4(d[1], d[2], d[3], d[0])
         }
-        return zip(state, start).flatMap { pair in
-            let word = pair.0 &+ pair.1
-            return (0..<4).map { (place: Int) -> UInt8 in UInt8(truncatingIfNeeded: word >> UInt32(8 * place)) }
+        return [UInt8](unsafeUninitializedCapacity: 64) { buffer, count in
+            for (row, words) in [a &+ first, b &+ second, c &+ third, d &+ fourth].enumerated() {
+                for index in 0..<16 {
+                    buffer[16 * row + index] = UInt8(truncatingIfNeeded: words[index >> 2] >> UInt32(8 * (index & 3)))
+                }
+            }
+            count = 64
         }
     }
 

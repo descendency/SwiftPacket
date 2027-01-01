@@ -129,6 +129,9 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
         }
     }
 
+    /// Keeps the compiler from dropping the early reads of ``takeClassic(maxCount:precision:_:)``.
+    private var lastTouched: UInt8 = 0
+
     /// A nil result leaves the cursor untouched for the generic reader.
     /// Callback offsets are relative to the returned slice. A rejected
     /// packet consumes its cursor position but is excluded from the slice.
@@ -141,11 +144,16 @@ final class StreamingCaptureEngine: CaptureEngine, @unchecked Sendable {
         return bytes.withUnsafeBytes { raw in
             let buffer = raw.bindMemory(to: UInt8.self)
             var start = 0, end = 0, canonical = true
+            var touched: UInt8 = 0
+            defer { lastTouched = touched }
             for i in 0..<maxCount {
                 guard let record = cursor?.nextRecord() else { break }
                 let header = record.offset - 16
                 if i == 0 { start = header; end = header }
                 let next = record.offset + record.length
+                // Each header tells where the next one is, so on a large file every packet waits
+                // for memory. Ask for the next header while this packet is worked on.
+                if next < raw.count { touched &+= raw[next] }
                 let view = BorrowedPacketView(buffer: .init(rebasing: buffer[record.offset..<next]),
                                               info: record.info, linkType: record.linkType)
                 guard body(view, record.offset - start) else { break }
