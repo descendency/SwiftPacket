@@ -117,6 +117,10 @@ public struct QUICPacket: Sendable {
         case statelessReset
     }
     /// Bytes of a stream in order. Repeated ones are left out.
+    ///
+    /// If the server refuses the early data of a client, the client sends its streams again
+    /// from their start. Forget what its `zeroRTT` packets brought once the
+    /// EncryptedExtensions message comes without extension 42.
     public struct StreamData: Sendable, Equatable {
         public let streamID: UInt64
         public let bytes: Data

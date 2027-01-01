@@ -4,7 +4,7 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.10.2] — 2027-01-01
 
 - Decrypt TLS 1.2 with every cipher suite that uses AES-GCM or
   ChaCha20-Poly1305. Suites with a pre-shared key, among others, were missing.
