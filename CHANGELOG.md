@@ -10,6 +10,10 @@ All notable changes to SwiftPacket are documented here. The format follows
   ChaCha20-Poly1305. Suites with a pre-shared key, among others, were missing.
 - Read the requests that a QUIC client repeats after the server refused its
   early data.
+- `GSSWrapToken.signedMessage` gives the message of a token that is signed but
+  not sealed, such as LDAP with signing.
+- `SMB2Connection` follows the steps of a login only in the messages that hold
+  them, which makes other traffic faster.
 
 ## [0.10.1] — 2026-12-31
 

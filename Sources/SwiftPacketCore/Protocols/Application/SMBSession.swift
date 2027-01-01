@@ -87,6 +87,7 @@ public struct SMB2Connection: Sendable {
     // MARK: Start
 
     private mutating func follow(_ message: SMB2Message) {
+        guard message.command == .negotiate || message.command == .sessionSetup else { return }
         func digest(_ start: Data) -> Data { Data(SHA512.hash(data: start + message.bytes)) }
         switch (message.command, message.contents) {
         case (.negotiate, .negotiate): negotiated = digest(Data(count: 64))
