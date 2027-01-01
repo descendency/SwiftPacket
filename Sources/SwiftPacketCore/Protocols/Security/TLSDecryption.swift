@@ -170,7 +170,9 @@ extension ChaChaPoly.Nonce {
 }
 
 /// A key that is ready for many packets.
-struct TLS13AEADKey: Sendable {
+///
+/// Older SDKs do not mark `SymmetricKey` as sendable. It is a value that nothing here changes, so sharing it is safe.
+struct TLS13AEADKey: @unchecked Sendable {
     private enum Cipher {
         case gcm(SymmetricKey)
         case chaCha(SymmetricKey)
