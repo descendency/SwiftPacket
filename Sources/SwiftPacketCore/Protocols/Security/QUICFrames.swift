@@ -99,12 +99,9 @@ public enum QUICFrame: Sendable, Equatable {
         let type = try reader.readQUICInteger()
         switch type {
         case 0x00:
-            var count = 1
-            while reader.remaining > 0, try reader.peekUInt8() == 0 {
-                try reader.skip(1)
-                count += 1
-            }
-            return .padding(count: count)
+            let left = reader.remaining
+            reader.skipZeros()
+            return .padding(count: 1 + left - reader.remaining)
         case 0x01: return .ping
         case 0x02, 0x03: return .acknowledgment(try acknowledgment(&reader, hasCongestion: type == 3))
         case 0x04:

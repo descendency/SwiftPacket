@@ -157,20 +157,102 @@ public enum TLS13AEAD: Sendable, Hashable {
 
     /// Opens and verifies sealed bytes. Returns nil if they do not match the tag.
     func open(_ text: Data, tag: Data, key: Data, nonce: [UInt8], authenticating aad: Data) -> Data? {
-        switch self {
-        case .aes128GCM, .aes256GCM:
-            guard let nonce = try? AES.GCM.Nonce(data: nonce),
+        TLS13AEADKey(self, key)?.open(text, tag: tag, nonce: nonce, authenticating: aad)
+    }
+}
+
+// CryptoKit takes several times as long to read a nonce from an array as from its bytes.
+extension AES.GCM.Nonce {
+    fileprivate init(bytes: [UInt8]) throws { self = try bytes.withUnsafeBytes { try Self(data: $0) } }
+}
+extension ChaChaPoly.Nonce {
+    fileprivate init(bytes: [UInt8]) throws { self = try bytes.withUnsafeBytes { try Self(data: $0) } }
+}
+
+/// A key that is ready for many packets.
+///
+/// Older SDKs do not mark `SymmetricKey` as sendable. It is a value that nothing here changes, so sharing it is safe.
+struct TLS13AEADKey: @unchecked Sendable {
+    private enum Cipher {
+        case gcm(SymmetricKey)
+        case chaCha(SymmetricKey)
+        case ccm(AESBlockCipher)
+    }
+    private let cipher: Cipher
+
+    /// Returns nil if the key has the wrong size.
+    init?(_ aead: TLS13AEAD, _ key: Data) {
+        guard key.count == aead.keyLength else { return nil }
+        switch aead {
+        case .aes128GCM, .aes256GCM: cipher = .gcm(SymmetricKey(data: key))
+        case .chacha20Poly1305: cipher = .chaCha(SymmetricKey(data: key))
+        case .aes128CCM, .aes128CCM8:
+            guard let block = AESBlockCipher(key) else { return nil }
+            cipher = .ccm(block)
+        }
+    }
+
+    func open(_ text: Data, tag: Data, nonce: [UInt8], authenticating aad: Data) -> Data? {
+        switch cipher {
+        case .gcm(let key):
+            guard let nonce = try? AES.GCM.Nonce(bytes: nonce),
                 let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: text, tag: tag)
             else { return nil }
-            return try? AES.GCM.open(box, using: SymmetricKey(data: key), authenticating: aad)
-        case .chacha20Poly1305:
-            guard let nonce = try? ChaChaPoly.Nonce(data: nonce),
+            return try? AES.GCM.open(box, using: key, authenticating: aad)
+        case .chaCha(let key):
+            guard let nonce = try? ChaChaPoly.Nonce(bytes: nonce),
                 let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: text, tag: tag)
             else { return nil }
-            return try? ChaChaPoly.open(box, using: SymmetricKey(data: key), authenticating: aad)
-        case .aes128CCM, .aes128CCM8:
-            return AESBlockCipher(key)?.openCCM(text, tag: tag, nonce: nonce, authenticating: aad).map { Data($0) }
+            return try? ChaChaPoly.open(box, using: key, authenticating: aad)
+        case .ccm(let block):
+            return block.openCCM(text, tag: tag, nonce: nonce, authenticating: aad).map { Data($0) }
         }
+    }
+}
+
+/// Derives several values from one secret. The start of the HMAC is the same for all of them.
+struct HKDFExpansion {
+    private enum Start {
+        case sha256(HMAC<SHA256>)
+        case sha384(HMAC<SHA384>)
+    }
+    private let start: Start
+
+    init(secret: Data, usesSHA384: Bool) {
+        let key = SymmetricKey(data: secret)
+        start = usesSHA384 ? .sha384(HMAC<SHA384>(key: key)) : .sha256(HMAC<SHA256>(key: key))
+    }
+
+    /// `HKDF-Expand-Label` without its first argument (RFC 8446 §7.1).
+    func label(_ label: String, context: Data = Data(), length: Int) -> Data {
+        let name = "tls13 " + label
+        var info = [UInt8]()
+        info.reserveCapacity(5 + name.utf8.count + context.count)
+        info += [UInt8(length >> 8 & 0xFF), UInt8(length & 0xFF), UInt8(name.utf8.count)]
+        info += name.utf8
+        info.append(UInt8(context.count))
+        info += context
+        switch start {
+        case .sha256(let code): return Self.expand(code, info, length)
+        case .sha384(let code): return Self.expand(code, info, length)
+        }
+    }
+
+    private static func expand<Hash: HashFunction>(_ start: HMAC<Hash>, _ info: [UInt8], _ length: Int) -> Data {
+        var output = Data()
+        output.reserveCapacity(length)
+        var previous: HMAC<Hash>.MAC?
+        var counter: UInt8 = 1
+        while output.count < length {
+            var code = start
+            previous?.withUnsafeBytes { code.update(data: $0) }
+            code.update(data: info + [counter])
+            let block = code.finalize()
+            block.withUnsafeBytes { output.append(contentsOf: $0.prefix(length - output.count)) }
+            previous = block
+            counter &+= 1
+        }
+        return output
     }
 }
 
@@ -213,36 +295,7 @@ public struct TLS13TrafficKeys: Sendable, Equatable {
     public static func hkdfExpandLabel(
         prk: Data, label: String, context: Data = Data(), length: Int, useSHA384: Bool = false
     ) -> Data {
-        let fullLabel = Array(("tls13 " + label).utf8)
-        var info = Data()
-        info.append(UInt8((length >> 8) & 0xFF))
-        info.append(UInt8(length & 0xFF))
-        info.append(UInt8(fullLabel.count))
-        info.append(contentsOf: fullLabel)
-        info.append(UInt8(context.count))
-        info.append(context)
-
-        let symKey = SymmetricKey(data: prk)
-        var out = Data()
-        out.reserveCapacity(length)
-        var previous = Data()
-        var counter: UInt8 = 1
-        while out.count < length {
-            var blockInput = Data()
-            blockInput.append(previous)
-            blockInput.append(info)
-            blockInput.append(counter)
-            if useSHA384 {
-                let mac = HMAC<SHA384>.authenticationCode(for: blockInput, using: symKey)
-                previous = Data(mac)
-            } else {
-                let mac = HMAC<SHA256>.authenticationCode(for: blockInput, using: symKey)
-                previous = Data(mac)
-            }
-            out.append(previous)
-            counter &+= 1
-        }
-        return Data(out.prefix(length))
+        HKDFExpansion(secret: prk, usesSHA384: useSHA384).label(label, context: context, length: length)
     }
 
     /// Decrypts a TLS 1.3 `TLSCiphertext` ``TLSRecord`` at `sequenceNumber`.
@@ -492,7 +545,7 @@ public struct TLS12KeyBlock: Sendable, Equatable {
             for i in 0..<8 {
                 nonceBytes[11 - i] ^= UInt8((sequenceNumber >> (8 * i)) & 0xFF)
             }
-            guard let nonce = try? ChaChaPoly.Nonce(data: nonceBytes),
+            guard let nonce = try? ChaChaPoly.Nonce(bytes: nonceBytes),
                 let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: ct, tag: tag),
                 let plain = try? ChaChaPoly.open(
                     box, using: SymmetricKey(data: writeKey), authenticating: aad)

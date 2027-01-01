@@ -6,6 +6,15 @@ All notable changes to SwiftPacket are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-12-31
+
+- `QUICConnection` decrypts about 45% more per second. `SSHConnection` and
+  `TLSSessionDecryptor` gain up to 18% and 10%, and short SMB connections with
+  signing or encryption about 19%.
+- `ParallelPipeline` reads large classic captures faster, because it asks for
+  the next packet header early. Office traffic with eight workers runs 10%
+  faster.
+
 ## [0.10.0] — 2026-12-31
 
 - `ParallelPipeline` chooses a worker for packets with one or two VLAN tags,

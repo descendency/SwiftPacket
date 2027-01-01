@@ -11,27 +11,34 @@ public struct QUICPacketKeys: Sendable {
     public let aead: TLS13AEAD
     public let version: UInt32
     private let secret: Data
-    private let key: Data
+    private let key: TLS13AEADKey
     private let iv: [UInt8]
-    private let headerKey: Data
-    private let headerCipher: AESBlockCipher?
+    private let header: HeaderKey
+    private enum HeaderKey: Sendable {
+        case aes(AESBlockCipher)
+        case chaCha(Data)
+    }
 
     /// Returns nil if the secret has the wrong size.
     public init?(trafficSecret: Data, aead: TLS13AEAD, version: UInt32) {
         guard trafficSecret.count == (aead.usesSHA384 ? 48 : 32) else { return nil }
-        self.init(trafficSecret, aead, version, headerKey: nil)
+        self.init(trafficSecret, aead, version, header: nil)
     }
 
-    private init(_ secret: Data, _ aead: TLS13AEAD, _ version: UInt32, headerKey: Data?) {
+    private init(_ secret: Data, _ aead: TLS13AEAD, _ version: UInt32, header: HeaderKey?) {
         (self.secret, self.aead, self.version) = (secret, aead, version)
+        let expansion = HKDFExpansion(secret: secret, usesSHA384: aead.usesSHA384)
         func expand(_ label: String, _ length: Int) -> Data {
-            TLS13TrafficKeys.hkdfExpandLabel(
-                prk: secret, label: Self.prefix(version) + label, length: length, useSHA384: aead.usesSHA384)
+            expansion.label(Self.prefix(version) + label, length: length)
         }
-        key = expand("key", aead.keyLength)
+        key = TLS13AEADKey(aead, expand("key", aead.keyLength))!
         iv = Array(expand("iv", 12))
-        self.headerKey = headerKey ?? expand("hp", aead.keyLength)
-        headerCipher = aead == .chacha20Poly1305 ? nil : AESBlockCipher(self.headerKey)
+        if let header {
+            self.header = header
+        } else {
+            let bytes = expand("hp", aead.keyLength)
+            self.header = aead == .chacha20Poly1305 ? .chaCha(bytes) : .aes(AESBlockCipher(bytes)!)
+        }
     }
 
     private static func prefix(_ version: UInt32) -> String { version == QUICDecoder.version2 ? "quicv2 " : "quic " }
@@ -40,16 +47,16 @@ public struct QUICPacketKeys: Sendable {
     public func updated() -> QUICPacketKeys {
         let next = TLS13TrafficKeys.hkdfExpandLabel(
             prk: secret, label: Self.prefix(version) + "ku", length: secret.count, useSHA384: aead.usesSHA384)
-        return QUICPacketKeys(next, aead, version, headerKey: headerKey)
+        return QUICPacketKeys(next, aead, version, header: header)
     }
 
     /// The keys of Initial packets, which follow from the first connection ID of the client.
     static func initial(_ connectionID: Data, version: UInt32) -> [QUICPacketKeys] {
         let salt = version == QUICDecoder.version2 ? QUICDecoder.v2InitialSalt : QUICDecoder.v1InitialSalt
         let secret = Data(HMAC<SHA256>.authenticationCode(for: connectionID, using: SymmetricKey(data: salt)))
+        let expansion = HKDFExpansion(secret: secret, usesSHA384: false)
         return ["client in", "server in"].map {
-            QUICPacketKeys(
-                TLS13TrafficKeys.hkdfExpandLabel(prk: secret, label: $0, length: 32), .aes128GCM, version, headerKey: nil)
+            QUICPacketKeys(expansion.label($0, length: 32), .aes128GCM, version, header: nil)
         }
     }
 
@@ -57,14 +64,12 @@ public struct QUICPacketKeys: Sendable {
     func openHeader(_ packet: Data, numberAt place: Int, largest: UInt64?) -> (header: Data, number: UInt64)? {
         guard place + 20 <= packet.count else { return nil }
         let start = packet.startIndex
-        let sample = Array(packet[(start + place + 4)..<(start + place + 20)])
-        let mask: [UInt8]
-        if let headerCipher {
-            var block = sample
-            headerCipher.encrypt(&block)
-            mask = block
-        } else {
-            mask = ChaCha20.block(key: headerKey, input: sample)
+        let sample = packet.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: place + 4, as: SIMD16<UInt8>.self) }
+        let mask: SIMD16<UInt8>
+        switch self.header {
+        case .aes(let cipher): mask = cipher.encrypt(sample)
+        case .chaCha(let key):
+            mask = SIMD16(ChaCha20.block(key: key, input: (0..<16).map { sample[$0] }).prefix(16))
         }
         var first = packet[start]
         first ^= mask[0] & (first & 0x80 != 0 ? 0x0F : 0x1F)
@@ -95,7 +100,7 @@ public struct QUICPacketKeys: Sendable {
         var nonce = iv
         for index in 0..<8 { nonce[11 - index] ^= UInt8(truncatingIfNeeded: number >> UInt64(8 * index)) }
         let end = packet.endIndex - aead.tagLength
-        return aead.open(packet[start..<end], tag: packet[end...], key: key, nonce: nonce, authenticating: header)
+        return key.open(packet[start..<end], tag: packet[end...], nonce: nonce, authenticating: header)
     }
 }
 
@@ -273,7 +278,9 @@ public struct QUICConnection: Sendable {
         var result = QUICPacket(.oneRTT, fromServer: fromServer)
         result.spinBit = bytes.first! & 0x20 != 0
         // The header does not tell the length of the ID, but the receiver chose it before.
-        let known = identifiers[1 - side].filter { bytes.dropFirst().starts(with: $0) }.max { $0.count < $1.count }
+        let afterFlags = bytes.dropFirst()
+        var known: Data?
+        for id in identifiers[1 - side] where id.count >= known?.count ?? 0 && afterFlags.starts(with: id) { known = id }
         if let known {
             result.destinationConnectionID = known
             openPhase(&result, bytes, 1 + known.count, side)

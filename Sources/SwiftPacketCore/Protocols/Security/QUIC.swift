@@ -636,54 +636,68 @@ enum AES128Block {
         return doubled << 24 | s << 16 | s << 8 | (s ^ doubled)
     }
 
-    static func encrypt(_ block: SIMD16<UInt8>, key: SIMD16<UInt8>) -> SIMD16<UInt8> {
+    /// The S-box applied to one byte of each word, in the order of ShiftRows.
+    @inline(__always)
+    static func substitute(
+        _ sbox: UnsafeBufferPointer<UInt8>, _ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32
+    ) -> UInt32 {
+        UInt32(sbox[Int(a >> 24)]) << 24 | UInt32(sbox[Int(b >> 16 & 0xFF)]) << 16
+            | UInt32(sbox[Int(c >> 8 & 0xFF)]) << 8 | UInt32(sbox[Int(d & 0xFF)])
+    }
+
+    /// Encrypts `state`, which has the first round key already. `nextKey` gives the keys of the
+    /// other rounds in order.
+    @inline(__always)
+    static func encrypt(
+        _ state: SIMD4<UInt32>, rounds: Int, nextKey: (Int, UnsafeBufferPointer<UInt8>) -> SIMD4<UInt32>
+    ) -> SIMD4<UInt32> {
         sbox.withUnsafeBufferPointer { sbox in
             columns.withUnsafeBufferPointer { columns in
-                /// The S-box applied to one byte of each word, in the order of ShiftRows.
-                func substitute(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32) -> UInt32 {
-                    UInt32(sbox[Int(a >> 24)]) << 24 | UInt32(sbox[Int(b >> 16 & 0xFF)]) << 16
-                        | UInt32(sbox[Int(c >> 8 & 0xFF)]) << 8 | UInt32(sbox[Int(d & 0xFF)])
-                }
+                @inline(__always)
                 func mix(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32) -> UInt32 {
                     func rotated(_ word: UInt32, _ count: UInt32) -> UInt32 { word &>> count | word &<< (32 - count) }
                     let first = columns[Int(a >> 24)] ^ rotated(columns[Int(b >> 16 & 0xFF)], 8)
                     return first ^ rotated(columns[Int(c >> 8 & 0xFF)], 16) ^ rotated(columns[Int(d & 0xFF)], 24)
                 }
-
-                var k = SIMD4<UInt32>(bigEndianBytes: key)
-                var s = SIMD4<UInt32>(bigEndianBytes: block) ^ k
-                var roundConstant: UInt32 = 1
-                for round in 1...10 {
-                    // The next round key (§5.2).
-                    let last = k[3] << 8 | k[3] >> 24
-                    k[0] ^= substitute(last, last, last, last) ^ roundConstant << 24
-                    k[1] ^= k[0]
-                    k[2] ^= k[1]
-                    k[3] ^= k[2]
-                    roundConstant = (roundConstant << 1) ^ (roundConstant & 0x80 != 0 ? 0x11B : 0)
-
+                var s = state
+                for round in 1..<rounds {
                     let (a, b, c, d) = (s[0], s[1], s[2], s[3])
-                    if round < 10 {
-                        s = SIMD4(mix(a, b, c, d), mix(b, c, d, a), mix(c, d, a, b), mix(d, a, b, c)) ^ k
-                    } else {  // the last round leaves out MixColumns
-                        s = SIMD4(
-                            substitute(a, b, c, d), substitute(b, c, d, a), substitute(c, d, a, b),
-                            substitute(d, a, b, c)) ^ k
-                    }
+                    s = SIMD4(mix(a, b, c, d), mix(b, c, d, a), mix(c, d, a, b), mix(d, a, b, c)) ^ nextKey(round, sbox)
                 }
-                return s.bigEndianBytes
+                // The last round leaves out MixColumns.
+                let (a, b, c, d) = (s[0], s[1], s[2], s[3])
+                s[0] = substitute(sbox, a, b, c, d)
+                s[1] = substitute(sbox, b, c, d, a)
+                s[2] = substitute(sbox, c, d, a, b)
+                s[3] = substitute(sbox, d, a, b, c)
+                return s ^ nextKey(rounds, sbox)
             }
         }
+    }
+
+    static func encrypt(_ block: SIMD16<UInt8>, key: SIMD16<UInt8>) -> SIMD16<UInt8> {
+        var k = SIMD4<UInt32>(bigEndianBytes: key)
+        var roundConstant: UInt32 = 1
+        return encrypt(SIMD4(bigEndianBytes: block) ^ k, rounds: 10) { _, sbox in
+            // The next round key (§5.2).
+            let last = k[3] << 8 | k[3] >> 24
+            k[0] ^= substitute(sbox, last, last, last, last) ^ roundConstant << 24
+            k[1] ^= k[0]
+            k[2] ^= k[1]
+            k[3] ^= k[2]
+            roundConstant = (roundConstant << 1) ^ (roundConstant & 0x80 != 0 ? 0x11B : 0)
+            return k
+        }.bigEndianBytes
     }
 }
 
 extension SIMD4<UInt32> {
-    fileprivate init(bigEndianBytes bytes: SIMD16<UInt8>) {
+    init(bigEndianBytes bytes: SIMD16<UInt8>) {
         let words = unsafeBitCast(bytes, to: SIMD4<UInt32>.self)
         self.init(words[0].bigEndian, words[1].bigEndian, words[2].bigEndian, words[3].bigEndian)
     }
 
-    fileprivate var bigEndianBytes: SIMD16<UInt8> {
+    var bigEndianBytes: SIMD16<UInt8> {
         unsafeBitCast(
             SIMD4(self[0].bigEndian, self[1].bigEndian, self[2].bigEndian, self[3].bigEndian), to: SIMD16<UInt8>.self)
     }
