@@ -314,6 +314,28 @@ extension ParallelPipelineTests {
         }
     }
 
+    @Test("All packets of DHCP have one route, whatever their addresses", arguments: [false, true])
+    func dhcpRoute(_ v6: Bool) {
+        let macs = Data(repeating: 2, count: 12)
+        func route(_ source: UInt16, _ destination: UInt16, last: UInt8, isRaw: Bool = false) -> UInt64 {
+            var body = Self.network(v6: v6, proto: 17, Self.udp(source, destination, Data("text".utf8)))
+            body[v6 ? 25 : 21] = last
+            var scratch = DecodedStack()
+            guard isRaw else { return MonitorRoute.hash(Self.ethernet(macs + body), scratch: &scratch) }
+            let ip = Data(body.dropFirst(2))
+            return MonitorRoute.hash(CapturedPacket(
+                data: ip, info: .init(timestampNanoseconds: 0, captureLength: ip.count, originalLength: ip.count),
+                linkType: .raw), scratch: &scratch)
+        }
+        let routes = [
+            route(68, 67, last: 0), route(67, 68, last: 9), route(67, 67, last: 77), route(67, 68, last: 3, isRaw: true),
+        ]
+        #expect(Set(routes).count == 1)
+        #expect(route(68, 68, last: 1) != routes[0])
+        #expect(route(68, 68, last: 1) == route(68, 68, last: 1, isRaw: true))
+        #expect(route(67, 5000, last: 1) != route(67, 5000, last: 2))
+    }
+
     @Test("A decoder of the caller may still unwrap any UDP port")
     func customTunnel() {
         var registry = DecoderRegistry.standard.selectingApplications(.none)

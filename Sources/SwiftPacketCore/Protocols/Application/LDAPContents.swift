@@ -445,6 +445,14 @@ public struct GSSWrapToken: Sendable, Equatable {
         sequenceNumber = sequence
         payload = reader.readRemaining()
     }
+
+    /// The message without its checksum, or `nil` if it is sealed.
+    public var signedMessage: Data? {
+        guard !isSealed, payload.count >= Int(extraCount) else { return nil }
+        // The sender moved the last bytes to the front (§4.2.5).
+        let moved = payload.isEmpty ? 0 : Int(rotation) % payload.count
+        return Data((payload.dropFirst(moved) + payload.prefix(moved)).dropLast(Int(extraCount)))
+    }
 }
 
 extension ASN1Element {

@@ -4,7 +4,24 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.10.2] — 2027-01-01
+
+- Decrypt TLS 1.2 with every cipher suite that uses AES-GCM or
+  ChaCha20-Poly1305. Suites with a pre-shared key, among others, were missing.
+- Read the requests that a QUIC client repeats after the server refused its
+  early data.
+- `GSSWrapToken.signedMessage` gives the message of a token that is signed but
+  not sealed, such as LDAP with signing.
+- `SMB2Connection` follows the steps of a login only in the messages that hold
+  them, which makes other traffic faster.
+- `MonitorRoute` and `ParallelPipeline` send all packets of DHCP to one worker.
+  Its clients have no address at first, so the two directions of an exchange
+  could reach different workers.
+- NetFlow 5 records have their times, type of service, AS numbers and prefix
+  lengths, and the message has its engine and sampling. `NetFlowSession` counts
+  what is missing between messages of NetFlow 5 too, and tells how many
+  templates it holds.
+- `SSHConnection.hostKey` is there even if the rest of the server's reply is cut.
 
 ## [0.10.1] — 2026-12-31
 

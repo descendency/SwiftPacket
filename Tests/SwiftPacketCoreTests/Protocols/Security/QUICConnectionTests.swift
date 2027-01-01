@@ -72,6 +72,22 @@ struct QUICConnectionTests {
         #expect(packets.allSatisfy { $0.isOpened == ($0.kind == .initial) } && packets.contains { $0.kind == .oneRTT })
     }
 
+    @Test("The requests that a client repeats after the server refused its early data")
+    func refusedEarlyData() {
+        typealias Fixture = QUICRefusedEarlyDataFixture
+        var connection = QUICConnection(keyLog: .parse(Fixture.keyLog))
+        var early = Data(), repeated = Data()
+        for (fromServer, text) in Fixture.parts {
+            let datagram = Data(base64Encoded: text, options: .ignoreUnknownCharacters)!
+            for packet in connection.receive(datagram, fromServer: fromServer) where !fromServer {
+                for part in packet.streams where part.streamID == 0 {
+                    if packet.kind == .zeroRTT { early += part.bytes } else { repeated += part.bytes }
+                }
+            }
+        }
+        #expect(!early.isEmpty && early == repeated)
+    }
+
     @Test("The short packet of RFC 9001 appendix A.5")
     func shortPacket() throws {
         let secret = hexBytes("9ac312a7f877468ebe69422748ad00a1 5443f18203a07d6060f688f30f21632b")

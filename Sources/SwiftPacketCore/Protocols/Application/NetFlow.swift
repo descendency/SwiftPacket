@@ -14,6 +14,14 @@ public struct NetFlowV5Record: Sendable, Hashable {
     public let destinationPort: UInt16
     public let tcpFlags: UInt8
     public let proto: IPProtocol
+    /// The uptime of the exporter at the first and the last packet.
+    public let firstUptimeMilliseconds: UInt32
+    public let lastUptimeMilliseconds: UInt32
+    public let typeOfService: UInt8
+    public let sourceAS: UInt16
+    public let destinationAS: UInt16
+    public let sourcePrefixLength: UInt8
+    public let destinationPrefixLength: UInt8
 }
 
 /// A message of a flow exporter. Give those of version 9 and 10 to a ``NetFlowSession``, which reads
@@ -30,12 +38,18 @@ public struct NetFlow: Layer {
     public let sysUptimeMilliseconds: UInt32
     /// The export time.
     public let unixSeconds: UInt32
+    /// What NetFlow 5 adds to ``unixSeconds``. Zero in the others.
+    public let unixNanoseconds: UInt32
     public let flowSequence: UInt32
     /// IPFIX only: the length of the message, header included.
     public let messageLength: UInt16?
     /// The part of the exporter that sent the message: the observation domain of IPFIX or the source
     /// ID of NetFlow 9.
     public let observationDomainID: UInt32?
+    /// NetFlow 5 only: the type and the number of the engine that sent the message.
+    public let engine: UInt16?
+    /// NetFlow 5 only: two bits with the kind of sampling, and its distance in packets. Zero without sampling.
+    public let sampling: UInt16?
     public let records: [NetFlowV5Record]
 
     fileprivate let bytes: Data
@@ -58,8 +72,8 @@ public struct NetFlowDecoder: LayerDecoder {
             let sequence = try reader.readUInt32()
             let domainID = try reader.readUInt32()
             let layer = NetFlow(
-                version: version, count: 0, sysUptimeMilliseconds: 0, unixSeconds: exportTime,
-                flowSequence: sequence, messageLength: length, observationDomainID: domainID,
+                version: version, count: 0, sysUptimeMilliseconds: 0, unixSeconds: exportTime, unixNanoseconds: 0,
+                flowSequence: sequence, messageLength: length, observationDomainID: domainID, engine: nil, sampling: nil,
                 records: [], bytes: data)
             return DecodeResult(layer: layer, next: .done)
         }
@@ -68,12 +82,15 @@ public struct NetFlowDecoder: LayerDecoder {
         let unixSecs = try reader.readUInt32()
         var flowSeq: UInt32 = 0
         var sourceID: UInt32?
+        var nanoseconds: UInt32 = 0
+        var engine, sampling: UInt16?
         var records: [NetFlowV5Record] = []
 
         if version == 5 {
-            _ = try reader.readUInt32()  // unix_nsecs
+            nanoseconds = try reader.readUInt32()
             flowSeq = try reader.readUInt32()
-            try reader.skip(4)  // engine_type, engine_id, sampling_interval
+            engine = try reader.readUInt16()
+            sampling = try reader.readUInt16()
             for _ in 0..<min(Int(count), 64) {
                 guard reader.remaining >= 48 else { break }
                 let src = try reader.readIPv4Address()
@@ -83,20 +100,29 @@ public struct NetFlowDecoder: LayerDecoder {
                 let outIf = try reader.readUInt16()
                 let packets = try reader.readUInt32()
                 let octets = try reader.readUInt32()
-                try reader.skip(8)  // first, last timestamps
+                let first = try reader.readUInt32()
+                let last = try reader.readUInt32()
                 let sport = try reader.readUInt16()
                 let dport = try reader.readUInt16()
                 try reader.skip(1)  // pad1
                 let tcpFlags = try reader.readUInt8()
                 let proto = IPProtocol(rawValue: try reader.readUInt8())
-                try reader.skip(9)  // tos, src_as, dst_as, src_mask, dst_mask, pad2
+                let tos = try reader.readUInt8()
+                let sourceAS = try reader.readUInt16()
+                let destinationAS = try reader.readUInt16()
+                let sourceMask = try reader.readUInt8()
+                let destinationMask = try reader.readUInt8()
+                try reader.skip(2)
                 records.append(
                     NetFlowV5Record(
                         sourceAddress: src, destinationAddress: dst, nextHop: nextHop,
                         inputInterface: inIf, outputInterface: outIf,
                         packetCount: packets, octetCount: octets,
                         sourcePort: sport, destinationPort: dport,
-                        tcpFlags: tcpFlags, proto: proto))
+                        tcpFlags: tcpFlags, proto: proto,
+                        firstUptimeMilliseconds: first, lastUptimeMilliseconds: last, typeOfService: tos,
+                        sourceAS: sourceAS, destinationAS: destinationAS,
+                        sourcePrefixLength: sourceMask, destinationPrefixLength: destinationMask))
             }
         } else {
             flowSeq = try reader.readUInt32()
@@ -105,8 +131,8 @@ public struct NetFlowDecoder: LayerDecoder {
 
         let layer = NetFlow(
             version: version, count: count, sysUptimeMilliseconds: sysUptime,
-            unixSeconds: unixSecs, flowSequence: flowSeq, messageLength: nil,
-            observationDomainID: sourceID, records: records, bytes: data)
+            unixSeconds: unixSecs, unixNanoseconds: nanoseconds, flowSequence: flowSeq, messageLength: nil,
+            observationDomainID: sourceID, engine: engine, sampling: sampling, records: records, bytes: data)
         return DecodeResult(layer: layer, next: .done)
     }
 }

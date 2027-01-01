@@ -363,11 +363,15 @@ public enum TLS12AEAD: Sendable, Hashable {
 
     public init?(cipherSuite: UInt16) {
         switch cipherSuite {
-        case 0x009C, 0x009E, 0xC02B, 0xC02F:
+        // The suites of each cipher differ only in how the sides agree on a secret and prove who they
+        // are. RFC 5288, RFC 5289, RFC 5487 and RFC 8442 list them.
+        case 0x009C, 0x009E, 0x00A0, 0x00A2, 0x00A4, 0x00A6, 0x00A8, 0x00AA, 0x00AC, 0xC02B, 0xC02D, 0xC02F, 0xC031,
+            0xD001:
             self = .aes128GCM(useSHA384: false)
-        case 0x009D, 0x009F, 0xC02C, 0xC030:
+        case 0x009D, 0x009F, 0x00A1, 0x00A3, 0x00A5, 0x00A7, 0x00A9, 0x00AB, 0x00AD, 0xC02C, 0xC02E, 0xC030, 0xC032,
+            0xD002:
             self = .aes256GCM(useSHA384: true)
-        case 0xCCA8, 0xCCA9, 0xCCAA:
+        case 0xCCA8...0xCCAE:
             self = .chacha20Poly1305
         default:
             return nil

@@ -117,6 +117,10 @@ public struct QUICPacket: Sendable {
         case statelessReset
     }
     /// Bytes of a stream in order. Repeated ones are left out.
+    ///
+    /// If the server refuses the early data of a client, the client sends its streams again
+    /// from their start. Forget what its `zeroRTT` packets brought once the
+    /// EncryptedExtensions message comes without extension 42.
     public struct StreamData: Sendable, Equatable {
         public let streamID: UInt64
         public let bytes: Data
@@ -433,7 +437,12 @@ public struct QUICConnection: Sendable {
         case .serverHello(let hello):
             if !hello.isRetryRequest { cipherSuite = hello.cipherSuites.first }
             return
-        case .encryptedExtensions(let list): extensions = list
+        case .encryptedExtensions(let list):
+            extensions = list
+            // The server refuses the early data, so the client starts all of its streams again.
+            if earlyKeys != nil, !list.contains(where: { $0.type == 42 }) {
+                streams = streams.filter { $0.key.side == 1 }
+            }
         default: return
         }
         for item in extensions {

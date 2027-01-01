@@ -5,7 +5,8 @@ import Foundation
 public enum MonitorRoute {
     /// Direction-independent worker routing for a captured packet. Reuse one
     /// empty scratch stack per producer. Hash values are local routing hints
-    /// and may change between releases.
+    /// and may change between releases. Packets between the same two addresses
+    /// have the same value, and so have all packets of DHCP.
     /// Supply a fallback decoder for custom tunnel registries.
     public static func hash(
         _ packet: CapturedPacket, scratch: inout DecodedStack, fallback: StackDecoder? = nil
@@ -44,7 +45,16 @@ public enum MonitorRoute {
             return mix(address(ip.sourceAddress.high, ip.sourceAddress.low),
                        address(ip.destinationAddress.high, ip.destinationAddress.low))
         }
+        if let udp = scratch.udp, isDHCP(udp.sourcePort, udp.destinationPort) { return dhcp }
         return scratch.connectionKey?.monitorHash ?? 0
+    }
+
+    /// A DHCP client has no address yet and asks everybody, so the two
+    /// directions of one exchange can share no address. All go to one worker.
+    private static let dhcp = mix(67, 68)
+    @inline(__always)
+    private static func isDHCP(_ source: UInt16, _ destination: UInt16) -> Bool {
+        source == 67 && (destination == 67 || destination == 68) || source == 68 && destination == 67
     }
 
     private static let decoder = StackDecoder(registry: .standard.selectingApplications(.none))
@@ -89,6 +99,7 @@ public enum MonitorRoute {
         guard proto == 17, raw.count >= transport + 8 else { return nil }
         let ports = (number(transport), number(transport + 2))
         switch ports {
+        case (67, _) where isDHCP(ports.0, ports.1), (68, _) where isDHCP(ports.0, ports.1): return dhcp
         case (53, _), (_, 53), (443, _), (_, 443): return hash
         // L2TP, GTP, VXLAN and Geneve carry packets that decide the route.
         case (1701, _), (_, 1701), (2152, _), (_, 2152), (_, 4789), (_, 6081): return nil
