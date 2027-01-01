@@ -233,6 +233,22 @@ struct TextContentsTests {
 
     private func flow(_ bytes: Data) throws -> NetFlow { try #require(try NetFlowDecoder().decode(bytes).layer as? NetFlow) }
 
+    @Test("NetFlow 5 records with times, and the gap between two messages")
+    func netflow5() throws {
+        func message(_ sequence: String) throws -> NetFlow {
+            try flow(hexBytes("0005 0001 0036ee80 65920080 1dcd6500 \(sequence) 0102 4064" + "c0000201 c6330002 0a0000fe 0001 0002"
+                + "0000000a 000005dc 0036e000 0036e800 c350 01bb 00 1b 06 48 fc00 fc01 18 10 0000"))
+        }
+        let first = try message("00000007")
+        #expect(first.engine == 0x0102 && first.sampling == 0x4064 && first.unixNanoseconds == 500_000_000)
+        let record = try #require(first.records.first)
+        #expect(record.firstUptimeMilliseconds == 0x36e000 && record.lastUptimeMilliseconds == 0x36e800 && record.typeOfService == 0x48)
+        #expect(record.sourceAS == 64512 && record.destinationAS == 64513 && record.sourcePrefixLength == 24 && record.destinationPrefixLength == 16)
+        var session = NetFlowSession()
+        #expect(try session.receive(first).missedCount == nil && session.receive(message("00000008")).missedCount == 0)
+        #expect(try session.receive(message("0000000c")).missedCount == 3 && session.templateCount == 0)
+    }
+
     @Test("NetFlow 9 records that Scapy wrote")
     func netflow9() throws {
         var session = NetFlowSession()

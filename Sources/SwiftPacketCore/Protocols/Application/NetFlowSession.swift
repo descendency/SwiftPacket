@@ -84,14 +84,20 @@ public struct NetFlowSession: Sendable {
 
     public func template(_ id: UInt16, domain: UInt32) -> NetFlowTemplate? { templates[Key(domain: domain, id: id)] }
 
+    /// How many templates are known. They take memory until the exporter withdraws them.
+    public var templateCount: Int { templates.count }
+
     /// Reads what follows the header of a message. NetFlow 5 has no templates, and its records are in
     /// ``NetFlow/records``.
     public mutating func receive(_ message: NetFlow) throws -> NetFlowContents {
         var contents = NetFlowContents()
         let isIPFIX = message.version == 10
-        guard isIPFIX || message.version == 9 else { return contents }
-        let domain = message.observationDomainID ?? 0
+        let domain = message.observationDomainID ?? UInt32(message.engine ?? 0)
         if let next = expected[domain] { contents.missedCount = message.flowSequence &- next }
+        guard isIPFIX || message.version == 9 else {
+            expected[domain] = message.flowSequence &+ UInt32(message.count)
+            return contents
+        }
         var data = message.layerContents
         if let length = message.messageLength { data = data.prefix(Int(length)) }
         var reader = ByteReader(data)
