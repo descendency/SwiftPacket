@@ -3,7 +3,8 @@ import Foundation
 /// Decrypts the records of one TLS connection, in order, with secrets from a key log.
 ///
 /// It follows the handshake to choose the secret, the cipher suite and the sequence number of each
-/// record. It supports the suites of ``TLS13TrafficKeys`` and ``TLS12KeyBlock``.
+/// record. It supports the suites of ``TLS13TrafficKeys`` and, from SSL 3.0 to TLS 1.2,
+/// of ``TLSRecordDecryptor``.
 public struct TLSSessionDecryptor: Sendable {
     /// The content of one record.
     public struct Content: Sendable, Equatable {
@@ -17,7 +18,7 @@ public struct TLSSessionDecryptor: Sendable {
 
     private enum Keys: Sendable {
         case modern(secret: Data, TLS13TrafficKeys)
-        case older(TLS12KeyBlock)
+        case older(TLSRecordDecryptor)
     }
     private struct Side: Sendable {
         var keys: Keys?
@@ -35,6 +36,7 @@ public struct TLSSessionDecryptor: Sendable {
     private var clientRandom: Data?
     private var serverRandom: Data?
     private var cipherSuite: UInt16 = 0
+    private var encryptsFirst = false
     /// The version that the server chose.
     public private(set) var version: UInt16?
 
@@ -47,7 +49,7 @@ public struct TLSSessionDecryptor: Sendable {
         if record.isChangeCipherSpec {
             // Version 1.3 sends this only to look like older versions.
             if let version, version != 0x0304 {
-                side.keys = keyBlock().map(Keys.older)
+                side.keys = olderKeys(fromServer: fromServer)
                 side.sequence = 0
                 side.isSealed = true
             }
@@ -68,6 +70,13 @@ public struct TLSSessionDecryptor: Sendable {
 
     private static func open(_ record: TLSRecord, _ side: inout Side, fromServer: Bool) -> Content? {
         guard let keys = side.keys else { return nil }
+        if case .older(var decryptor) = keys {
+            // Old ciphers change with every record.
+            side.keys = nil
+            let plain = decryptor.decrypt(record)
+            side.keys = .older(decryptor)
+            return plain.map { Content(contentType: record.contentType, bytes: $0, wasEncrypted: true) }
+        }
         if let content = open(record, keys, side.sequence, fromServer: fromServer) {
             side.sequence += 1
             return content
@@ -91,18 +100,18 @@ public struct TLSSessionDecryptor: Sendable {
                         contentType: $0.contentType, bytes: $0.plaintext, wasEncrypted: true,
                         paddingLength: record.fragment.count - keys.aead.tagLength - 1 - $0.plaintext.count)
                 }
-        case .older(let block):
-            block.decryptRecord(record, sequenceNumber: sequence, isClient: !fromServer)
-                .map { Content(contentType: record.contentType, bytes: $0, wasEncrypted: true) }
+        case .older: nil
         }
     }
 
-    private func keyBlock() -> TLS12KeyBlock? {
-        guard let clientRandom, let serverRandom,
+    private func olderKeys(fromServer: Bool) -> Keys? {
+        guard let clientRandom, let serverRandom, let version,
             let secret = keyLog.secret(forClientRandom: clientRandom, label: .clientRandom)
         else { return nil }
-        return TLS12KeyBlock.derive(
-            masterSecret: secret, clientRandom: clientRandom, serverRandom: serverRandom, cipherSuite: cipherSuite)
+        return TLSRecordDecryptor(
+            masterSecret: secret, clientRandom: clientRandom, serverRandom: serverRandom, cipherSuite: cipherSuite,
+            version: version, isClient: !fromServer, encryptThenMAC: encryptsFirst
+        ).map(Keys.older)
     }
     private func keys(_ label: SSLKeyLogLabel, _ suite: UInt16) -> Keys? {
         guard let clientRandom, let secret = keyLog.secret(forClientRandom: clientRandom, label: label) else { return nil }
@@ -140,6 +149,7 @@ public struct TLSSessionDecryptor: Sendable {
             serverRandom = hello.random
             cipherSuite = hello.cipherSuite
             version = hello.negotiatedVersion
+            encryptsFirst = hello.extensionTypes.contains(22)
             guard version == 0x0304 else { return }
             server.next = [keys(.serverTrafficSecret0, cipherSuite)].compactMap { $0 }
             server.keys = keys(.serverHandshakeTrafficSecret, cipherSuite)

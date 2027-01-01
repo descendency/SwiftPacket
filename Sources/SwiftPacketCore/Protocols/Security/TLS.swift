@@ -100,43 +100,9 @@ public enum TLSVersion {
 
 /// Standalone lookup for standard IANA TLS cipher-suite names.
 public enum TLSCipherSuite {
-    /// Human-readable name for common TLS 1.3 and TLS 1.2 IANA cipher suites,
-    /// falling back to uppercase hex (`"0xXXXX"`).
+    /// The name in the IANA registry, or uppercase hex (`"0xXXXX"`) for other numbers.
     public static func name(for suite: UInt16) -> String {
-        switch suite {
-        case 0x1301: return "TLS_AES_128_GCM_SHA256"
-        case 0x1302: return "TLS_AES_256_GCM_SHA384"
-        case 0x1303: return "TLS_CHACHA20_POLY1305_SHA256"
-        case 0x1304: return "TLS_AES_128_CCM_SHA256"
-        case 0x1305: return "TLS_AES_128_CCM_8_SHA256"
-        case 0x0005: return "TLS_RSA_WITH_RC4_128_SHA"
-        case 0x000A: return "TLS_RSA_WITH_3DES_EDE_CBC_SHA"
-        case 0x002F: return "TLS_RSA_WITH_AES_128_CBC_SHA"
-        case 0x0035: return "TLS_RSA_WITH_AES_256_CBC_SHA"
-        case 0x003C: return "TLS_RSA_WITH_AES_128_CBC_SHA256"
-        case 0x003D: return "TLS_RSA_WITH_AES_256_CBC_SHA256"
-        case 0x009C: return "TLS_RSA_WITH_AES_128_GCM_SHA256"
-        case 0x009D: return "TLS_RSA_WITH_AES_256_GCM_SHA384"
-        case 0x009E: return "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256"
-        case 0x009F: return "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384"
-        case 0x00A8: return "TLS_PSK_WITH_AES_128_GCM_SHA256"
-        case 0xC009: return "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"
-        case 0xC00A: return "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA"
-        case 0xC013: return "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"
-        case 0xC014: return "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA"
-        case 0xC023: return "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"
-        case 0xC024: return "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384"
-        case 0xC027: return "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"
-        case 0xC028: return "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384"
-        case 0xC02B: return "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
-        case 0xC02C: return "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
-        case 0xC02F: return "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
-        case 0xC030: return "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
-        case 0xCCA8: return "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
-        case 0xCCA9: return "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
-        case 0xCCAA: return "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
-        default: return String(format: "0x%04X", suite)
-        }
+        registeredName(for: suite) ?? String(format: "0x%04X", suite)
     }
 }
 
@@ -548,8 +514,7 @@ public struct TLS: Layer {
         TLSVersion.name(for: version)
     }
 
-    /// Human-readable name for common TLS 1.3 and TLS 1.2 IANA cipher suites,
-    /// falling back to uppercase hex (`"0xXXXX"`). Delegates to ``TLSCipherSuite/name(for:)``.
+    /// The name in the IANA registry, or uppercase hex (`"0xXXXX"`) for other numbers. Delegates to ``TLSCipherSuite/name(for:)``.
     public static func cipherSuiteName(for suite: UInt16) -> String {
         TLSCipherSuite.name(for: suite)
     }

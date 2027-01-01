@@ -48,7 +48,7 @@ struct TLSSessionTests {
         var counts = [0, 0, 0]
         for suite in UInt16(0x0001)...0xFFFE where suite >> 8 != 0x13 {
             let name = TLS.cipherSuiteName(for: suite)
-            guard name.hasPrefix("TLS_"), !name.contains("ARIA"), !name.contains("CAMELLIA") else { continue }
+            guard name.contains("_WITH_"), !name.contains("ARIA"), !name.contains("CAMELLIA") else { continue }
             let wanted: TLS12AEAD? =
                 name.contains("AES_128_GCM") ? .aes128GCM(useSHA384: false)
                 : name.contains("AES_256_GCM") ? .aes256GCM(useSHA384: true)

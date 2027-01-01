@@ -4,6 +4,14 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] — unreleased
+
+- `TLSRecordDecryptor` and `TLSSessionDecryptor` open SSL 3.0, TLS 1.0 and TLS 1.1,
+  and the suites of TLS 1.2 with AES-CBC, AES-CCM, Triple DES, DES and RC4, also with
+  encrypt-then-MAC (RFC 7366).
+- `TLSCipherSuite.name(for:)` knows every suite of the IANA registry.
+- AES-CBC decrypts many times faster, which also helps SSH.
+
 ## [0.10.2] — 2027-01-01
 
 - Decrypt TLS 1.2 with every cipher suite that uses AES-GCM or

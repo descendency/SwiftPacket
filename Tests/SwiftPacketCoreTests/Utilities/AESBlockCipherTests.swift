@@ -16,8 +16,7 @@ struct AESBlockCipherTests {
         var block = plain
         cipher.encrypt(&block)
         #expect(Data(block) == hexBytes(expected))
-        cipher.decrypt(&block)
-        #expect(block == plain)
+        #expect(cipher.decryptCBC(block, initial: [UInt8](repeating: 0, count: 16)) == plain)
     }
 
     @Test("CBC and CTR of NIST SP 800-38A")
