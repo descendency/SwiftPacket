@@ -241,13 +241,13 @@ public struct SSHConnection: Sendable {
         } else if isNegotiated, type == 31 {
             exchange.group += body
         } else {
+            hostKey = SSHKEXDHReply.parsePayload(Data([SSHMessageCode.kexDHReply]) + body)
             var reader = ByteReader(body)
             guard let key = try? reader.readVector32(), let start = Optional(reader.remaining),
                 (try? reader.readVector32()) != nil
             else { return }
             exchange.hostKey = key
             exchange.serverShare = Data(body.suffix(start).prefix(start - reader.remaining))
-            hostKey = SSHKEXDHReply.parsePayload(Data([SSHMessageCode.kexDHReply]) + body)
         }
     }
 

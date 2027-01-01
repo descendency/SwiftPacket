@@ -14,6 +14,7 @@ All notable changes to SwiftPacket are documented here. The format follows
   not sealed, such as LDAP with signing.
 - `SMB2Connection` follows the steps of a login only in the messages that hold
   them, which makes other traffic faster.
+- `SSHConnection.hostKey` is there even if the rest of the server's reply is cut.
 
 ## [0.10.1] — 2026-12-31
 
