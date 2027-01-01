@@ -72,7 +72,7 @@ func analyze(_ source: any PacketSource) async throws {
 }
 ```
 
-The default pipeline runs four workers with four batches of up to 2,048
+The default pipeline runs four workers with eight batches of up to 2,048
 packets in flight. Each worker owns its flow and reassembly state. The
 transform runs concurrently and the consumer receives events in capture order.
 Use a dedicated `CaptureFileWriter` for one output file or a `ContinuousArchive`

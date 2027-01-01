@@ -248,6 +248,93 @@ extension ParallelPipelineTests {
         #expect(Set(keys.map { $0 % 4 }).count > 1)
     }
 
+    /// The route by decoding everything, which the quick reading of addresses must match.
+    private static func decodedRoute(_ packet: CapturedPacket) -> UInt64 {
+        var stack = DecodedStack()
+        StackDecoder(registry: .standard.selectingApplications(.none)).decode(packet, into: &stack)
+        return stack.connectionKey?.monitorHash ?? 0
+    }
+
+    private static func ethernet(_ bytes: Data) -> CapturedPacket {
+        CapturedPacket(data: bytes, info: .init(timestampNanoseconds: 0, captureLength: bytes.count, originalLength: bytes.count),
+                       linkType: .ethernet)
+    }
+
+    private static func network(v6: Bool, proto: UInt8, _ payload: Data) -> Data {
+        var bytes = Data(v6 ? [0x86, 0xdd, 0x60, 0, 0, 0, 0, UInt8(payload.count), proto, 64]
+                            : [8, 0, 0x45, 0, 0, UInt8(20 + payload.count), 0, 1, 0, 0, 64, proto, 0, 0])
+        bytes += v6 ? Data((1...32).map { UInt8($0) }) : Data([10, 0, 0, 7, 192, 168, 3, 9])
+        return bytes + payload
+    }
+
+    private static func udp(_ source: UInt16, _ destination: UInt16, _ payload: Data) -> Data {
+        var bytes = Data([UInt8(source >> 8), UInt8(source & 255), UInt8(destination >> 8), UInt8(destination & 255)])
+        bytes += Data([0, UInt8(8 + payload.count), 0, 0])
+        return bytes + payload
+    }
+
+    @Test("Reading addresses in place gives the route that decoding gives", arguments: [false, true])
+    func quickRoute(_ v6: Bool) {
+        let tags = [Data(), Data([0x81, 0, 0, 9]), Data([0x88, 0xa8, 0, 5, 0x81, 0, 0, 9]),
+                    Data([0x88, 0xa8, 0, 5, 0x81, 0, 0, 9, 0x81, 0, 0, 3])]
+        let macs = Data(repeating: 2, count: 12)
+        let inner = Self.network(v6: false, proto: 17, Self.udp(1000, 2000, Data("inside".utf8)))
+        var bodies = [Data([8, 6, 0, 1, 8, 0, 6, 4, 0, 1]) + Data(repeating: 3, count: 20)]
+        for proto in [1, 6, 58, 47, 132, 2] as [UInt8] {
+            bodies.append(Self.network(v6: v6, proto: proto, Data(repeating: 0, count: 24)))
+        }
+        // Each tunnel with a packet between other hosts inside.
+        let frame = Data(repeating: 4, count: 12) + inner
+        let ip = inner.dropFirst(2)
+        let tunnels: [(UInt16, Data)] = [
+            (4789, Data([8, 0, 0, 0, 0, 0, 1, 0]) + frame), (6081, Data([0, 0, 0x65, 0x58, 0, 0, 1, 0]) + frame),
+            (2152, Data([0x30, 0xff, 0, UInt8(ip.count), 0, 0, 0, 1]) + ip),
+            (1701, Data([0, 2, 0, 1, 0, 1, 0xff, 3, 0, 0x21]) + ip),
+        ]
+        for (port, payload) in tunnels {
+            bodies.append(Self.network(v6: v6, proto: 17, Self.udp(40_000, port, payload)))
+            bodies.append(Self.network(v6: v6, proto: 17, Self.udp(port, 40_000, payload)))
+        }
+        for port in stride(from: 0, through: UInt16.max, by: 97) {
+            bodies.append(Self.network(v6: v6, proto: 17, Self.udp(port, 40_000, Data("text".utf8))))
+            bodies.append(Self.network(v6: v6, proto: 17, Self.udp(40_000, port, Data("text".utf8))))
+        }
+        var scratch = DecodedStack()
+        for tag in tags {
+            for body in bodies {
+                let packet = Self.ethernet(macs + tag + body)
+                #expect(MonitorRoute.hash(packet, scratch: &scratch) == Self.decodedRoute(packet), "\([UInt8](packet.data))")
+            }
+        }
+        // The packets inside must have decided the route of the tunnels.
+        let inside = Self.decodedRoute(Self.ethernet(macs + inner))
+        for (port, payload) in tunnels {
+            let packet = Self.ethernet(macs + Self.network(v6: v6, proto: 17, Self.udp(40_000, port, payload)))
+            #expect(MonitorRoute.hash(packet, scratch: &scratch) == inside, "\(port)")
+        }
+    }
+
+    @Test("A decoder of the caller may still unwrap any UDP port")
+    func customTunnel() {
+        var registry = DecoderRegistry.standard.selectingApplications(.none)
+        registry.route(udpPort: 9999, to: .vxlan)
+        let inner = Data(repeating: 4, count: 12) + Self.network(v6: false, proto: 6, Data(repeating: 0, count: 20))
+        let outer = Self.network(v6: true, proto: 17, Self.udp(40_000, 9999, Data([8, 0, 0, 0, 0, 0, 1, 0]) + inner))
+        var scratch = DecodedStack()
+        let packet = Self.ethernet(Data(repeating: 2, count: 12) + outer)
+        #expect(MonitorRoute.hash(packet, scratch: &scratch, fallback: StackDecoder(registry: registry))
+            == Self.decodedRoute(Self.ethernet(inner)))
+    }
+
+    @Test("The queue grows with the workers unless it is set")
+    func queueDefault() {
+        var c = ParallelPipeline.Configuration()
+        func depth(_ workers: Int) -> Int { c.workers = workers; return c.inFlight }
+        #expect([1, 2, 4, 8, 64].map(depth) == [4, 4, 8, 16, 64])
+        c.inFlight = 3
+        #expect(depth(8) == 3)
+    }
+
     @Test("Tagged Ethernet and raw IP use the same routing identity as plain Ethernet")
     func affinity() {
         let original = Self.frame(Self.get)

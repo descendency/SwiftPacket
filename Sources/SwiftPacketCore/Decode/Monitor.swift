@@ -26,10 +26,12 @@ public enum MonitorRoute {
         high &* 0x94d049bb133111eb ^ low
     }
 
-    // Match the standard decoder for tunnels, unusual link types, extensions,
-    // and short frames instead of guessing the location of an inner header.
+    // Read the addresses of common packets in place, since this runs on the one
+    // reading thread. Use the standard decoder for tunnels, unusual link types,
+    // extensions and short frames instead of guessing where an inner header is.
     package static func hash(_ view: borrowing BorrowedPacketView, scratch: inout DecodedStack, fallback: StackDecoder? = nil) -> UInt64 {
-        if view.linkType == .ethernet, let hash = view.withUnsafeBytes(ethernet) { return hash }
+        if view.linkType == .ethernet,
+           let hash = view.withUnsafeBytes({ ethernet($0, isStandard: fallback == nil) }) { return hash }
         defer { scratch.reset() }
         (fallback ?? decoder).decode(view, into: &scratch)
         // A first fragment can expose a tunneled inner packet while later
@@ -47,37 +49,51 @@ public enum MonitorRoute {
 
     private static let decoder = StackDecoder(registry: .standard.selectingApplications(.none))
 
-    private static func ethernet(_ raw: UnsafeRawBufferPointer) -> UInt64? {
+    private static func ethernet(_ raw: UnsafeRawBufferPointer, isStandard: Bool) -> UInt64? {
+        func number(_ offset: Int) -> UInt16 {
+            UInt16(bigEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+        }
         guard raw.count >= 34 else { return nil }
-        let type = UInt16(bigEndian: raw.loadUnaligned(fromByteOffset: 12, as: UInt16.self))
+        // Where the network header starts, after at most two VLAN tags.
+        var network = 14
+        var type = number(12)
+        while type == 0x8100 || type == 0x88a8 {
+            guard isStandard, network < 22, raw.count >= network + 24 else { return nil }
+            type = number(network + 2)
+            network += 4
+        }
         let transport: Int
         let proto: UInt8
         let hash: UInt64
         switch type {
         case 0x0800:
-            guard raw[14] == 0x45 else { return nil }
-            proto = raw[23]
-            transport = 34
-            hash = mix(UInt64(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: 26, as: UInt32.self))),
-                       UInt64(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: 30, as: UInt32.self))))
+            guard raw[network] == 0x45 else { return nil }
+            proto = raw[network + 9]
+            transport = network + 20
+            hash = mix(UInt64(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: network + 12, as: UInt32.self))),
+                       UInt64(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: network + 16, as: UInt32.self))))
         case 0x86dd:
-            guard raw.count >= 54, raw[14] >> 4 == 6 else { return nil }
-            proto = raw[20]
-            transport = 54
+            guard raw.count >= network + 40, raw[network] >> 4 == 6 else { return nil }
+            proto = raw[network + 6]
+            transport = network + 40
             func word(_ offset: Int) -> UInt64 {
-                UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+                UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: network + offset, as: UInt64.self))
             }
-            hash = mix(address(word(22), word(30)), address(word(38), word(46)))
+            hash = mix(address(word(8), word(16)), address(word(24), word(32)))
+        case 0x0806 where isStandard: return 0  // ARP belongs to no connection.
         default: return nil
         }
+        // The decoder never looks for a packet inside ICMP.
         if proto == 6 { return hash }
+        if isStandard, proto == (type == 0x0800 ? 1 : 58) { return hash }
         guard proto == 17, raw.count >= transport + 8 else { return nil }
-        // The standard UDP registry can unwrap encapsulations.
-        let sp = UInt16(bigEndian: raw.loadUnaligned(fromByteOffset: transport, as: UInt16.self))
-        let dp = UInt16(bigEndian: raw.loadUnaligned(fromByteOffset: transport + 2, as: UInt16.self))
-        switch (sp, dp) {
+        let ports = (number(transport), number(transport + 2))
+        switch ports {
         case (53, _), (_, 53), (443, _), (_, 443): return hash
-        default: return nil
+        // L2TP, GTP, VXLAN and Geneve carry packets that decide the route.
+        case (1701, _), (_, 1701), (2152, _), (_, 2152), (_, 4789), (_, 6081): return nil
+        // A decoder of the caller may unwrap other ports, and may read tags and ICMP its own way.
+        default: return isStandard ? hash : nil
         }
     }
 }

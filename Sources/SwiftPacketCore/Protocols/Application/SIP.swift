@@ -21,15 +21,22 @@ public struct SIP: Layer {
 
     /// The first header called `name`. A full name also finds the header under its
     /// one-letter form (RFC 3261 §7.3.3).
-    public func header(_ name: String) -> String? { values(of: name).first }
+    public func header(_ name: String) -> String? {
+        let short = Self.shortName(name)
+        return headers.first { Self.matches($0, name, short) }?.value
+    }
 
     /// The value of every header called `name`, in its full or one-letter form.
     public func values(of name: String) -> [String] {
-        let short = Self.compactNames.first { $0.name.equalsIgnoringASCIICase(name) }?.short
-        return headers.compactMap { header in
-            header.name.equalsIgnoringASCIICase(name) || short.map(header.name.equalsIgnoringASCIICase) == true
-                ? header.value : nil
-        }
+        let short = Self.shortName(name)
+        return headers.compactMap { Self.matches($0, name, short) ? $0.value : nil }
+    }
+
+    private static func shortName(_ name: String) -> String? {
+        compactNames.first { $0.name.equalsIgnoringASCIICase(name) }?.short
+    }
+    private static func matches(_ header: HTTPHeader, _ name: String, _ short: String?) -> Bool {
+        header.name.equalsIgnoringASCIICase(name) || short.map(header.name.equalsIgnoringASCIICase) == true
     }
 
     /// The one-letter names that IANA registers.
@@ -56,57 +63,95 @@ public struct SIPDecoder: LayerDecoder {
         if data.isEmpty, !packet.isEmpty {
             return DecodeResult(layer: Payload(packet), next: .done)
         }
-        let headText: String
-        var body = Data()
-        if let separator = data.range(of: Data("\r\n\r\n".utf8)) {
-            headText = String(decoding: data[..<separator.lowerBound], as: UTF8.self)
-            body = data[separator.upperBound...]
-        } else {
-            headText = String(decoding: data, as: UTF8.self)
-        }
-
-        let lines = headText.split(separator: "\r\n", omittingEmptySubsequences: false)
-        guard let first = lines.first else { throw DecodingError.malformed("empty SIP message") }
-        let parts = first.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
-        guard parts.count == 3 else { throw DecodingError.malformed("invalid SIP start line") }
-
-        let kind: SIP.Kind
-        if parts[0].hasPrefix("SIP/") {
-            guard let status = Int(parts[1]) else {
-                throw DecodingError.malformed("invalid SIP status")
-            }
-            kind = .response(version: String(parts[0]), statusCode: status, reason: String(parts[2]))
-        } else if parts[2].hasPrefix("SIP/") {
-            kind = .request(
-                method: String(parts[0]), requestURI: String(parts[1]), version: String(parts[2]))
-        } else {
-            throw DecodingError.malformed("not a SIP message")
-        }
-
-        var headers: [HTTPHeader] = []
-        for line in lines.dropFirst() {
-            // A line starting with a blank continues the header before it
-            // (RFC 3261 §7.3.1).
-            if line.first == " " || line.first == "\t" {
-                if let last = headers.popLast() {
-                    let text = last.value + " " + line.trimmingCharacters(in: .whitespaces)
-                    headers.append(HTTPHeader(name: last.name, value: text.trimmingCharacters(in: .whitespaces)))
-                }
-                continue
-            }
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
-            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            if !name.isEmpty { headers.append(HTTPHeader(name: name, value: value)) }
-        }
-        let contentLength = headers.first {
+        let head = try Head(data)
+        var body = data[head.end...]
+        let contentLength = head.headers.first {
             $0.name.equalsIgnoringASCIICase("content-length") || $0.name.equalsIgnoringASCIICase("l")
         }
         if let length = contentLength.flatMap({ Int($0.value) }), length >= 0 {
             body = body.prefix(length)
         }
-        let layer = SIP(kind: kind, headers: headers, body: Data(body), bytes: packet)
+        let layer = SIP(kind: head.kind, headers: head.headers, body: Data(body), bytes: packet)
         return DecodeResult(layer: layer, next: .done)
+    }
+
+    /// The start line and the headers.
+    fileprivate struct Head {
+        let kind: SIP.Kind
+        private(set) var headers: [HTTPHeader] = []
+        /// The index of the first byte of the body.
+        let end: Data.Index
+
+        init(_ data: Data) throws {
+            let text: Data
+            if let separator = data.range(of: Data("\r\n\r\n".utf8)) {
+                (text, end) = (data[..<separator.lowerBound], separator.upperBound)
+            } else {
+                (text, end) = (data, data.endIndex)
+            }
+            (kind, headers) = try text.withUnsafeBytes { bytes in
+                var start = 0
+                let kind = try Self.startLine(Self.line(bytes, &start) ?? bytes[0..<0])
+                var headers: [HTTPHeader] = []
+                while let line = Self.line(bytes, &start) {
+                    // A line starting with a blank continues the header before it
+                    // (RFC 3261 §7.3.1).
+                    if line.first == 0x20 || line.first == 0x09 {
+                        if let last = headers.popLast() {
+                            let value = Self.trimmed(last.value + " " + Self.text(line))
+                            headers.append(HTTPHeader(name: last.name, value: value))
+                        }
+                        continue
+                    }
+                    guard let colon = line.firstIndex(of: 0x3A) else { continue }
+                    let name = Self.text(line[..<colon])
+                    if !name.isEmpty { headers.append(HTTPHeader(name: name, value: Self.text(line[(colon + 1)...]))) }
+                }
+                return (kind, headers)
+            }
+        }
+
+        /// The line at `start`, which moves behind its line break, or past the end after the last.
+        private static func line(_ bytes: UnsafeRawBufferPointer, _ start: inout Int) -> Slice<UnsafeRawBufferPointer>? {
+            guard start <= bytes.count else { return nil }
+            var search = start
+            while let feed = bytes.firstOffset(of: 0x0A, in: search..<bytes.count) {
+                if feed > start, bytes[feed - 1] == 0x0D {
+                    defer { start = feed + 1 }
+                    return bytes[start..<(feed - 1)]
+                }
+                search = feed + 1
+            }
+            defer { start = bytes.count + 1 }
+            return bytes[start...]
+        }
+
+        private static func startLine(_ line: Slice<UnsafeRawBufferPointer>) throws -> SIP.Kind {
+            let parts = line.split(separator: 0x20, maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3 else { throw DecodingError.malformed("invalid SIP start line") }
+            let words = parts.map { String(decoding: $0, as: UTF8.self) }
+            if words[0].hasPrefix("SIP/") {
+                guard let status = Int(words[1]) else { throw DecodingError.malformed("invalid SIP status") }
+                return .response(version: words[0], statusCode: status, reason: words[2])
+            }
+            guard words[2].hasPrefix("SIP/") else { throw DecodingError.malformed("not a SIP message") }
+            return .request(method: words[0], requestURI: words[1], version: words[2])
+        }
+
+        /// The text without the blanks around it.
+        private static func text(_ bytes: Slice<UnsafeRawBufferPointer>) -> String {
+            var bytes = bytes
+            while let first = bytes.first, first == 0x20 || first == 0x09 { bytes.removeFirst() }
+            while let last = bytes.last, last == 0x20 || last == 0x09 { bytes.removeLast() }
+            return trimmed(String(decoding: bytes, as: UTF8.self))
+        }
+
+        /// Most text needs no slow search for the blanks of other scripts.
+        private static func trimmed(_ text: String) -> String {
+            guard let first = text.utf8.first, let last = text.utf8.last else { return text }
+            if first > 0x20, first < 0x80, last > 0x20, last < 0x80 { return text }
+            return text.trimmingCharacters(in: .whitespaces)
+        }
     }
 }
 
@@ -132,9 +177,12 @@ public enum SIPFramer {
         guard let end = data.prefix(maxHeadLength).range(of: Data("\r\n\r\n".utf8))?.upperBound else {
             return data.count < maxHeadLength ? .incomplete : .malformed
         }
-        guard let head = try? SIPDecoder().decode(data[..<end]).layer as? SIP else { return .malformed }
+        guard let head = try? SIPDecoder.Head(data[..<end]) else { return .malformed }
         var length = 0
-        if let text = head.header("Content-Length") {
+        let contentLength = head.headers.first {
+            $0.name.equalsIgnoringASCIICase("content-length") || $0.name.equalsIgnoringASCIICase("l")
+        }
+        if let text = contentLength?.value {
             guard !text.isEmpty, text.utf8.allSatisfy({ 0x30...0x39 ~= $0 }), let value = Int(text),
                 value <= maxBodyLength
             else { return .malformed }
@@ -142,7 +190,7 @@ public enum SIPFramer {
         }
         guard data.endIndex - end >= length else { return .incomplete }
         let bytes = Data(data[..<(end + length)])
-        guard let message = try? SIPDecoder().decode(bytes).layer as? SIP else { return .malformed }
+        let message = SIP(kind: head.kind, headers: head.headers, body: Data(bytes.suffix(length)), bytes: bytes)
         return .message(message, bytesConsumed: bytes.count)
     }
 }

@@ -5,6 +5,25 @@ import SwiftPacketTestSupport
 
 @Suite("Mail messages and connections")
 struct MailContentsTests {
+    @Test("text up to a line with one dot, however it is cut")
+    func dotTerminated() throws {
+        let cases: [(String, String?, Int)] = [
+            (".\r\nrest", "", 0), ("a\r\n.\r\n", "a\r\n", 0), ("..\r\n...\r\na.\r\n.\r\n.", ".\r\n..\r\na.\r\n", 2),
+            ("a\n.\n.\r\n", "a\n\n", 1), ("a.\r\n", nil, 0), ("a\r\n.\r", nil, 0), ("", nil, 0),
+        ]
+        for (text, content, escaped) in cases {
+            let whole = Data(text.utf8)
+            let found = DotTerminatedText.parse((Data([1, 2]) + whole).dropFirst(2))
+            #expect(found?.content == content.map { Data($0.utf8) } && (found?.escapedLineCount ?? 0) == escaped, "\(text.debugDescription)")
+            // A search that goes on after more bytes finds the same.
+            for count in 0..<(found?.bytesConsumed ?? 0) {
+                var progress = 0
+                #expect(DotTerminatedText.parse(whole.prefix(count), from: &progress) == nil)
+                #expect(DotTerminatedText.parse(whole, from: &progress) == found, "\(text.debugDescription) \(count)")
+            }
+        }
+    }
+
     @Test("a message with parts in parts and a message in a message")
     func nested() throws {
         let message = MIMEEntity(MailFixture.data(MailFixture.nestedMail))

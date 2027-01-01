@@ -256,6 +256,12 @@ do {
     }
 }
 
+// Top-level code runs on the main actor, and switching threads for each call to
+// another actor would cost far more than the work itself.
+func inBackground<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) async throws -> T {
+    try await Task.detached(operation: work).value
+}
+
 // MARK: - Stream reassembly
 
 // Builds an Ethernet/IPv4/TCP frame carrying `payload` at sequence `seq`
@@ -286,13 +292,15 @@ for start in stride(from: 0, to: response.count, by: segmentSize) {
     seq &+= UInt32(chunk.count)
 }
 
-let streamStart = DispatchTime.now().uptimeNanoseconds
-let http = HTTPStreamAssembler()
-var bodyBytes = 0
-for packet in streamPackets {
-    for event in await http.process(packet) { bodyBytes += event.body.count }
+let (bodyBytes, streamMs) = try await inBackground { [streamPackets] in
+    let start = DispatchTime.now().uptimeNanoseconds
+    let http = HTTPStreamAssembler()
+    var bytes = 0
+    for packet in streamPackets {
+        for event in await http.process(packet) { bytes += event.body.count }
+    }
+    return (bytes, Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
 }
-let streamMs = Double(DispatchTime.now().uptimeNanoseconds - streamStart) / 1_000_000
 print(
     "\nHTTPStreamAssembler: \(streamPackets.count) segments, \(bodyBytes) body bytes in "
         + String(format: "%.1f ms (%.0f MB/s)", streamMs, Double(response.count) / streamMs / 1000))
@@ -336,35 +344,44 @@ let fragmentPackets = (0..<manyFlows / 4).map {
 let flowEpoch = Date(timeIntervalSince1970: 1_600_000_000)
 print("")
 do {
-    let reassembler = TCPReassembler(configuration: .init(maximumStreams: 4096))
-    var delivered = 0
-    let start = DispatchTime.now().uptimeNanoseconds
-    for (index, packet) in flowPackets.enumerated() {
-        delivered &+= await reassembler.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)).count
-    }
-    printPerPacket("TCPReassembler many flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
-    sink &+= UInt64(delivered)
-}
-do {
-    let assembler = TCPConnectionAssembler(configuration: .init(maximumStreams: 4096))
-    var delivered = 0
-    let start = DispatchTime.now().uptimeNanoseconds
-    for (index, packet) in flowPackets.enumerated() {
-        delivered &+= await assembler.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)).count
-    }
-    printPerPacket("TCPConnectionAssembler flows", DispatchTime.now().uptimeNanoseconds - start, manyFlows)
-    sink &+= UInt64(delivered)
-}
-do {
-    let defragmenter = IPDefragmenter()
-    var pending = 0
-    let start = DispatchTime.now().uptimeNanoseconds
-    for (index, packet) in fragmentPackets.enumerated() {
-        if case .incomplete = await defragmenter.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)) {
-            pending &+= 1
+    let (delivered, elapsed) = try await inBackground {
+        let reassembler = TCPReassembler(configuration: .init(maximumStreams: 4096))
+        var delivered = 0
+        let start = DispatchTime.now().uptimeNanoseconds
+        for (index, packet) in flowPackets.enumerated() {
+            delivered &+= await reassembler.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)).count
         }
+        return (delivered, DispatchTime.now().uptimeNanoseconds - start)
     }
-    printPerPacket("IPDefragmenter many datagrams", DispatchTime.now().uptimeNanoseconds - start, fragmentPackets.count)
+    printPerPacket("TCPReassembler many flows", elapsed, manyFlows)
+    sink &+= UInt64(delivered)
+}
+do {
+    let (delivered, elapsed) = try await inBackground {
+        let assembler = TCPConnectionAssembler(configuration: .init(maximumStreams: 4096))
+        var delivered = 0
+        let start = DispatchTime.now().uptimeNanoseconds
+        for (index, packet) in flowPackets.enumerated() {
+            delivered &+= await assembler.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)).count
+        }
+        return (delivered, DispatchTime.now().uptimeNanoseconds - start)
+    }
+    printPerPacket("TCPConnectionAssembler flows", elapsed, manyFlows)
+    sink &+= UInt64(delivered)
+}
+do {
+    let (pending, elapsed) = try await inBackground {
+        let defragmenter = IPDefragmenter()
+        var pending = 0
+        let start = DispatchTime.now().uptimeNanoseconds
+        for (index, packet) in fragmentPackets.enumerated() {
+            if case .incomplete = await defragmenter.process(packet, now: flowEpoch.addingTimeInterval(Double(index) / 1000)) {
+                pending &+= 1
+            }
+        }
+        return (pending, DispatchTime.now().uptimeNanoseconds - start)
+    }
+    printPerPacket("IPDefragmenter many datagrams", elapsed, fragmentPackets.count)
     sink &+= UInt64(pending)
 }
 // The same many-flows workload through the synchronous engine (no actor hop),
@@ -494,9 +511,9 @@ do {
 }
 defer { try? FileManager.default.removeItem(atPath: capturePath) }
 
-func timeCapture(_ label: String, _ body: () async throws -> Int) async rethrows {
+func timeCapture(_ label: String, _ body: @escaping @Sendable () async throws -> Int) async throws {
     let start = DispatchTime.now().uptimeNanoseconds
-    let count = try await body()
+    let count = try await inBackground(body)
     let perPacket = Double(DispatchTime.now().uptimeNanoseconds - start) / Double(count)
     let padded = label.padding(toLength: 30, withPad: " ", startingAt: 0)
     print("\(padded) \(String(format: "%8.1f", perPacket)) ns/packet   (\(count) packets)")

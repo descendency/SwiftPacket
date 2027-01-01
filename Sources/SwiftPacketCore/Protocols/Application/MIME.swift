@@ -518,35 +518,36 @@ public struct DotTerminatedText: Sendable, Equatable {
 
     /// `progress` holds how many bytes earlier calls have searched.
     static func parse(_ data: Data, from progress: inout Int) -> DotTerminatedText? {
-        let base = data.startIndex
-        let found: (end: Int, next: Int)? = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-            var index = max(0, progress - 4)
-            while index < bytes.count {
-                if bytes[index] == 0x2E, index == 0 || bytes[index - 1] == 0x0A, index + 2 < bytes.count,
-                    bytes[index + 1] == 0x0D, bytes[index + 2] == 0x0A {
-                    return (index, index + 3)
-                }
-                index += 1
+        let start = max(0, progress - 4)
+        let found: (content: Data, escaped: Int, next: Int)? = data.withUnsafeBytes { bytes in
+            // Goes through the starts of lines, since only those matter.
+            func nextLine(_ index: Int) -> Int? {
+                index < bytes.count ? bytes.firstOffset(of: 0x0A, in: index..<bytes.count).map { $0 + 1 } : nil
             }
-            return nil
+            var line = start == 0 ? 0 : nextLine(start - 1)
+            while let index = line, index + 2 < bytes.count {
+                if bytes[index] == 0x2E, bytes[index + 1] == 0x0D, bytes[index + 2] == 0x0A { break }
+                line = nextLine(index)
+            }
+            guard let end = line, end + 2 < bytes.count else { return nil }
+
+            var (content, escaped, kept) = (Data(), 0, 0)
+            line = 0
+            while let index = line, index < end {
+                if bytes[index] == 0x2E {
+                    escaped += 1
+                    content += bytes[kept..<index]
+                    kept = index + 1
+                }
+                line = nextLine(index)
+            }
+            content += bytes[kept..<end]
+            return (content, escaped, end + 3)
         }
         progress = data.count
         guard let found else { return nil }
         progress = 0
-        let text = data[base..<(base + found.end)]
-        var (result, escaped, start) = (Data(), 0, base)
-        var position = base
-        while position < text.endIndex {
-            if text[position] == 0x2E {
-                escaped += 1
-                result += text[start..<position]
-                start = position + 1
-            }
-            guard let feed = text[position...].firstIndex(of: 0x0A) else { break }
-            position = feed + 1
-        }
-        if escaped == 0 { result = Data(text) } else { result += text[start...] }
-        return DotTerminatedText(content: result, escapedLineCount: escaped, bytesConsumed: found.next)
+        return DotTerminatedText(content: found.content, escapedLineCount: found.escaped, bytesConsumed: found.next)
     }
 }
 
