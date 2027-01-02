@@ -1,7 +1,8 @@
 import Foundation
 
 /// An ERSPAN Type II (`0x88BE`, version 1) or Type III (`0x22EB`, version 2)
-/// header — Cisco's remote SPAN mirroring encapsulation.
+/// header — Cisco's remote SPAN mirroring encapsulation. Type I has no header, so its frame
+/// follows ``GRE`` without this layer.
 public struct ERSPAN: Layer {
     public static let layerType = LayerType.erspan
 

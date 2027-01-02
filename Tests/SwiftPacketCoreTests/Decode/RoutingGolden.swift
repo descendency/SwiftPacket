@@ -5,7 +5,8 @@
 // DecodeFailure came from>]. Regenerate only against pre-change code.
 // 95 lines were later updated for decoder fixes, not routing changes:
 // atomic IPv6 fragments and bytes after "no next header" decode further, L2TP
-// versions other than 2 are rejected, ERSPAN III follows its frame type.
+// versions other than 2 are rejected, ERSPAN III follows its frame type,
+// and ERSPAN in GRE without a sequence number is Type I.
 // 13 lines were updated later: NTP control and private messages decode.
 // swiftlint:disable all
 enum RoutingGolden {
@@ -2004,7 +2005,7 @@ bd42fb7a335f07f3 113 LinuxSLL|ERSPAN|DecodeFailure @ LinuxSLL|ERSPAN|!Ethernet
 8ed7835f81a8c72d 1 DecodeFailure @ !Ethernet
 0ae11204c8995593 1 Ethernet|Payload
 81a676fd3943feba 12 IPv6|Payload
-50825154506896df 12 IPv4|GRE|ERSPAN|Payload
+50825154506896df 12 IPv4|GRE|Ethernet|Payload
 c02b005b51885b49 1 DecodeFailure @ !Ethernet
 b18d636b712a9ea5 1 Ethernet|MPLS|Payload
 619fcf531a51abac 1 Ethernet|802.1Q|Payload
@@ -2408,7 +2409,7 @@ f05c5402761a08fc 1 Ethernet|Payload
 52241daddb30004b 1 Ethernet|ARP
 becbafae250f0b7a 1 Ethernet|LLC|Payload
 e2c074f155e08378 1 Ethernet|EAPOL|Payload
-5cbf5041059dab2b 1 Ethernet|802.1Q|IPv6|GRE|ERSPAN|Ethernet|Payload
+5cbf5041059dab2b 1 Ethernet|802.1Q|IPv6|GRE|Ethernet|Payload
 adcc6783c62e740b 1 Ethernet|IPv4|GRE|DecodeFailure @ Ethernet|IPv4|GRE|!LLDP
 11e9090a154dec7a 1 Ethernet|IPv6|SCTP
 c8d8247977ae4b87 1 Ethernet|ARP
