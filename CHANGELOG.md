@@ -17,6 +17,8 @@ All notable changes to SwiftPacket are documented here. The format follows
 - `NTLMSecurityContext` opens the messages that an NTLM version 2 login seals, with the
   password hash of the user.
 - `MIMEText.Base64Decoder` reads base64 that arrives in pieces.
+- `SFlow.samples()` reads the samples of sFlow 5: packets with what the switch knows about
+  their path, counters of interfaces, VLANs and processors, and discarded packets.
 
 ## [0.10.2] — 2027-01-01
 
