@@ -121,6 +121,9 @@ struct FuzzTests {
             for i in 0..<len { bytes[i] = UInt8(rng.next() & 0xFF) }
             _ = try? ASN1Element.parse(bytes)
             _ = try? X509Certificate(der: bytes)
+            _ = OCSPRequest(der: bytes)
+            _ = OCSPResponse(der: bytes)
+            _ = PortableExecutable(Data("MZ".utf8) + bytes)
             _ = HTTPFramer.parse(bytes)
             _ = SSHIdentification.parse(bytes)
             _ = SSHKEXInit.parse(bytes)

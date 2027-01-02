@@ -502,6 +502,11 @@ if let tls = packet.layer(TLS.self) {
 // can be parsed from the reassembled stream, or certificates parsed directly:
 let tls = try TLSDecoder.parse(reassembledStreamBytes)
 let cert = try X509Certificate(der: derBytes)
+
+// Whether a certificate was revoked: an OCSP answer, from HTTP or stapled to a handshake.
+if let answer = OCSPResponse(der: responseBody)?.answers.first {
+    print(answer.certificate.serialNumberHex, answer.status)
+}
 ```
 
 ## ICMP error correlation
