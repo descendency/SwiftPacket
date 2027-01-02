@@ -4,6 +4,12 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- `SNMPMessage.parse` reads SNMP 1, 2c and 3: community or user, kind of message, error, bindings and traps.
+- RADIUS is also decoded on the older ports 1645 and 1646. `RADIUSAttribute.name` and `contents` say what an
+  attribute is, and the codes of RFC 5176 have names.
+
 ## [0.11.1] — 2027-01-02
 
 - ERSPAN Type I is decoded: GRE with the type `0x88BE` and no sequence number has the

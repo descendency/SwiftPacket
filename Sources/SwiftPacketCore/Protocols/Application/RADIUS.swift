@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - RADIUS (RFC 2865, UDP 1812/1813)
+// MARK: - RADIUS (RFC 2865, UDP 1812/1813, or 1645/1646 before)
 
 public struct RADIUSAttribute: Sendable, Hashable {
     public let type: UInt8
@@ -31,6 +31,13 @@ public struct RADIUS: Layer {
         case 4: return "Accounting-Request"
         case 5: return "Accounting-Response"
         case 11: return "Access-Challenge"
+        case 12: return "Status-Server"
+        case 40: return "Disconnect-Request"
+        case 41: return "Disconnect-ACK"
+        case 42: return "Disconnect-NAK"
+        case 43: return "CoA-Request"
+        case 44: return "CoA-ACK"
+        case 45: return "CoA-NAK"
         default: return "code-\(code)"
         }
     }
