@@ -91,12 +91,17 @@ public struct TLSCertificateStatus: Sendable, Equatable {
     public let status: UInt8
     /// The answer with its signature.
     public let answer: Data
+    /// The whole message.
+    public let der: Data
+    /// The message with its fields.
+    public var response: OCSPResponse? { OCSPResponse(der: der) }
 
     init?(_ data: Data) {
         guard let element = try? ASN1Element.parse(data), let parts = try? element.children(), let first = parts.first,
             first.isUniversal(ASN1Element.tagEnumerated), let status = first.content.first
         else { return nil }
         self.status = status
+        der = data
         let answer = try? parts.dropFirst().first?.children().first?.children()
         self.answer = answer?.count == 2 ? answer![1].content : Data()
     }

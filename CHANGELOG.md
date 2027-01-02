@@ -4,8 +4,19 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [Unreleased]
 
+- MQTT 3.1, 3.1.1 and 5: `MQTTHeader` and `MQTTPacket` read every control packet with its
+  properties. The header alone is enough to skip a long message.
+- RFB, the protocol of VNC: `RFBVersion`, `RFBSecurityType`, `RFBAppleChallenge` and `RFBServerInit`.
+- IRC: `IRCMessage` reads a line, with the tags of IRCv3, and `IRCDirectOffer` the offer of a file or a
+  talk over DCC.
+- XMPP: `XMPPToken` reads the XML of a stream tag by tag.
+- `OCSPRequest` and `OCSPResponse` read questions and answers about revoked certificates
+  (RFC 6960), from HTTP with `POST` or `GET`, or stapled to a TLS handshake.
+  `TLSCertificateStatus.response` has the stapled answer, and `der` its bytes.
+- `PortableExecutable` reads the headers of a Windows program from the first bytes of a file:
+  machine, compile time, subsystem, protections, tables and sections.
 - `SNMPMessage.parse` reads SNMP 1, 2c and 3: community or user, kind of message, error, bindings and traps.
 - RADIUS is also decoded on the older ports 1645 and 1646. `RADIUSAttribute.name` and `contents` say what an
   attribute is, and the codes of RFC 5176 have names.

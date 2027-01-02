@@ -502,6 +502,11 @@ if let tls = packet.layer(TLS.self) {
 // can be parsed from the reassembled stream, or certificates parsed directly:
 let tls = try TLSDecoder.parse(reassembledStreamBytes)
 let cert = try X509Certificate(der: derBytes)
+
+// Whether a certificate was revoked: an OCSP answer, from HTTP or stapled to a handshake.
+if let answer = OCSPResponse(der: responseBody)?.answers.first {
+    print(answer.certificate.serialNumberHex, answer.status)
+}
 ```
 
 ## ICMP error correlation
@@ -707,7 +712,7 @@ until it has one).
 - [x] **Phase 13** — Layer breadth: NDP/MLD (ICMPv6 accessors), CDP, EAP, OSPFv2, the Radiotap + 802.11 wireless stack, and serialization for VLAN/GRE/VXLAN/DHCP/NTP.
 - [x] **Phase 14** — Native Linux AF_PACKET capture (`TPACKET_V3` ring + `PACKET_FANOUT`), OUI vendor lookup, `live-dump` example.
 
-Full GoPacket parity is reached, plus on-demand protocols (WireGuard, RADIUS, SIP, GTPv1-U, BFD, Syslog, NetFlow, sFlow, BGP, Modbus, DNP3, and the enterprise, mail, and database framers). Gap analysis: [Docs/GoPacketParity.md](Docs/GoPacketParity.md).
+Full GoPacket parity is reached, plus on-demand protocols (WireGuard, RADIUS, SIP, GTPv1-U, BFD, Syslog, NetFlow, sFlow, BGP, Modbus, DNP3, MQTT, RFB, IRC, XMPP, and the enterprise, mail, and database framers). Gap analysis: [Docs/GoPacketParity.md](Docs/GoPacketParity.md).
 
 ## Documentation
 
