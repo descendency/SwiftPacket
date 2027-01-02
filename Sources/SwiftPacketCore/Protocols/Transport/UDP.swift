@@ -50,7 +50,8 @@ public struct UDP: Layer {
 /// routes and sniffers (``NextDecode/udpPorts(source:destination:_:)``).
 ///
 /// The standard routes (``DecoderRegistry/udpPortRoutes``) send well-known
-/// ports to application decoders — DNS/mDNS/LLMNR (53/5353/5355), DHCPv4
+/// ports to application decoders — DNS/mDNS/LLMNR (53/5353/5355), the name
+/// service of NetBIOS, whose messages are those of DNS (137), DHCPv4
 /// (67/68), DHCPv6 (546/547), NTP (123), VXLAN (4789), Geneve (6081), L2TP
 /// (1701), WireGuard (51820), RADIUS (1812/1813 and 1645/1646), SIP (5060), CoAP
 /// (5683), Kerberos (88), GTPv1-U (2152), BFD (3784/4784), Syslog (514), NetFlow (2055), IPFIX (4739), sFlow (6343) — and the
@@ -69,7 +70,7 @@ public struct UDPDecoder: LayerDecoder {
         source: UInt16, destination: UInt16, payload: Data = Data(), inspectSecurity: Bool = true
     ) -> LayerType {
         switch (source, destination) {
-        case (dnsPort, _), (_, dnsPort), (5353, _), (_, 5353), (5355, _), (_, 5355): return .dns
+        case (dnsPort, _), (_, dnsPort), (5353, _), (_, 5353), (5355, _), (_, 5355), (137, _), (_, 137): return .dns
         case (67, _), (_, 67), (68, _), (_, 68): return .dhcpv4
         case (546, _), (_, 546), (547, _), (_, 547): return .dhcpv6
         case (123, _), (_, 123): return .ntp
