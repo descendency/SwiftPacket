@@ -28,6 +28,7 @@ let standardUDPPortRoutes: [PortRoute] = [
     PortRoute(port: 53, layerType: .dns),
     PortRoute(port: 5353, layerType: .dns),
     PortRoute(port: 5355, layerType: .dns),
+    PortRoute(port: 137, layerType: .dns),
     PortRoute(port: 67, layerType: .dhcpv4),
     PortRoute(port: 68, layerType: .dhcpv4),
     PortRoute(port: 546, layerType: .dhcpv6),
