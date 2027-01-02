@@ -4,8 +4,23 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## Unreleased
 
+- `TelnetReader` separates the text of Telnet from its commands, and `TelnetValues` reads
+  the options. `RloginRequest` and `RemoteShellRequest` read the start of rlogin and rsh.
+- `RPCMessage` reads the calls and replies of ONC RPC (RFC 5531). `PortMapperCall` and
+  `PortMapperReply` read versions 2 to 4 of the port mapper, `NFSMountCall` and
+  `NFSMountReply` versions 1 to 3 of MOUNT, and `NFS3` every procedure of NFS version 3.
+  `NFS2` and `NFS4Compound` read the names of files and the results of the other versions.
+- UDP port 137, the name service of NetBIOS, is decoded as `DNS`. `NetBIOSName` and
+  `NetBIOSRecord` read its names and answers, `NetBIOSDatagram`, `MailslotMessage` and
+  `BrowserMessage` port 138, and `NetBIOSSessionMessage` port 139.
+- `IdentRequest`, `IdentReply` and `FingerRequest` read Ident (RFC 1413) and Finger
+  (RFC 1288), and `NCPMessage` the frames of NetWare servers over TCP.
+- `BitTorrentHandshake` and `BitTorrentMessage` read what peers of BitTorrent send,
+  `BitTorrentAnnounce` and `BitTorrentTrackerReply` the requests to a tracker over HTTP,
+  `BitTorrentDHTMessage` the distributed hash table, and `Bencode` their encoding.
+- `GnutellaHandshake` and `GnutellaMessage` read Gnutella 0.4 and 0.6.
 - `RDPFramer` reads the messages of Remote Desktop connections: request and confirm with the
   protection that both sides choose, and the settings of client and server with name, build,
   keyboard, screen, channels, encryption and certificates. `RDPClientInfo` has the user, and never

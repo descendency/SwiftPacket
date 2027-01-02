@@ -155,6 +155,35 @@ struct FuzzTests {
             }
             _ = BGPMessage.parse(bytes)
             _ = ModbusTCPMessage.parse(bytes)
+            _ = RPCMessage.parse(bytes)
+            for procedure: UInt32 in 0..<24 {
+                for version: UInt32 in 1...4 {
+                    _ = try? PortMapperCall(version: version, procedure: procedure, bytes)
+                    _ = try? PortMapperReply(version: version, procedure: procedure, bytes)
+                    _ = try? NFSMountReply(version: version, procedure: procedure, bytes)
+                }
+                _ = try? NFS3.Call(procedure: procedure, bytes)
+                _ = try? NFS3.Reply(procedure: procedure, bytes)
+                _ = NFS2.names(procedure: procedure, bytes)
+            }
+            _ = try? NFS4Compound(call: Data(count: 11) + bytes)
+            _ = RloginRequest.parse(Data([0]) + bytes)
+            _ = RemoteShellRequest.parse(Data([0x30, 0]) + bytes)
+            for type: UInt8 in 0x10...0x16 { _ = NetBIOSDatagram.parse(Data([type]) + bytes) }
+            for type: UInt8 in 0x80...0x86 { _ = NetBIOSSessionMessage.parse(Data([type, 0, 0, 20]) + bytes) }
+            for code: UInt8 in 0...16 { _ = BrowserMessage(Data([code]) + bytes) }
+            _ = MailslotMessage.parse(Data([0xFF, 0x53, 0x4D, 0x42, 0x25]) + Data(count: 27) + Data([17]) + bytes)
+            for type: UInt16 in 32...33 { _ = NetBIOSRecord(DNSResourceRecord(name: "", type: type, rdata: bytes)) }
+            _ = NCPMessage.parse(Data("DmdT".utf8) + Data([0, 0, 0, 40]) + bytes)
+            _ = NCPMessage.parse(Data("tNcP".utf8) + Data([0, 0, 0, 40]) + bytes)
+            for start in ["", "d", "l", "i", "d1:ad2:id", "d1:t2:aa1:y1:r1:r"] { _ = Bencode.parse(Data(start.utf8) + bytes) }
+            _ = BitTorrentDHTMessage.parse(Data("d1:ad2:id".utf8) + bytes + Data("e".utf8))
+            _ = BitTorrentTrackerReply(Data("d8:intervali1e5:peers".utf8) + bytes)
+            _ = BitTorrentMessage(bytes)
+            for type: UInt8 in [0, 1, 2, 0x30, 0x40, 0x80, 0x81, 0x99] {
+                _ = GnutellaMessage.parse(Data(count: 16) + Data([type, 3, 0, UInt8(bytes.count & 31), 0, 0, 0]) + bytes)
+            }
+            _ = GnutellaHandshake.parse(Data("GNUTELLA/0.6 200 OK\r\n".utf8) + bytes)
             _ = (RDPFramer.parse(bytes), RDPFramer.parse(Data([3, 0, 0, 7]) + bytes), CredSSPMessage.parse(bytes))
             _ = (RDPClientInfo(bytes), RDPEUDPHandshake(bytes))
             readMessaging(bytes)
