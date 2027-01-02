@@ -53,6 +53,13 @@ struct OCSPTests {
         #expect(id.serialNumberHex == "8f00112233445566")
         #expect(request.nonce == Data("0123456789abcdef".utf8))
         #expect(!request.isSigned)
+        #expect(request.requestor == nil)
+
+        // The same request with a requestorName, CN=client.
+        let name = hexBytes("a115a4133011310f300d06035504030c06") + Data("client".utf8)
+        let named = try #require(OCSPRequest(der: hexBytes("308187308184") + name + Self.request.dropFirst(4)))
+        #expect(named.requestor == "CN=client")
+        #expect(named.certificates == request.certificates && named.nonce == request.nonce)
     }
 
     @Test("a GET has the request in its path, with slashes escaped or not")

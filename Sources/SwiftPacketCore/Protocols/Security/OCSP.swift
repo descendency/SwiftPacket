@@ -34,6 +34,8 @@ public struct OCSPRequest: Sendable, Hashable, Codable {
     /// A random value that the answer repeats.
     public let nonce: Data?
     public let isSigned: Bool
+    /// Who asks, if the request has a directory name for that.
+    public let requestor: String?
 
     /// Parses a request, which must fill `der`.
     public init?(der: Data) {
@@ -43,7 +45,15 @@ public struct OCSPRequest: Sendable, Hashable, Codable {
             parts.count == 1 || parts.count == 2 && parts[1].isContextSpecific(0)
         else { return nil }
         // version [0] and requestorName [1]
-        while let field = fields.first, field.isContextSpecific(0) || field.isContextSpecific(1) { fields.removeFirst() }
+        var requestor: String?
+        while let field = fields.first, field.isContextSpecific(0) || field.isContextSpecific(1) {
+            // requestorName is a GeneralName, in which [4] is a directory name.
+            if field.isContextSpecific(1), let name = try? field.children().first, name.isContextSpecific(4) {
+                requestor = (try? name.children().first).flatMap(OCSPResponse.name)
+            }
+            fields.removeFirst()
+        }
+        self.requestor = requestor
         guard let list = fields.popFirst(), list.isUniversal(ASN1Element.tagSequence), let requests = try? list.children()
         else { return nil }
         var certificates: [OCSPCertificateID] = []
@@ -194,6 +204,10 @@ public struct OCSPResponse: Sendable, Hashable, Codable {
         }
     }
 
+    fileprivate static func name(_ element: ASN1Element) -> String? {
+        (try? element.raw.withUnsafeBytes { try X509Certificate.parseName(BorrowedASN1Element(parsing: $0)) })?.description
+    }
+
     /// The nonce in `[n] EXPLICIT Extensions` (RFC 8954).
     fileprivate static func nonce(in element: ASN1Element) -> Data? {
         for item in (try? element.children().first?.children()) ?? [] {
@@ -232,9 +246,9 @@ extension OCSPResponse.Responder {
         if element.isContextSpecific(2), value.isUniversal(ASN1Element.tagOctetString) {
             self = .keyHash(value.content)
         } else if element.isContextSpecific(1),
-            let name = try? value.raw.withUnsafeBytes({ try X509Certificate.parseName(BorrowedASN1Element(parsing: $0)) })
+            let name = OCSPResponse.name(value)
         {
-            self = .name(name.description)
+            self = .name(name)
         } else {
             return nil
         }
