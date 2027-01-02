@@ -4,7 +4,7 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [0.12.0] — 2027-01-02
 
 - `TelnetReader` separates the text of Telnet from its commands, and `TelnetValues` reads
   the options. `RloginRequest` and `RemoteShellRequest` read the start of rlogin and rsh.
