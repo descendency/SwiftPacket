@@ -16,6 +16,7 @@ All notable changes to SwiftPacket are documented here. The format follows
   `KerberosKey` decrypts with AES (RFC 3962 and RFC 8009) and RC4 (RFC 4757).
 - `NTLMSecurityContext` opens the messages that an NTLM version 2 login seals, with the
   password hash of the user.
+- `MIMEText.Base64Decoder` reads base64 that arrives in pieces.
 
 ## [0.10.2] — 2027-01-01
 

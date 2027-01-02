@@ -147,37 +147,74 @@ public enum MIMEText {
 
     /// Reads base64 and skips line breaks and other foreign bytes (RFC 2045 §6.8).
     public static func base64(_ data: Data) -> Data {
-        var result = Data(capacity: data.count / 4 * 3)
-        var (value, count) = (UInt32(0), 0)
-        for byte in data {
-            let digit: UInt8
-            switch byte {
-            case 0x41...0x5A: digit = byte - 0x41
-            case 0x61...0x7A: digit = byte - 0x61 + 26
-            case 0x30...0x39: digit = byte - 0x30 + 52
-            case 0x2B, 0x2D: digit = 62
-            case 0x2F, 0x5F: digit = 63
-            case 0x3D:
-                // A mark ends one group. Some programs write several texts one after the other.
-                if count >= 2 { result.append(UInt8(truncatingIfNeeded: value >> (count == 2 ? 4 : 10))) }
-                if count == 3 { result.append(UInt8(truncatingIfNeeded: value >> 2)) }
-                (value, count) = (0, 0)
-                continue
-            default: continue
-            }
-            value = value << 6 | UInt32(digit)
-            count += 1
-            if count == 4 {
-                result.append(contentsOf: [
-                    UInt8(truncatingIfNeeded: value >> 16), UInt8(truncatingIfNeeded: value >> 8),
-                    UInt8(truncatingIfNeeded: value),
-                ])
-                (value, count) = (0, 0)
+        var decoder = Base64Decoder()
+        var result = data.withUnsafeBytes { decoder.decode($0) }
+        result += decoder.finish()
+        return Data(result)
+    }
+
+    /// Reads base64 text that arrives in pieces. Foreign bytes are skipped.
+    public struct Base64Decoder: Sendable {
+        private var value: UInt32 = 0
+        private var count = 0
+
+        public init() {}
+
+        /// The bytes that `text` completes.
+        public mutating func decode(_ text: UnsafeRawBufferPointer) -> [UInt8] {
+            [UInt8](unsafeUninitializedCapacity: (text.count + 3) / 4 * 3 + 3) { output, size in
+                var (value, count, length) = (self.value, self.count, 0)
+                MIMEText.digits.withUnsafeBufferPointer { digits in
+                    for byte in text {
+                        let digit = digits[Int(byte)]
+                        if digit < 64 {
+                            value = value << 6 | UInt32(digit)
+                            count += 1
+                            guard count == 4 else { continue }
+                            output[length] = UInt8(truncatingIfNeeded: value >> 16)
+                            output[length + 1] = UInt8(truncatingIfNeeded: value >> 8)
+                            output[length + 2] = UInt8(truncatingIfNeeded: value)
+                            length += 3
+                            (value, count) = (0, 0)
+                        } else if byte == 0x3D {
+                            // A mark ends one group. Some programs write several texts one after the other.
+                            for byte in Self.rest(value, count) {
+                                output[length] = byte
+                                length += 1
+                            }
+                            (value, count) = (0, 0)
+                        }
+                    }
+                }
+                (self.value, self.count, size) = (value, count, length)
             }
         }
-        if count >= 2 { result.append(UInt8(truncatingIfNeeded: value >> (count == 2 ? 4 : 10))) }
-        if count == 3 { result.append(UInt8(truncatingIfNeeded: value >> 2)) }
-        return result
+
+        /// The bytes of a last group without its marks.
+        public mutating func finish() -> [UInt8] {
+            defer { (value, count) = (0, 0) }
+            return Self.rest(value, count)
+        }
+
+        private static func rest(_ value: UInt32, _ count: Int) -> [UInt8] {
+            switch count {
+            case 2: return [UInt8(truncatingIfNeeded: value >> 4)]
+            case 3: return [UInt8(truncatingIfNeeded: value >> 10), UInt8(truncatingIfNeeded: value >> 2)]
+            default: return []
+            }
+        }
+    }
+
+    /// The value of every base64 digit, of both alphabets, and 255 for other bytes.
+    private static let digits: [UInt8] = (0...255).map { (byte: UInt8) -> UInt8 in
+        switch byte {
+        case 0x41...0x5A: return byte - 0x41
+        case 0x61...0x7A: return byte - 0x61 + 26
+        case 0x30...0x39: return byte - 0x30 + 52
+        case 0x2B, 0x2D: return 62
+        case 0x2F, 0x5F: return 63
+        default: return 255
+        }
     }
 
     /// Reads the encoded words in the text of a header field (RFC 2047).

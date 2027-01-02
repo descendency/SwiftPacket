@@ -316,4 +316,28 @@ struct MailContentsTests {
         #expect(event.properties[0].parameters == ["CN": "A:B;C", "ROLE": "CHAIR"] && event["ATTENDEE"] == "mailto:a@x")
         #expect(event["DESCRIPTION"] == "one two")
     }
+
+    @Test("base64 that arrives in pieces")
+    func base64InPieces() {
+        let bytes = Data((0..<1000).map { UInt8(truncatingIfNeeded: $0 * 7) })
+        for length in [0, 1, 2, 3, 998, 999, 1000] {
+            let plain = bytes.prefix(length)
+            let text = plain.base64EncodedData(options: [.lineLength76Characters, .endLineWithCarriageReturn])
+            #expect(MIMEText.base64(text) == plain)
+            #expect(MIMEText.base64(Data(text.filter { $0 != 0x3D })) == plain)
+            for step in [1, 3, 5, 77] {
+                var decoder = MIMEText.Base64Decoder()
+                var (result, rest) = (Data(), text[...])
+                while !rest.isEmpty {
+                    let piece = Data(rest.prefix(step))
+                    result += piece.withUnsafeBytes { decoder.decode($0) }
+                    rest = rest.dropFirst(step)
+                }
+                result += decoder.finish()
+                #expect(result == plain)
+            }
+        }
+        #expect(MIMEText.base64(Data("YQ==YmM=ZGVm".utf8)) == Data("abcdef".utf8))
+        #expect(MIMEText.base64(Data("====".utf8)).isEmpty)
+    }
 }
