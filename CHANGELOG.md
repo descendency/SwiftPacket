@@ -4,6 +4,15 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- MQTT 3.1, 3.1.1 and 5: `MQTTHeader` and `MQTTPacket` read every control packet with its
+  properties. The header alone is enough to skip a long message.
+- RFB, the protocol of VNC: `RFBVersion`, `RFBSecurityType`, `RFBAppleChallenge` and `RFBServerInit`.
+- IRC: `IRCMessage` reads a line, with the tags of IRCv3, and `IRCDirectOffer` the offer of a file or a
+  talk over DCC.
+- XMPP: `XMPPToken` reads the XML of a stream tag by tag.
+
 ## [0.11.1] — 2027-01-02
 
 - ERSPAN Type I is decoded: GRE with the type `0x88BE` and no sequence number has the

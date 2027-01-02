@@ -151,6 +151,28 @@ struct FuzzTests {
             }
             _ = BGPMessage.parse(bytes)
             _ = ModbusTCPMessage.parse(bytes)
+            readMessaging(bytes)
+        }
+    }
+
+    /// MQTT, RFB, IRC and XMPP.
+    private func readMessaging(_ data: Data) {
+        if let packet = MQTTPacket.parse(data) {
+            _ = packet.connect
+            for version: UInt8 in [4, 5] {
+                _ = (packet.connectAnswer(version: version), packet.publish(version: version))
+                _ = (packet.acknowledgment(version: version), packet.subscribe(version: version))
+                _ = (packet.unsubscribe(version: version), packet.subscribeAnswer(version: version))
+                _ = packet.reason(version: version)
+            }
+        }
+        _ = (RFBVersion.parse(data), RFBServerInit.parse(data), RFBAppleChallenge.parse(data))
+        _ = IRCMessage.parse(String(decoding: data, as: UTF8.self))?.directOffer
+        _ = IRCDirectOffer("DCC SEND " + String(decoding: data, as: UTF8.self))
+        var rest = data
+        while case .token(_, let size) = XMPPToken.read(rest) {
+            #expect(size > 0 && size <= rest.count)
+            rest = rest.dropFirst(size)
         }
     }
 
@@ -322,6 +344,10 @@ struct FuzzTests {
                     _ = (message.body(isRequest: true), message.body(isRequest: false))
                 }
             }
+            for start in [0x10, 0x20, 0x32, 0x40, 0x82, 0x90, 0xa2, 0xb0, 0xe0] as [UInt8] {
+                readMessaging(Data([start, UInt8(min(data.count, 127))]) + data)
+            }
+            readMessaging(Data("<a b='".utf8) + data + Data("'>".utf8))
             _ = RESPFramer.parse(data)
             _ = try? OSPFDecoder().decode(data)
             _ = try? LLDPDecoder().decode(data)
