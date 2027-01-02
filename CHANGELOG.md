@@ -4,6 +4,12 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- `DNP3Frame`, `DNP3Reassembler` and `DNP3Message` read DNP3 (IEEE 1815): frames with their checksums,
+  messages of several frames, function codes, internal indications and object headers. Values are read
+  for relay commands, analog outputs, times, files and texts. Other points are returned as bytes.
+
 ## [0.11.1] — 2027-01-02
 
 - ERSPAN Type I is decoded: GRE with the type `0x88BE` and no sequence number has the
