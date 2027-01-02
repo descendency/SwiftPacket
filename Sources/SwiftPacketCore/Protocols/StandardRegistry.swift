@@ -42,6 +42,8 @@ let standardUDPPortRoutes: [PortRoute] = [
     PortRoute(port: 51820, layerType: .wireGuard),
     PortRoute(port: 1812, layerType: .radius),
     PortRoute(port: 1813, layerType: .radius),
+    PortRoute(port: 1645, layerType: .radius),
+    PortRoute(port: 1646, layerType: .radius),
     PortRoute(port: 5060, layerType: .sip),
     PortRoute(port: 5683, layerType: .coap),
     PortRoute(port: 88, layerType: .kerberos),
