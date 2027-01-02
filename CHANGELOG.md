@@ -19,6 +19,10 @@ All notable changes to SwiftPacket are documented here. The format follows
 - `MIMEText.Base64Decoder` reads base64 that arrives in pieces.
 - `SFlow.samples()` reads the samples of sFlow 5: packets with what the switch knows about
   their path, counters of interfaces, VLANs and processors, and discarded packets.
+- Captures with the link types IPv4 (228), IPv6 (229), PPP (9 and 50), FDDI (10) and
+  NFLOG (239) are decoded. They were shown as payload. New layers are `FDDI`, `NFLog`,
+  `VNTag` (Cisco) and `PBB` (802.1ah), and `IPDefragmenter` finds fragments in all of them.
+- QUIC is recognized on every UDP port by the form of its first packets, not only on 443.
 
 ## [0.10.2] — 2027-01-01
 

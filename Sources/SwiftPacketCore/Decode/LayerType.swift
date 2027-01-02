@@ -43,7 +43,7 @@ public struct LayerType: Sendable, Hashable, CustomStringConvertible {
 
     /// The highest id currently assigned to a built-in layer type. Built-in
     /// ids are exactly `0...highestBuiltInID`.
-    public static let highestBuiltInID = 62
+    public static let highestBuiltInID = 66
 
     /// Creates a layer type with an explicit id.
     ///

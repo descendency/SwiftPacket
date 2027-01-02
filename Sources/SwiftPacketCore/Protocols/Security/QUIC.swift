@@ -140,7 +140,7 @@ public struct QUICDecoder: LayerDecoder {
 
     public init() {}
 
-    /// Heuristic check for UDP/443 routing: Long Header form bit (0x80) set and
+    /// Heuristic check for UDP routing: Long Header form bit (0x80) set and
     /// a recognized QUIC version (v1, v2, or Version Negotiation with fixed bit
     /// or version 0).
     public static func looksLikeQUICLongHeader(_ data: Data) -> Bool {
@@ -154,6 +154,28 @@ public struct QUICDecoder: LayerDecoder {
         if version == 0 { return true }  // Version Negotiation
         guard (first & 0x40) != 0 else { return false }  // Fixed bit must be 1 for v1/v2
         return version == version1 || version == version2
+    }
+
+    /// Whether a datagram starts with a QUIC long header. On other ports than
+    /// 443, this also looks at the lengths of the connection IDs, and takes a
+    /// Version Negotiation packet only if it offers a version of QUIC.
+    static func looksLikeQUIC(_ data: Data, onItsPort: Bool) -> Bool {
+        // Nearly all other traffic stops at the first byte.
+        guard let first = data.first, first & 0x80 != 0, looksLikeQUICLongHeader(data) else { return false }
+        return onItsPort || data.withUnsafeBytes { bytes in
+            var end = 5
+            for _ in 0..<2 {
+                guard end < bytes.count, bytes[end] <= 20 else { return false }
+                end += 1 + Int(bytes[end])
+            }
+            guard end < bytes.count else { return false }
+            guard bytes[1] | bytes[2] | bytes[3] | bytes[4] == 0 else { return true }
+            guard (bytes.count - end) % 4 == 0 else { return false }
+            return stride(from: end, to: bytes.count, by: 4).contains { place in
+                let version = UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: place, as: UInt32.self))
+                return version == version1 || version == version2
+            }
+        }
     }
 
     public func decode(_ data: Data) throws -> DecodeResult {

@@ -9,7 +9,7 @@ struct LinkRobustnessTests: LinkFrameBuilding {
     func robustness() {
         let starts: [LayerType] = [.vlan, .mpls, .llc, .stp, .lldp, .eapol,
                                    .gre, .vxlan, .etherIP, .erspan, .pppoe, .ppp,
-                                   .linuxSLL, .pflog]
+                                   .linuxSLL, .pflog, .vnTag, .pbb, .fddi, .nflog]
         for start in starts {
             for length in 0...8 {
                 let data = Data(repeating: 0xFF, count: length)

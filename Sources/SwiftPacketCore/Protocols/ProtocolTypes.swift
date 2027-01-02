@@ -20,6 +20,10 @@ public struct EtherType: RawRepresentable, Hashable, Sendable {
     /// Transparent Ethernet bridging — an Ethernet frame inside GRE/VXLAN.
     public static let transparentEthernetBridging = EtherType(rawValue: 0x6558)
     public static let erspan = EtherType(rawValue: 0x88BE)
+    /// A provider backbone bridge (802.1ah), with an Ethernet frame inside.
+    public static let pbb = EtherType(rawValue: 0x88E7)
+    /// Cisco VN-Tag.
+    public static let vnTag = EtherType(rawValue: 0x8926)
     /// ERSPAN Type III (carried in GRE with EtherType `0x22EB`).
     public static let erspanIII = EtherType(rawValue: 0x22EB)
 }
@@ -38,6 +42,8 @@ func etherNextLayerType(for etherType: EtherType) -> LayerType {
     case .eapol: return .eapol
     case .transparentEthernetBridging: return .ethernet
     case .erspan, .erspanIII: return .erspan
+    case .vnTag: return .vnTag
+    case .pbb: return .pbb
     default: return .payload
     }
 }
@@ -243,6 +249,11 @@ extension LayerType {
     public static let coap = LayerType(builtIn: 61, name: "CoAP", category: .application)
     public static let kerberos = LayerType(builtIn: 62, name: "Kerberos", category: .application)
 
+    public static let vnTag = LayerType(builtIn: 63, name: "VNTag", category: .link)
+    public static let pbb = LayerType(builtIn: 64, name: "PBB", category: .link)
+    public static let fddi = LayerType(builtIn: 65, name: "FDDI", category: .link)
+    public static let nflog = LayerType(builtIn: 66, name: "NFLog", category: .link)
+
     /// An 802.11 frame whose radiotap header says that its payload is padded to
     /// a multiple of four bytes. Decodes to a ``Dot11`` layer.
     static let dot11Padded = LayerType(builtIn: 60, name: "802.11 (padded)", category: .link)
@@ -259,6 +270,6 @@ extension LayerType {
         .dhcpv4, .dhcpv6, .ntp, .ipv6Fragment, .cdp, .eap, .ospf, .radiotap, .dot11,
         .ipv6HopByHop, .ipv6Routing, .ipv6DestinationOptions, .quic, .wireGuard, .radius, .sip,
         .gtpv1, .bfd, .syslog, .netflow, .sflow, .geneve, .l2tp, .rudp, .dtls, .linuxSLL2,
-        .dot11Padded, .coap, .kerberos,
+        .dot11Padded, .coap, .kerberos, .vnTag, .pbb, .fddi, .nflog,
     ]
 }

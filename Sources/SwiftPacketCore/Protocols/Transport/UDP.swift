@@ -54,8 +54,8 @@ public struct UDP: Layer {
 /// (67/68), DHCPv6 (546/547), NTP (123), VXLAN (4789), Geneve (6081), L2TP
 /// (1701), WireGuard (51820), RADIUS (1812/1813), SIP (5060), CoAP
 /// (5683), Kerberos (88), GTPv1-U (2152), BFD (3784/4784), Syslog (514), NetFlow (2055), IPFIX (4739), sFlow (6343) — and the
-/// standard sniffers recognize QUIC long headers on 443 and DTLS records on
-/// any port; everything else becomes opaque ``Payload``.
+/// standard sniffers recognize QUIC long headers and DTLS records on
+/// any other port; everything else becomes opaque ``Payload``.
 public struct UDPDecoder: LayerDecoder {
     public init() {}
 
@@ -91,7 +91,9 @@ public struct UDPDecoder: LayerDecoder {
         case (_, 2055), (_, 4739): return .netflow
         case (_, 6343): return .sflow
         default:
-            return inspectSecurity && DTLSDecoder.looksLikeDTLSRecord(payload) ? .dtls : .payload
+            guard inspectSecurity else { return .payload }
+            if QUICDecoder.looksLikeQUIC(payload, onItsPort: false) { return .quic }
+            return DTLSDecoder.looksLikeDTLSRecord(payload) ? .dtls : .payload
         }
     }
 
