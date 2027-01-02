@@ -155,6 +155,8 @@ struct FuzzTests {
             }
             _ = BGPMessage.parse(bytes)
             _ = ModbusTCPMessage.parse(bytes)
+            _ = (RDPFramer.parse(bytes), RDPFramer.parse(Data([3, 0, 0, 7]) + bytes), CredSSPMessage.parse(bytes))
+            _ = (RDPClientInfo(bytes), RDPEUDPHandshake(bytes))
             readMessaging(bytes)
         }
     }

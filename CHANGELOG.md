@@ -6,6 +6,12 @@ All notable changes to SwiftPacket are documented here. The format follows
 
 ## [Unreleased]
 
+- `RDPFramer` reads the messages of Remote Desktop connections: request and confirm with the
+  protection that both sides choose, and the settings of client and server with name, build,
+  keyboard, screen, channels, encryption and certificates. `RDPClientInfo` has the user, and never
+  the password.
+- `CredSSPMessage` reads the login with CredSSP that comes inside TLS.
+- `RDPEUDPHandshake` recognizes RDP over UDP by the datagrams that open it.
 - MQTT 3.1, 3.1.1 and 5: `MQTTHeader` and `MQTTPacket` read every control packet with its
   properties. The header alone is enough to skip a long message.
 - RFB, the protocol of VNC: `RFBVersion`, `RFBSecurityType`, `RFBAppleChallenge` and `RFBServerInit`.
