@@ -102,7 +102,7 @@ matching route targets ``LayerType/payload``. A
 port route.
 
 The standard registry uses exactly these rules: UDP 443 is routed to
-`.payload`, so the `"quic"` sniffer (QUIC long headers, port 443 only) and the
+`.payload`, so the `"quic"` sniffer (QUIC long headers on any port) and the
 `"dtls"` sniffer (DTLS records on any port) decide; TCP has no port routes and
 a `"tls"` sniffer that recognizes a TLS record header on any port.
 

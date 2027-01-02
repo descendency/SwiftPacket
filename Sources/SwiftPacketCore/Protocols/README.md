@@ -8,7 +8,7 @@ Tests mirror this tree under `Tests/SwiftPacketCoreTests/Protocols/`.
 | Directory | What goes there | Files |
 |---|---|---|
 | *(root)* | Types shared by every domain | `ProtocolTypes` (`EtherType`, `IPProtocol`, built-in `LayerType`s), `Addresses` (MAC/IPv4/IPv6 and prefixes), `StandardRegistry` (the standard routing tables, `RawIPDecoder`) |
-| `Link/` | Frames below IP: link headers, tags, link-local discovery, capture pseudo-headers | `Ethernet`, `VLAN` (802.1Q), `MPLS`, `ARP`, `Loopback`, `LLC` (+SNAP), `STP`, `LLDP`, `CDP`, `EAPOL`, `EAP`, `PPPoE`, `PPP`, `LinuxSLL` (SLL and SLL2), `PFLog` |
+| `Link/` | Frames below IP: link headers, tags, link-local discovery, capture pseudo-headers | `Ethernet`, `VLAN` (802.1Q), `MPLS`, `ARP`, `Loopback`, `LLC` (+SNAP), `STP`, `LLDP`, `CDP`, `EAPOL`, `EAP`, `PPPoE`, `PPP`, `LinuxSLL` (SLL and SLL2), `PFLog`, `NFLog`, `FDDI`, `VNTag`, `PBB` |
 | `Network/` | IP and its control protocols | `IPv4`, `IPv6`, `IPv6Extensions` (Hop-by-Hop, Routing, Destination Options), `IPv6Fragment`, `ICMPv4`, `ICMPv6`, `NDP`, `MLD`, `IGMP` |
 | `Transport/` | End-to-end transports carried by IP | `TCP`, `UDP`, `UDPLite`, `SCTP` (+ `crc32c`), `RUDP` |
 | `Tunnel/` | Encapsulations that carry another link or network layer | `GRE`, `VXLAN`, `Geneve`, `EtherIP`, `ERSPAN`, `L2TP`, `GTPv1`, `WireGuard` |

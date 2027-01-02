@@ -54,13 +54,13 @@ let standardUDPPortRoutes: [PortRoute] = [
     PortRoute(port: 6343, match: .destination, layerType: .sflow),
 ]
 
-/// The standard UDP sniffers: QUIC long headers on port 443, then DTLS
-/// records on any port.
+/// The standard UDP sniffers: QUIC long headers, then DTLS records, both on
+/// any port.
 let standardUDPSniffers: [PayloadSniffer] = [
     PayloadSniffer(
         name: "quic", layerType: .quic, phase: .afterPortRoutes, builtInID: 1,
         matches: { payload, source, destination in
-            (source == 443 || destination == 443) && QUICDecoder.looksLikeQUICLongHeader(payload)
+            QUICDecoder.looksLikeQUIC(payload, onItsPort: source == 443 || destination == 443)
         }),
     PayloadSniffer(
         name: "dtls", layerType: .dtls, phase: .afterPortRoutes, builtInID: 2,
@@ -113,6 +113,11 @@ enum StandardDecoders {
         case .linuxSLL: return .linuxSLL
         case .linuxSLL2: return .linuxSLL2
         case .pflog: return .pflog
+        case .ipv4: return .ipv4
+        case .ipv6: return .ipv6
+        case .ppp, .pppSerial: return .ppp
+        case .fddi: return .fddi
+        case .nflog: return .nflog
         case .ieee80211: return .dot11
         case .ieee80211Radio: return .radiotap
         default: return nil
@@ -146,6 +151,10 @@ enum StandardDecoders {
         register(.linuxSLL, LinuxSLLDecoder())
         register(.linuxSLL2, LinuxSLL2Decoder())
         register(.pflog, PFLogDecoder())
+        register(.vnTag, VNTagDecoder())
+        register(.pbb, PBBDecoder())
+        register(.fddi, FDDIDecoder())
+        register(.nflog, NFLogDecoder())
 
         // Tunnels.
         register(.gre, GREDecoder())

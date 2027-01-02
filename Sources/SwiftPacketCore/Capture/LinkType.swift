@@ -37,6 +37,18 @@ extension LinkType {
     /// Linux "cooked" capture v2 (`DLT_LINUX_SLL2`, value 276), written by
     /// modern `tcpdump -i any` with 32-bit interface indices.
     public static let linuxSLL2 = LinkType(rawValue: 276)  // DLT_LINUX_SLL2
+    /// An IPv4 packet with no link layer (`DLT_IPV4`).
+    public static let ipv4 = LinkType(rawValue: 228)  // DLT_IPV4
+    /// An IPv6 packet with no link layer (`DLT_IPV6`).
+    public static let ipv6 = LinkType(rawValue: 229)  // DLT_IPV6
+    /// PPP, with or without the address and control bytes (`DLT_PPP`).
+    public static let ppp = LinkType(rawValue: 9)  // DLT_PPP
+    /// PPP over a serial line (`DLT_PPP_SERIAL`).
+    public static let pppSerial = LinkType(rawValue: 50)  // DLT_PPP_SERIAL
+    /// An FDDI ring (`DLT_FDDI`).
+    public static let fddi = LinkType(rawValue: 10)  // DLT_FDDI
+    /// What the Linux firewall logs (`DLT_NFLOG`), as from `tcpdump -i nflog`.
+    public static let nflog = LinkType(rawValue: 239)  // DLT_NFLOG
     /// BSD/macOS packet-filter logging (`DLT_PFLOG`), from `pflog0`.
     public static let pflog = LinkType(rawValue: 117)  // DLT_PFLOG
 }

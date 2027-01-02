@@ -333,8 +333,8 @@ struct RoutingTableTests {
         #expect(standard.layerType(forUDPSource: 443, destination: 51820, payload: Data(Self.quicLongHeader)) == .quic)
         #expect(standard.layerType(forUDPSource: 51820, destination: 443, payload: Data(Self.dtlsRecord)) == .dtls)
         #expect(standard.layerType(forUDPSource: 40000, destination: 51820, payload: Data(Self.opaque)) == .wireGuard)
-        // QUIC is only sniffed on 443; DTLS anywhere.
-        #expect(standard.layerType(forUDPSource: 40000, destination: 40001, payload: Data(Self.quicLongHeader)) == .payload)
+        // QUIC and DTLS are sniffed anywhere.
+        #expect(standard.layerType(forUDPSource: 40000, destination: 40001, payload: Data(Self.quicLongHeader)) == .quic)
         #expect(standard.layerType(forUDPSource: 40000, destination: 40001, payload: Data(Self.dtlsRecord)) == .dtls)
         // A real route beats the DTLS sniffer.
         #expect(standard.layerType(forUDPSource: 40000, destination: 123, payload: Data(Self.dtlsRecord)) == .ntp)

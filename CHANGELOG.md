@@ -4,6 +4,26 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] — 2027-01-01
+
+- `TLSRecordDecryptor` and `TLSSessionDecryptor` open SSL 3.0, TLS 1.0 and TLS 1.1,
+  and the suites of TLS 1.2 with AES-CBC, AES-CCM, Triple DES, DES and RC4, also with
+  encrypt-then-MAC (RFC 7366).
+- `TLSCipherSuite.name(for:)` knows every suite of the IANA registry.
+- AES-CBC decrypts many times faster, which also helps SSH.
+- `KerberosSecurityContext` opens the messages that a Kerberos login seals, such as
+  those of LDAP, with the key of the service. `KerberosKeytab` reads a keytab file, and
+  `KerberosKey` decrypts with AES (RFC 3962 and RFC 8009) and RC4 (RFC 4757).
+- `NTLMSecurityContext` opens the messages that an NTLM version 2 login seals, with the
+  password hash of the user.
+- `MIMEText.Base64Decoder` reads base64 that arrives in pieces.
+- `SFlow.samples()` reads the samples of sFlow 5: packets with what the switch knows about
+  their path, counters of interfaces, VLANs and processors, and discarded packets.
+- Captures with the link types IPv4 (228), IPv6 (229), PPP (9 and 50), FDDI (10) and
+  NFLOG (239) are decoded. They were shown as payload. New layers are `FDDI`, `NFLog`,
+  `VNTag` (Cisco) and `PBB` (802.1ah), and `IPDefragmenter` finds fragments in all of them.
+- QUIC is recognized on every UDP port by the form of its first packets, not only on 443.
+
 ## [0.10.2] — 2027-01-01
 
 - Decrypt TLS 1.2 with every cipher suite that uses AES-GCM or

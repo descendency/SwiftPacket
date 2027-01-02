@@ -199,7 +199,7 @@ public actor IPDefragmenter {
                 return false
             }
 
-        case .raw:
+        case .raw, .ipv4, .ipv6:
             guard count >= 1 else { return false }
             let version = data[base] >> 4
             ipOffset = 0
@@ -226,8 +226,8 @@ public actor IPDefragmenter {
         case 0x86DD:  // IPv6: next-header at byte 6
             guard count >= ipOffset + 40 else { return false }
             return mayCarryIP(data[base + ipOffset + 6], in: data, at: ipOffset + 40)
-        case 0x8100, 0x88A8, 0x8847, 0x8848, 0x8864:
-            // Stacked VLAN / QinQ / MPLS / PPPoE — let full decode inspect.
+        case 0x8100, 0x88A8, 0x8847, 0x8848, 0x8864, 0x8926, 0x88E7, 0..<1536:
+            // Stacked VLAN / QinQ / MPLS / PPPoE / VN-Tag / PBB / SNAP — let full decode inspect.
             return true
         default:
             return false  // non-IP (ARP, LLDP, EAPOL, …)

@@ -142,7 +142,13 @@ struct FuzzTests {
             _ = try? GTPv1Decoder().decode(bytes)
             _ = try? BFDDecoder().decode(bytes)
             _ = try? NetFlowDecoder().decode(bytes)
-            _ = try? SFlowDecoder().decode(bytes)
+            for format: UInt8 in 1...5 {
+                // One sample with so many records, in a valid header.
+                let start: [UInt8] = [0, 0, 0, 5, 0, 0, 0, 1, 10, 0, 0, 1] + [UInt8](repeating: 0, count: 15)
+                let size = Data([1, 0, 0, 0, format, 0, 0, UInt8(bytes.count >> 8), UInt8(truncatingIfNeeded: bytes.count)])
+                let layer = try? SFlowDecoder().decode(Data(start) + size + bytes).layer as? SFlow
+                _ = try? layer?.samples()
+            }
             _ = BGPMessage.parse(bytes)
             _ = ModbusTCPMessage.parse(bytes)
         }

@@ -16,16 +16,13 @@ struct AESBlockCipher: Sendable {
         for (index, value) in sbox.enumerated() { table[Int(value)] = UInt8(index) }
         return table
     }()
-    /// The products of each byte with 9, 11, 13 and 14.
-    private static let products: [[UInt8]] = [9, 11, 13, 14].map { factor in
-        (0..<256).map { byte in
-            var (result, value) = (UInt8(0), UInt8(byte))
-            for bit in 0..<4 {
-                if factor >> bit & 1 == 1 { result ^= value }
-                value = doubled(value)
-            }
-            return result
-        }
+    /// What one byte of a column adds to a round of decryption: its replacement times 14, 9, 13 and 11.
+    private static let inverseColumns: [UInt32] = inverse.map { value in
+        let two = doubled(value)
+        let four = doubled(two)
+        let eight = doubled(four)
+        let nine = eight ^ value
+        return UInt32(eight ^ four ^ two) << 24 | UInt32(nine) << 16 | UInt32(nine ^ four) << 8 | UInt32(nine ^ two)
     }
     private static func doubled(_ value: UInt8) -> UInt8 { value << 1 ^ (value & 0x80 != 0 ? 0x1b : 0) }
 
@@ -58,10 +55,6 @@ struct AESBlockCipher: Sendable {
         self.keys = keys
     }
 
-    private func keyByte(_ place: Int) -> UInt8 {
-        UInt8(truncatingIfNeeded: keys[place >> 2] >> UInt32(24 - 8 * (place & 3)))
-    }
-
     func encrypt(_ block: inout [UInt8]) {
         let result = encrypt(block.withUnsafeBytes { $0.loadUnaligned(as: SIMD16<UInt8>.self) })
         for place in 0..<16 { block[place] = result[place] }
@@ -77,45 +70,83 @@ struct AESBlockCipher: Sendable {
         }
     }
 
-    func decrypt(_ block: inout [UInt8]) {
-        for place in 0..<16 { block[place] ^= keyByte(rounds * 16 + place) }
-        var next = block
-        let (nine, eleven, thirteen, fourteen) = (Self.products[0], Self.products[1], Self.products[2], Self.products[3])
-        for round in (0..<rounds).reversed() {
-            for place in 0..<16 {
-                next[(place + place % 4 * 4) % 16] = Self.inverse[Int(block[place])]
-            }
-            for place in 0..<16 { next[place] ^= keyByte(round * 16 + place) }
-            if round > 0 {
-                for column in stride(from: 0, to: 16, by: 4) {
-                    let part = (0..<4).map { Int(next[column + $0]) }
-                    for row in 0..<4 {
-                        next[column + row] =
-                            fourteen[part[row]] ^ eleven[part[(row + 1) % 4]] ^ thirteen[part[(row + 2) % 4]]
-                            ^ nine[part[(row + 3) % 4]]
-                    }
-                }
-            }
-            block = next
-        }
-    }
-
     // MARK: Modes
 
     /// Undoes CBC mode. The padding stays. `nil` if `data` is not whole blocks.
     func decryptCBC(_ data: some Collection<UInt8>, initial: some Collection<UInt8>) -> [UInt8]? {
         guard data.count % 16 == 0, initial.count == 16 else { return nil }
         let input = Array(data)
-        var (output, last) = ([UInt8](), Array(initial))
-        output.reserveCapacity(input.count)
-        for start in stride(from: 0, to: input.count, by: 16) {
-            let coded = Array(input[start..<(start + 16)])
-            var block = coded
-            decrypt(&block)
-            for place in 0..<16 { output.append(block[place] ^ last[place]) }
-            last = coded
+        // The round keys in reverse. All but the outer ones go through the mixing of columns, so
+        // that each round can be a few table lookups (FIPS 197 section 5.3.5).
+        var reversed = [UInt32]()
+        reversed.reserveCapacity(keys.count)
+        for round in (0...rounds).reversed() {
+            for word in keys[(4 * round)..<(4 * round + 4)] {
+                reversed.append(
+                    round == 0 || round == rounds
+                        ? word : Self.combined(Self.inverseColumns) { Self.sbox[Int(word >> UInt32(24 - 8 * $0) & 255)] })
+            }
         }
-        return output
+        var last = Array(initial).withUnsafeBytes { Self.words($0, 0) }
+        return [UInt8](unsafeUninitializedCapacity: input.count) { output, count in
+            let output = UnsafeMutableRawBufferPointer(output)
+            input.withUnsafeBytes { input in
+                reversed.withUnsafeBufferPointer { keys in
+                    Self.inverseColumns.withUnsafeBufferPointer { columns in
+                        Self.inverse.withUnsafeBufferPointer { inverse in
+                            for start in stride(from: 0, to: input.count, by: 16) {
+                                let coded = Self.words(input, start)
+                                let plain = Self.decrypted(coded, keys, columns, inverse) ^ last
+                                output.storeBytes(of: plain.bigEndianBytes, toByteOffset: start, as: SIMD16<UInt8>.self)
+                                last = coded
+                            }
+                        }
+                    }
+                }
+            }
+            count = input.count
+        }
+    }
+
+    private static func words(_ bytes: UnsafeRawBufferPointer, _ start: Int) -> SIMD4<UInt32> {
+        SIMD4(bigEndianBytes: bytes.loadUnaligned(fromByteOffset: start, as: SIMD16<UInt8>.self))
+    }
+    private static func combined(_ columns: [UInt32], _ byte: (Int) -> UInt8) -> UInt32 {
+        (0..<4).reduce(UInt32(0)) { result, place in
+            let value = columns[Int(byte(place))]
+            return result ^ (value >> UInt32(8 * place) | value << UInt32((32 - 8 * place) & 31))
+        }
+    }
+    @inline(__always)
+    private static func decrypted(
+        _ block: SIMD4<UInt32>, _ keys: UnsafeBufferPointer<UInt32>, _ columns: UnsafeBufferPointer<UInt32>,
+        _ inverse: UnsafeBufferPointer<UInt8>
+    ) -> SIMD4<UInt32> {
+        func key(_ place: Int) -> SIMD4<UInt32> { SIMD4(keys[place], keys[place + 1], keys[place + 2], keys[place + 3]) }
+        var state = block ^ key(0)
+        var place = 4
+        // The bytes of each new column come from four old ones.
+        func column(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32) -> UInt32 {
+            let (w, x) = (columns[Int(a >> 24)], columns[Int(b >> 16 & 255)])
+            let (y, z) = (columns[Int(c >> 8 & 255)], columns[Int(d & 255)])
+            return w ^ (x >> 8 | x << 24) ^ (y >> 16 | y << 16) ^ (z >> 24 | z << 8)
+        }
+        func last(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32) -> UInt32 {
+            let high = UInt32(inverse[Int(a >> 24)]) << 24 | UInt32(inverse[Int(b >> 16 & 255)]) << 16
+            return high | UInt32(inverse[Int(c >> 8 & 255)]) << 8 | UInt32(inverse[Int(d & 255)])
+        }
+        while place < keys.count - 4 {
+            let s = state
+            state = SIMD4(
+                column(s[0], s[3], s[2], s[1]), column(s[1], s[0], s[3], s[2]),
+                column(s[2], s[1], s[0], s[3]), column(s[3], s[2], s[1], s[0]))
+            state ^= key(place)
+            place += 4
+        }
+        let s = state
+        return SIMD4(
+            last(s[0], s[3], s[2], s[1]), last(s[1], s[0], s[3], s[2]),
+            last(s[2], s[1], s[0], s[3]), last(s[3], s[2], s[1], s[0])) ^ key(place)
     }
 
     /// Applies CTR mode, which is its own inverse. Returns the next counter with the bytes.

@@ -449,6 +449,53 @@ private func allCases() -> [any RoundTripCase] {
     pflog.notes = ["PFLog: decode-only (no public initializer); serialization replays the captured header."]
     cases.append(pflog)
 
+    var vnTag = Case(VNTag.self, decoder: VNTagDecoder())
+    vnTag.vectors = [Vector(name: "from the switch, to a list", bytes: bytes("c005 a009 0800 45"))]
+    vnTag.rebuild = {
+        VNTag(
+            isFromSwitch: $0.isFromSwitch, isPointer: $0.isPointer, destinationInterface: $0.destinationInterface,
+            isLooped: $0.isLooped, version: $0.version, sourceInterface: $0.sourceInterface, etherType: $0.etherType)
+    }
+    vnTag.craft = { r in
+        let (destination, source) = (UInt16(r.int(0...0x3FFF)), UInt16(r.int(0...0x0FFF)))
+        let type = EtherType(rawValue: UInt16(r.int(1536...0xFFFF)))
+        let tag = VNTag(
+            isFromSwitch: r.bool(), isPointer: r.bool(), destinationInterface: destination, isLooped: r.bool(),
+            version: UInt8(r.int(0...3)), sourceInterface: source, etherType: type)
+        return (tag, r.data(0...20))
+    }
+    vnTag.fields = [
+        \.isFromSwitch, \.isPointer, \.destinationInterface, \.isLooped, \.version, \.sourceInterface, \.etherType,
+    ]
+    cases.append(vnTag)
+
+    var pbb = Case(PBB.self, decoder: PBBDecoder())
+    pbb.vectors = [
+        Vector(name: "service 66051", bytes: bytes("b8 010203")), Vector(name: "reserved bits", bytes: bytes("07 000001")),
+    ]
+    pbb.craft = { r in
+        let service = UInt32(r.int(0...0xFF_FFFF))
+        let tag = PBB(
+            priority: UInt8(r.int(0...7)), isDropEligible: r.bool(), usesCustomerAddress: r.bool(), serviceID: service)
+        return (tag, r.data(0...40))
+    }
+    pbb.fields = [\.priority, \.isDropEligible, \.usesCustomerAddress, \.serviceID]
+    cases.append(pbb)
+
+    var fddi = Case(FDDI.self, decoder: FDDIDecoder())
+    fddi.vectors = [Vector(name: "LLC frame", bytes: bytes("50 ffffffffffff 001122334455 aaaa03"))]
+    fddi.rebuild = { FDDI(frameControl: $0.frameControl, destination: $0.destination, source: $0.source) }
+    fddi.craft = { r in (FDDI(frameControl: r.u8(), destination: r.mac(), source: r.mac()), r.data(0...40)) }
+    fddi.fields = [\.frameControl, \.destination, \.source]
+    cases.append(fddi)
+
+    var nflog = Case(NFLog.self, decoder: NFLogDecoder())
+    nflog.vectors = [
+        Vector(name: "group 42 with a prefix", bytes: bytes("02 00 002a 0700 0a00 412000 00 0500 0900 45"))
+    ]
+    nflog.notes = ["NFLog: decode-only (no public initializer); serialization replays the captured header."]
+    cases.append(nflog)
+
     // ---------------------------------------------------------------- Network
     var ipv4 = Case(IPv4.self, decoder: IPv4Decoder())
     ipv4.vectors = [

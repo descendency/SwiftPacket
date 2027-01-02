@@ -20,6 +20,12 @@ struct LinkTypeConstantTests {
         #expect(LinkType.ieee80211Radio.rawValue == Int32(DLT_IEEE802_11_RADIO))
         #expect(LinkType.linuxSLL.rawValue == Int32(DLT_LINUX_SLL))
         #expect(LinkType.pflog.rawValue == Int32(DLT_PFLOG))
+        #expect(LinkType.ipv4.rawValue == Int32(DLT_IPV4))
+        #expect(LinkType.ipv6.rawValue == Int32(DLT_IPV6))
+        #expect(LinkType.ppp.rawValue == Int32(DLT_PPP))
+        #expect(LinkType.pppSerial.rawValue == Int32(DLT_PPP_SERIAL))
+        #expect(LinkType.fddi.rawValue == Int32(DLT_FDDI))
+        #expect(LinkType.nflog.rawValue == Int32(DLT_NFLOG))
         // Some SDKs' <pcap/dlt.h> predate DLT_LINUX_SLL2, so compare with
         // libpcap's runtime name lookup instead of the macro.
         #expect(pcap_datalink_name_to_val("LINUX_SLL2") == LinkType.linuxSLL2.rawValue)

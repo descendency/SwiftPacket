@@ -427,6 +427,8 @@ public struct GSSWrapToken: Sendable, Equatable {
     public let isFromAcceptor: Bool
     /// Whether ``payload`` is encrypted, or only signed.
     public let isSealed: Bool
+    /// Whether the key is the one that the service chose, and not that of the client.
+    public let usesServerKey: Bool
     public let extraCount: UInt16
     public let rotation: UInt16
     public let sequenceNumber: UInt64
@@ -440,6 +442,7 @@ public struct GSSWrapToken: Sendable, Equatable {
         else { return nil }
         isFromAcceptor = flags & 1 != 0
         isSealed = flags & 2 != 0
+        usesServerKey = flags & 4 != 0
         extraCount = extra
         self.rotation = rotation
         sequenceNumber = sequence
@@ -449,9 +452,13 @@ public struct GSSWrapToken: Sendable, Equatable {
     /// The message without its checksum, or `nil` if it is sealed.
     public var signedMessage: Data? {
         guard !isSealed, payload.count >= Int(extraCount) else { return nil }
-        // The sender moved the last bytes to the front (§4.2.5).
+        return unrotated.dropLast(Int(extraCount))
+    }
+
+    /// The payload in its real order. The sender moved the last bytes to the front (§4.2.5).
+    var unrotated: Data {
         let moved = payload.isEmpty ? 0 : Int(rotation) % payload.count
-        return Data((payload.dropFirst(moved) + payload.prefix(moved)).dropLast(Int(extraCount)))
+        return moved == 0 ? payload : Data(payload.dropFirst(moved) + payload.prefix(moved))
     }
 }
 
