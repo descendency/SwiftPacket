@@ -4,6 +4,15 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- `RDPFramer` reads the messages of Remote Desktop connections: request and confirm with the
+  protection that both sides choose, and the settings of client and server with name, build,
+  keyboard, screen, channels, encryption and certificates. `RDPClientInfo` has the user, and never
+  the password.
+- `CredSSPMessage` reads the login with CredSSP that comes inside TLS.
+- `RDPEUDPHandshake` recognizes RDP over UDP by the datagrams that open it.
+
 ## [0.11.1] — 2027-01-02
 
 - ERSPAN Type I is decoded: GRE with the type `0x88BE` and no sequence number has the
