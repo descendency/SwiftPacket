@@ -119,8 +119,10 @@ struct KerberosOpener: Sendable {
         let start = (count - 1) / 16 * 16
         let last = Array(bytes[(start - 16)..<start])
         guard let middle = cipher.decryptCBC(last, initial: zero) else { return nil }
-        let cut = bytes[start...]
-        bytes.replaceSubrange((start - 16)..., with: Array(cut) + middle[cut.count...] + last)
+        var end = [UInt8](bytes[start...])
+        end += middle[end.count...]
+        end += last
+        bytes.replaceSubrange((start - 16)..., with: end)
         return cipher.decryptCBC(bytes, initial: zero).map { Array($0.prefix(count)) }
     }
 
