@@ -50,6 +50,9 @@ struct MessagingTests {
         let received = try #require(MQTTPacket.parse(packet(0x50, Data([0, 7, 0x10, 0]))))
         #expect(received.acknowledgment(version: 5)?.packetID == 7)
         #expect(received.acknowledgment(version: 5)?.code == 0x10)
+        #expect(MQTTPacket.connectAnswerName(5, version: 4) == "Not authorized")
+        #expect(MQTTPacket.connectAnswerName(6, version: 4) == nil)
+        #expect(MQTTPacket.connectAnswerName(0x87, version: 5) == "Not authorized")
     }
 
     @Test("MQTT messages and topics")
@@ -134,6 +137,8 @@ struct MessagingTests {
         #expect(offer.port == 5000 && offer.size == 12)
         #expect(IRCDirectOffer("DCC SEND \"my file.txt\" 2001:db8::1 5000 7")?.name == "my file.txt")
         #expect(IRCDirectOffer("DCC CHAT chat 1 5000")?.address == "0.0.0.1")
+        #expect(offer.token == nil && IRCDirectOffer("DCC SEND a 1 0 7 42")?.token == "42")
+        #expect(IRCDirectOffer("DCC SEND a 1 80 7 T")?.token == nil)
         let resume = IRCDirectOffer("DCC RESUME a.txt 5000 99")
         #expect(resume?.address == nil && resume?.size == 99)
         for wrong in ["DCC", "DCC SEND", "DCC SEND a", "DCC SEND a 1", "DCC SEND a 1 70000", "DCC SEND a x 1", "VERSION"] {

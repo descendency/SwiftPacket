@@ -272,6 +272,16 @@ public struct MQTTPacket: Sendable, Hashable {
     /// 2 are the granted quality of service.
     public static func reasonName(_ code: UInt8) -> String? { reasonNames[code] }
 
+    /// The name of a code in a CONNACK.
+    public static func connectAnswerName(_ code: UInt8, version: UInt8) -> String? {
+        if version >= 5 { return reasonName(code) }
+        let names = [
+            "Connection Accepted", "Unacceptable protocol version", "Identifier rejected", "Server unavailable",
+            "Bad user name or password", "Not authorized",
+        ]
+        return Int(code) < names.count ? names[Int(code)] : nil
+    }
+
     private static let reasonNames: [UInt8: String] = [
         0x00: "Success", 0x01: "Granted QoS 1", 0x02: "Granted QoS 2", 0x04: "Disconnect with Will Message",
         0x10: "No matching subscribers", 0x11: "No subscription existed", 0x18: "Continue authentication",

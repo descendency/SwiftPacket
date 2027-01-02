@@ -73,6 +73,9 @@ public struct IRCDirectOffer: Sendable, Hashable {
     public var port: UInt16
     /// The size, or for RESUME and ACCEPT the place to continue at.
     public var size: UInt64?
+    /// The number of an offer to a client that has to listen itself. In the
+    /// answer with its address, that client gets the file all the same.
+    public var token: String?
 
     /// `text` is the command of the message, such as `DCC SEND a.txt 167772161 5000 12`.
     public init?(_ text: String) {
@@ -108,5 +111,6 @@ public struct IRCDirectOffer: Sendable, Hashable {
         guard let port = word().flatMap({ UInt16($0) }) else { return nil }
         (self.kind, self.name, self.address, self.port) = (kind, name, address, port)
         size = word().flatMap { UInt64($0) }
+        token = word().flatMap { $0.utf8.allSatisfy { 0x30...0x39 ~= $0 } ? $0 : nil }
     }
 }
