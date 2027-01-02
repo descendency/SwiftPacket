@@ -4,6 +4,14 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- `OCSPRequest` and `OCSPResponse` read questions and answers about revoked certificates
+  (RFC 6960), from HTTP with `POST` or `GET`, or stapled to a TLS handshake.
+  `TLSCertificateStatus.response` has the stapled answer, and `der` its bytes.
+- `PortableExecutable` reads the headers of a Windows program from the first bytes of a file:
+  machine, compile time, subsystem, protections, tables and sections.
+
 ## [0.11.1] — 2027-01-02
 
 - ERSPAN Type I is decoded: GRE with the type `0x88BE` and no sequence number has the

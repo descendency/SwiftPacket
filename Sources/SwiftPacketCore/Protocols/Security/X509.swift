@@ -423,7 +423,7 @@ extension X509Certificate {
     }
 
     /// Name ::= SEQUENCE OF SET OF SEQUENCE { type OID, value ANY }
-    private static func parseName(_ element: BorrowedASN1Element) throws -> X509DistinguishedName {
+    static func parseName(_ element: BorrowedASN1Element) throws -> X509DistinguishedName {
         guard element.isUniversal(ASN1Element.tagSequence) else {
             throw DecodingError.malformed("X.509 name is not a SEQUENCE")
         }
