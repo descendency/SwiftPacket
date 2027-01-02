@@ -4,7 +4,7 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [0.11.0] — unreleased
+## [0.11.0] — 2027-01-01
 
 - `TLSRecordDecryptor` and `TLSSessionDecryptor` open SSL 3.0, TLS 1.0 and TLS 1.1,
   and the suites of TLS 1.2 with AES-CBC, AES-CCM, Triple DES, DES and RC4, also with
