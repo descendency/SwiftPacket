@@ -73,7 +73,9 @@ public struct GRE: Layer {
 }
 
 /// Decodes a GRE header and chains to the encapsulated protocol — IPv4/IPv6
-/// tunnels, transparent Ethernet bridging, or ERSPAN.
+/// tunnels, transparent Ethernet bridging, or ERSPAN. ERSPAN Type I has no
+/// header of its own: the mirrored frame follows GRE directly, and the missing
+/// sequence number tells it from Type II.
 public struct GREDecoder: LayerDecoder {
     public init() {}
 
@@ -139,6 +141,9 @@ public struct GREDecoder: LayerDecoder {
 
         if payload.isEmpty {
             return DecodeResult(layer: layer, next: .done)
+        }
+        if protocolType == .erspan, version == 0, !sequencePresent {
+            return DecodeResult(layer: layer, next: .next(.ethernet, payload))
         }
         return DecodeResult(
             layer: layer, next: .etherType(protocolType, payload))

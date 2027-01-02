@@ -4,6 +4,11 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- ERSPAN Type I is decoded: GRE with the type `0x88BE` and no sequence number has the
+  mirrored frame next. It was read as Type II, which ate the first 8 bytes.
+
 ## [0.11.0] — 2027-01-01
 
 - `TLSRecordDecryptor` and `TLSSessionDecryptor` open SSL 3.0, TLS 1.0 and TLS 1.1,

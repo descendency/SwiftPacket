@@ -3,7 +3,7 @@ import Testing
 @testable import SwiftPacketCore
 import SwiftPacketTestSupport
 
-@Suite("ERSPAN (Type II and III)")
+@Suite("ERSPAN (Type I, II and III)")
 struct ERSPANTests: LinkFrameBuilding, DocumentationAddresses {
     @Test("GRE carrying ERSPAN II exposes the mirrored Ethernet frame")
     func erspan() {
@@ -25,6 +25,22 @@ struct ERSPANTests: LinkFrameBuilding, DocumentationAddresses {
         #expect(erspan?.vlan == 10)
         #expect(erspan?.sessionID == 1)
         #expect(erspan?.index == 5)
+    }
+
+    @Test("The mirrored frame of ERSPAN Type I follows GRE directly")
+    func erspanTypeI() throws {
+        let wire = try serializeLayers(
+            [
+                IPv4(proto: .gre, sourceAddress: Self.ipA, destinationAddress: Self.ipB),
+                GRE(protocolType: .erspan),
+                Ethernet(destination: Self.macA, source: Self.macB, etherType: .ipv4),
+                IPv4(proto: .udp, sourceAddress: Self.ipA, destinationAddress: Self.ipB),
+                UDP(sourcePort: 1234, destinationPort: 5678),
+            ], options: .init(fixLengths: true, computeChecksums: true))
+        let packet = Packet.decode(wire, startingAt: .ipv4, using: .standard)
+        #expect(packet.summary == "IPv4 | GRE | Ethernet | IPv4 | UDP")
+        #expect(packet.layer(Ethernet.self)?.source == Self.macB)
+        #expect(packet.layer(UDP.self)?.destinationPort == 5678)
     }
 
     @Test("ERSPAN Type III decodes timestamp, direction, and inner Ethernet")
