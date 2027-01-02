@@ -151,6 +151,20 @@ struct FuzzTests {
             }
             _ = BGPMessage.parse(bytes)
             _ = ModbusTCPMessage.parse(bytes)
+            _ = RPCMessage.parse(bytes)
+            for procedure: UInt32 in 0..<24 {
+                for version: UInt32 in 1...4 {
+                    _ = try? PortMapperCall(version: version, procedure: procedure, bytes)
+                    _ = try? PortMapperReply(version: version, procedure: procedure, bytes)
+                    _ = try? NFSMountReply(version: version, procedure: procedure, bytes)
+                }
+                _ = try? NFS3.Call(procedure: procedure, bytes)
+                _ = try? NFS3.Reply(procedure: procedure, bytes)
+                _ = NFS2.names(procedure: procedure, bytes)
+            }
+            _ = try? NFS4Compound(call: Data(count: 11) + bytes)
+            _ = RloginRequest.parse(Data([0]) + bytes)
+            _ = RemoteShellRequest.parse(Data([0x30, 0]) + bytes)
         }
     }
 

@@ -4,6 +4,15 @@ All notable changes to SwiftPacket are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- `TelnetReader` separates the text of Telnet from its commands, and `TelnetValues` reads
+  the options. `RloginRequest` and `RemoteShellRequest` read the start of rlogin and rsh.
+- `RPCMessage` reads the calls and replies of ONC RPC (RFC 5531). `PortMapperCall` and
+  `PortMapperReply` read versions 2 to 4 of the port mapper, `NFSMountCall` and
+  `NFSMountReply` versions 1 to 3 of MOUNT, and `NFS3` every procedure of NFS version 3.
+  `NFS2` and `NFS4Compound` read the names of files and the results of the other versions.
+
 ## [0.11.1] — 2027-01-02
 
 - ERSPAN Type I is decoded: GRE with the type `0x88BE` and no sequence number has the
