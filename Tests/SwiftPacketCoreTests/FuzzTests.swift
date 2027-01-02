@@ -127,6 +127,7 @@ struct FuzzTests {
             _ = try? QUICDecoder().decode(bytes)
             _ = try? WireGuardDecoder().decode(bytes)
             _ = try? RADIUSDecoder().decode(bytes)
+            _ = SNMPMessage.parse(Data([0x30, UInt8(bytes.count & 0x7F), 2, 1, UInt8(bytes.count & 3), 4]) + bytes)
             _ = try? SIPDecoder().decode(bytes)
             _ = try? CoAPDecoder().decode(bytes)
             _ = try? CoAPDecoder().decode(Data([0x40, 1, 0, 1]) + bytes)
